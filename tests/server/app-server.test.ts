@@ -1,0 +1,1357 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import WebSocket from 'ws';
+import { AppDatabase } from '../../src/storage/database.js';
+import { CacheCleaner } from '../../src/storage/cache-cleaner.js';
+import { EventSchedulerService } from '../../src/core/event-scheduler.js';
+import type { GroupRecord, RuntimeStatus, WsServerEvent } from '../../src/shared/types.js';
+import { isAuthorizedRequest, isLoopbackAddress } from '../../src/server/auth-middleware.js';
+import {
+  createAppServer,
+  type GroupDiscoveryController,
+  type SessionController,
+  type WatcherPoolController
+} from '../../src/server/app-server.js';
+
+describe('auth-middleware (Review Focus #5: Loopback vs Remote VPS Auth)', () => {
+  it('identifies IPv4 and IPv6 loopback addresses accurately', () => {
+    expect(isLoopbackAddress('127.0.0.1')).toBe(true);
+    expect(isLoopbackAddress('::1')).toBe(true);
+    expect(isLoopbackAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isLoopbackAddress('203.0.113.10')).toBe(false);
+    expect(isLoopbackAddress(undefined)).toBe(false);
+    expect(isLoopbackAddress('')).toBe(false);
+  });
+
+  it('allows loopback without token even when adminPassword is set, and enforces token on external IPs', () => {
+    expect(
+      isAuthorizedRequest({
+        remoteAddress: '127.0.0.1',
+        adminPassword: 'secret123'
+      })
+    ).toBe(true);
+
+    expect(
+      isAuthorizedRequest({
+        remoteAddress: '::1',
+        adminPassword: 'secret123'
+      })
+    ).toBe(true);
+
+    expect(
+      isAuthorizedRequest({
+        remoteAddress: '::ffff:127.0.0.1',
+        adminPassword: 'secret123'
+      })
+    ).toBe(true);
+
+    expect(
+      isAuthorizedRequest({
+        remoteAddress: '203.0.113.10',
+        adminPassword: 'secret123'
+      })
+    ).toBe(false);
+
+    expect(
+      isAuthorizedRequest({
+        remoteAddress: '203.0.113.10',
+        authHeader: 'Bearer wrong-pass',
+        adminPassword: 'secret123'
+      })
+    ).toBe(false);
+
+    expect(
+      isAuthorizedRequest({
+        remoteAddress: '203.0.113.10',
+        authHeader: 'Bearer secret123',
+        adminPassword: 'secret123'
+      })
+    ).toBe(true);
+
+    expect(
+      isAuthorizedRequest({
+        remoteAddress: '203.0.113.10',
+        queryToken: 'secret123',
+        adminPassword: 'secret123'
+      })
+    ).toBe(true);
+  });
+});
+
+describe('createAppServer REST + WebSocket integration', () => {
+  let tmpDir: string;
+  let db: AppDatabase;
+  let cacheCleaner: CacheCleaner;
+  let currentStatus: RuntimeStatus;
+  let fakeContext: Record<string, unknown> | null;
+  let tabStatuses: Record<string, 'listening' | 'loading' | 'error' | 'off'>;
+  let sessionManager: SessionController;
+  let groupDiscovery: GroupDiscoveryController;
+  let watcherPool: WatcherPoolController;
+  let onRunOnStartupChange: ReturnType<typeof vi.fn<(enabled: boolean) => Promise<void>>>;
+  let server: Awaited<ReturnType<typeof createAppServer>> | null = null;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'au-server-test-'));
+    db = new AppDatabase(path.join(tmpDir, 'app.db'));
+    cacheCleaner = new CacheCleaner(db, path.join(tmpDir, 'media-cache'));
+
+    currentStatus = 'MONITORING';
+    fakeContext = { fake: true };
+    tabStatuses = {};
+
+    sessionManager = {
+      getStatus: vi.fn(() => currentStatus),
+      getContext: vi.fn(() => fakeContext as unknown as import('playwright').BrowserContext | null),
+      openLoginWindow: vi.fn(async () => {
+        currentStatus = 'LOGIN_OPEN';
+      }),
+      startHeadlessSession: vi.fn(async () => {
+        currentStatus = 'MONITORING';
+        return true;
+      }),
+      pauseMonitoring: vi.fn(() => {
+        currentStatus = 'PAUSED';
+      }),
+      resumeMonitoring: vi.fn(() => {
+        currentStatus = 'MONITORING';
+      })
+    };
+
+    groupDiscovery = {
+      scanGroups: vi.fn(async () => {
+        return db.upsertGroups([
+          {
+            threadId: 'g-100',
+            threadUrl: 'https://www.messenger.com/t/g-100',
+            name: 'Nhóm Dự Án Alpha',
+            avatarUrl: null
+          },
+          {
+            threadId: 'g-200',
+            threadUrl: 'https://www.messenger.com/e2ee/t/g-200',
+            name: 'Nhóm Gia Đình',
+            avatarUrl: null
+          }
+        ]);
+      }),
+      addManualGroupUrl: vi.fn((rawUrl: string, customName?: string): GroupRecord => {
+        if (!rawUrl.includes('messenger.com/')) {
+          throw new Error('URL nhóm Messenger không hợp lệ');
+        }
+        const threadId = rawUrl.split('/').filter(Boolean).pop() ?? 'manual-1';
+        const groups = db.upsertGroups([
+          {
+            threadId,
+            threadUrl: rawUrl,
+            name: customName?.trim() || `Nhóm ${threadId}`,
+            avatarUrl: null
+          }
+        ]);
+        const found = groups.find((g) => g.threadId === threadId);
+        if (!found) throw new Error('Failed to upsert group');
+        return found;
+      })
+    };
+
+    watcherPool = {
+      syncTabs: vi.fn(async () => {
+        const nextStatuses: Record<string, 'listening' | 'loading' | 'error' | 'off'> = {};
+        for (const g of db.listGroups()) {
+          if (g.isMonitored && currentStatus === 'MONITORING') {
+            nextStatuses[g.threadId] = 'listening';
+          } else {
+            nextStatuses[g.threadId] = 'off';
+          }
+        }
+        tabStatuses = nextStatuses;
+      }),
+      getTabStatuses: vi.fn(() => ({ ...tabStatuses }))
+    };
+
+    onRunOnStartupChange = vi.fn(async () => undefined);
+  });
+
+  afterEach(async () => {
+    if (server) {
+      await server.close();
+      server = null;
+    }
+    cacheCleaner.stop();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('enforces adminPassword on remote REST and WebSocket requests while allowing loopback and POST /api/auth/verify', async () => {
+    db.updateSettings({ adminPassword: 'secret123' });
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      onRunOnStartupChange
+    });
+
+    // Loopback IPv4, IPv6, IPv4-mapped IPv6 succeed without token
+    for (const loopbackIp of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+      const res = await server.fastify.inject({
+        method: 'GET',
+        url: '/api/overview',
+        remoteAddress: loopbackIp
+      });
+      expect(res.statusCode).toBe(200);
+    }
+
+    // External IP without token -> 401
+    const unauthRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '203.0.113.10'
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    // External IP with wrong token -> 401
+    const wrongTokenRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '203.0.113.10',
+      headers: { authorization: 'Bearer nope' }
+    });
+    expect(wrongTokenRes.statusCode).toBe(401);
+
+    // External IP verifying password via POST /api/auth/verify
+    const badVerify = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      remoteAddress: '203.0.113.10',
+      payload: { password: 'wrong' }
+    });
+    expect(badVerify.statusCode).toBe(401);
+
+    const goodVerify = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      remoteAddress: '203.0.113.10',
+      payload: { password: 'secret123' }
+    });
+    expect(goodVerify.statusCode).toBe(200);
+    expect(goodVerify.json()).toMatchObject({ ok: true, authorized: true });
+
+    // External IP with valid Bearer token -> 200
+    const authRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '203.0.113.10',
+      headers: { authorization: 'Bearer secret123' }
+    });
+    expect(authRes.statusCode).toBe(200);
+
+    // WebSocket from external IP without token -> rejected (401)
+    await expect(
+      server.fastify.injectWS('/ws', {
+        socket: { remoteAddress: '203.0.113.10' } as never
+      })
+    ).rejects.toThrow(/401/);
+
+    // WebSocket from external IP with wrong token -> rejected (401)
+    await expect(
+      server.fastify.injectWS('/ws?token=wrong', {
+        socket: { remoteAddress: '203.0.113.10' } as never
+      })
+    ).rejects.toThrow(/401/);
+
+    // WebSocket from external IP with ?token=secret123 -> succeeds and receives real-time broadcast
+    const ws = await server.fastify.injectWS('/ws?token=secret123', {
+      socket: { remoteAddress: '203.0.113.10' } as never
+    });
+
+    const receivedPromise = new Promise<WsServerEvent>((resolve) => {
+      ws.on('message', (raw: WebSocket.RawData) => {
+        const parsed = JSON.parse(raw.toString()) as WsServerEvent;
+        if (parsed.type === 'unsend_logged') {
+          resolve(parsed);
+        }
+      });
+    });
+
+    const sampleLog = db.recordUnsendLog({
+      threadId: 'g-100',
+      groupName: 'Nhóm Dự Án Alpha',
+      senderName: 'Nguyễn Văn A',
+      textContent: 'Tin nhắn mật',
+      mediaCount: 0,
+      actionTaken: 'RESENT',
+      errorMessage: null
+    });
+    server.broadcast({ type: 'unsend_logged', entry: sampleLog });
+
+    const received = await receivedPromise;
+    expect(received).toEqual({ type: 'unsend_logged', entry: sampleLog });
+    ws.terminate();
+  });
+
+  it('supports full REST lifecycle: overview, groups, ignore-list, recent-senders, logs, settings, session controls, and cache clear', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      onRunOnStartupChange
+    });
+
+    // 1. Scan & manual add groups + toggle monitoring (PATCH /api/groups/:threadId)
+    const scanRes = await server.fastify.inject({ method: 'POST', url: '/api/groups/scan' });
+    expect(scanRes.statusCode).toBe(200);
+    expect(scanRes.json().groups).toHaveLength(2);
+
+    const manualRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/groups/manual',
+      payload: { url: 'https://www.messenger.com/t/g-300', name: 'Nhóm Marketing' }
+    });
+    expect(manualRes.statusCode).toBe(201);
+    expect(manualRes.json().group.name).toBe('Nhóm Marketing');
+
+    const patchRes = await server.fastify.inject({
+      method: 'PATCH',
+      url: '/api/groups/g-100',
+      payload: { isMonitored: true }
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().group.isMonitored).toBe(true);
+    expect(watcherPool.syncTabs).toHaveBeenCalledTimes(1);
+
+    const groupsGetRes = await server.fastify.inject({ method: 'GET', url: '/api/groups' });
+    expect(groupsGetRes.statusCode).toBe(200);
+    expect(groupsGetRes.json().groups).toHaveLength(3);
+    expect(groupsGetRes.json().tabStatuses['g-100']).toBe('listening');
+
+    // 2. Ignore list CRUD + recent senders
+    const mediaDir = path.join(tmpDir, 'media-cache', 'm-1');
+    fs.mkdirSync(mediaDir, { recursive: true });
+    const mediaFile = path.join(mediaDir, 'photo.jpg');
+    fs.writeFileSync(mediaFile, Buffer.alloc(2048, 1));
+
+    db.saveCachedMessage(
+      {
+        localMsgId: 'm-1',
+        threadId: 'g-100',
+        senderName: 'Lê Thị B',
+        senderKey: 'https://www.facebook.com/le.thi.b',
+        isSelf: false,
+        textContent: 'Ảnh họp nhóm',
+        hasOversizedMedia: false,
+        unsendHandled: false,
+        createdAt: Date.now()
+      },
+      [
+        {
+          localMsgId: 'm-1',
+          mediaType: 'image',
+          filePath: mediaFile,
+          fileSize: 2048,
+          originalName: 'photo.jpg'
+        }
+      ]
+    );
+
+    const sendersRes = await server.fastify.inject({ method: 'GET', url: '/api/recent-senders' });
+    expect(sendersRes.statusCode).toBe(200);
+    expect(sendersRes.json().senders).toHaveLength(1);
+    expect(sendersRes.json().senders[0]).toMatchObject({
+      threadId: 'g-100',
+      groupName: 'Nhóm Dự Án Alpha',
+      senderName: 'Lê Thị B'
+    });
+
+    const addIgnoreRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/ignore-list',
+      payload: {
+        scopeThreadId: 'g-100',
+        matchType: 'sender_key',
+        matchValue: 'https://www.facebook.com/le.thi.b',
+        note: 'Quản trị viên'
+      }
+    });
+    expect(addIgnoreRes.statusCode).toBe(201);
+    const ruleId = addIgnoreRes.json().rule.id as number;
+
+    const listIgnoreRes = await server.fastify.inject({ method: 'GET', url: '/api/ignore-list' });
+    expect(listIgnoreRes.statusCode).toBe(200);
+    expect(listIgnoreRes.json().rules).toHaveLength(1);
+
+    const delIgnoreRes = await server.fastify.inject({
+      method: 'DELETE',
+      url: `/api/ignore-list/${ruleId}`
+    });
+    expect(delIgnoreRes.statusCode).toBe(200);
+    expect(db.listIgnoredUsers()).toHaveLength(0);
+
+    // 3. Logs & Settings (verifying onRunOnStartupChange callback)
+    db.recordUnsendLog({
+      threadId: 'g-100',
+      groupName: 'Nhóm Dự Án Alpha',
+      senderName: 'Phạm Văn C',
+      textContent: 'Thu hồi thử nghiệm',
+      mediaCount: 1,
+      actionTaken: 'RESENT',
+      errorMessage: null
+    });
+
+    const logsRes = await server.fastify.inject({ method: 'GET', url: '/api/logs' });
+    expect(logsRes.statusCode).toBe(200);
+    expect(logsRes.json().logs).toHaveLength(1);
+    expect(logsRes.json().logs[0].senderName).toBe('Phạm Văn C');
+
+    const getSettingsRes = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
+    expect(getSettingsRes.statusCode).toBe(200);
+    expect(getSettingsRes.json().settings.runOnStartup).toBe(false);
+
+    const putSettingsRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: {
+        resendTemplate: '[{{sender}}] đã gỡ: {{content}}',
+        cacheTtlHours: 12,
+        maxCacheSizeMb: 1024,
+        runOnStartup: true
+      }
+    });
+    expect(putSettingsRes.statusCode).toBe(200);
+    expect(putSettingsRes.json().settings.runOnStartup).toBe(true);
+    expect(putSettingsRes.json().settings.cacheTtlHours).toBe(12);
+    expect(onRunOnStartupChange).toHaveBeenCalledTimes(1);
+    expect(onRunOnStartupChange).toHaveBeenCalledWith(true);
+
+    // Repeating same runOnStartup value should not re-trigger callback unnecessarily
+    await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { cacheTtlHours: 18, runOnStartup: true }
+    });
+    expect(onRunOnStartupChange).toHaveBeenCalledTimes(1);
+
+    // 4. Overview & Cache clear
+    const overviewBefore = await server.fastify.inject({ method: 'GET', url: '/api/overview' });
+    expect(overviewBefore.statusCode).toBe(200);
+    expect(overviewBefore.json()).toMatchObject({
+      status: 'MONITORING',
+      monitoredGroupsCount: 1,
+      totalGroupsCount: 3
+    });
+    expect(overviewBefore.json().cache.totalBytes).toBe(2048);
+
+    const clearRes = await server.fastify.inject({ method: 'POST', url: '/api/cache/clear' });
+    expect(clearRes.statusCode).toBe(200);
+    expect(clearRes.json().cache.totalBytes).toBe(0);
+    expect(clearRes.json().cache.messageCount).toBe(0);
+    // Unsend log is still intact after manual media cache clear
+    expect(db.listUnsendLogs()).toHaveLength(1);
+
+    // 5. Session controls (pause / resume / login-window / start-headless)
+    const pauseRes = await server.fastify.inject({ method: 'POST', url: '/api/session/toggle-pause' });
+    expect(pauseRes.statusCode).toBe(200);
+    expect(pauseRes.json().status).toBe('PAUSED');
+    expect(sessionManager.pauseMonitoring).toHaveBeenCalledTimes(1);
+
+    const resumeRes = await server.fastify.inject({ method: 'POST', url: '/api/session/toggle-pause' });
+    expect(resumeRes.statusCode).toBe(200);
+    expect(resumeRes.json().status).toBe('MONITORING');
+    expect(sessionManager.resumeMonitoring).toHaveBeenCalledTimes(1);
+
+    const loginWinRes = await server.fastify.inject({ method: 'POST', url: '/api/session/login-window' });
+    expect(loginWinRes.statusCode).toBe(200);
+    expect(loginWinRes.json().status).toBe('LOGIN_OPEN');
+
+    const headlessRes = await server.fastify.inject({ method: 'POST', url: '/api/session/start-headless' });
+    expect(headlessRes.statusCode).toBe(200);
+    expect(headlessRes.json().status).toBe('MONITORING');
+  });
+
+  it('serves static UI index.html for remote browsers so the password modal can load while keeping /api/* protected', async () => {
+    const fakeUiDir = path.join(tmpDir, 'ui-dist');
+    fs.mkdirSync(fakeUiDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeUiDir, 'index.html'), '<!doctype html><html><body>AU UI</body></html>');
+
+    db.updateSettings({ adminPassword: 'secret123' });
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      staticDir: fakeUiDir
+    });
+
+    const htmlRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/',
+      remoteAddress: '203.0.113.10'
+    });
+    expect(htmlRes.statusCode).toBe(200);
+    expect(htmlRes.body).toContain('AU UI');
+
+    const apiRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/settings',
+      remoteAddress: '203.0.113.10'
+    });
+    expect(apiRes.statusCode).toBe(401);
+  });
+
+  it('rejects external IP when adminPassword is empty/whitespace, blocks cross-origin loopback CSWSH, and toggles pause cleanly while STOPPED', async () => {
+    db.updateSettings({ adminPassword: '   ' });
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    // External IP with blank/whitespace adminPassword MUST get 401
+    const remoteBlankRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '203.0.113.10'
+    });
+    expect(remoteBlankRes.statusCode).toBe(401);
+
+    // Loopback with untrusted Origin header MUST get 401 (CSWSH/CSRF protection)
+    const crossOriginLoopback = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '127.0.0.1',
+      headers: {
+        host: '127.0.0.1:3789',
+        origin: 'https://evil.example'
+      }
+    });
+    expect(crossOriginLoopback.statusCode).toBe(401);
+
+    // Loopback with localhost Origin succeeds
+    const sameOriginLoopback = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '127.0.0.1',
+      headers: {
+        host: '127.0.0.1:3789',
+        origin: 'http://127.0.0.1:3789'
+      }
+    });
+    expect(sameOriginLoopback.statusCode).toBe(200);
+
+    // Toggling pause twice while STOPPED toggles listeningEnabled true -> false -> true cleanly
+    expect(db.getSettings().listeningEnabled).toBe(true);
+    const p1 = await server.fastify.inject({ method: 'POST', url: '/api/session/toggle-pause' });
+    expect(p1.json().listeningEnabled).toBe(false);
+    const p2 = await server.fastify.inject({ method: 'POST', url: '/api/session/toggle-pause' });
+    expect(p2.json().listeningEnabled).toBe(true);
+  });
+
+  it('auto-switches Facebook profile URLs to sender_key and resolves vanity URLs to numeric resolvedSenderKey on POST /api/ignore-list', async () => {
+    const resolveProfileSenderKey = vi.fn(async (raw: string) =>
+      raw.includes('nguyenhoang.hiep2804') ? '100030652008713' : null
+    );
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager: {
+        ...sessionManager,
+        resolveProfileSenderKey
+      },
+      groupDiscovery,
+      watcherPool
+    });
+
+    // Even if user leaves matchType as 'display_name', pasting a Facebook URL upgrades to 'sender_key' & resolves UID
+    const res = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/ignore-list',
+      payload: {
+        scopeThreadId: null,
+        matchType: 'display_name',
+        matchValue: 'https://www.facebook.com/nguyenhoang.hiep2804',
+        note: ''
+      }
+    });
+
+    expect(res.statusCode).toBe(201);
+    const created = res.json().rule;
+    expect(created.matchType).toBe('sender_key');
+    expect(created.matchValue).toBe('https://www.facebook.com/nguyenhoang.hiep2804');
+    expect(created.resolvedSenderKey).toBe('100030652008713');
+    expect(resolveProfileSenderKey).toHaveBeenCalledWith(
+      'https://www.facebook.com/nguyenhoang.hiep2804'
+    );
+  });
+
+  it('masks adminPassword in GET/PUT /api/settings, preserves password on unrelated saves, supports clearAdminPassword, and prunes empty dirs on POST /api/cache/clear', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    // 1. Setting adminPassword for the first time reports requiresRestartForRemoteBind: true and masks password in response
+    const setPassRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { adminPassword: 'vps-secret-99' }
+    });
+    expect(setPassRes.statusCode).toBe(200);
+    expect(setPassRes.json().settings.adminPassword).toBe('');
+    expect(setPassRes.json().hasAdminPassword).toBe(true);
+    expect(setPassRes.json().requiresRestartForRemoteBind).toBe(true);
+    expect(db.getSettings().adminPassword).toBe('vps-secret-99');
+
+    // 2. GET /api/settings never leaks plaintext adminPassword
+    const getRes = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
+    expect(getRes.statusCode).toBe(200);
+    expect(getRes.json().settings.adminPassword).toBe('');
+    expect(getRes.json().hasAdminPassword).toBe(true);
+
+    // 3. Saving unrelated setting with blank adminPassword MUST NOT wipe existing password
+    const updateTtlRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { cacheTtlHours: 6, adminPassword: '' }
+    });
+    expect(updateTtlRes.statusCode).toBe(200);
+    expect(updateTtlRes.json().hasAdminPassword).toBe(true);
+    expect(db.getSettings().adminPassword).toBe('vps-secret-99');
+
+    // 4. Explicit clearAdminPassword clears it
+    const clearPassRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { clearAdminPassword: true }
+    });
+    expect(clearPassRes.statusCode).toBe(200);
+    expect(clearPassRes.json().hasAdminPassword).toBe(false);
+    expect(db.getSettings().adminPassword).toBe('');
+
+    // 5. POST /api/cache/clear deletes files AND prunes empty nested media-cache/<thread>/<msg> dirs
+    const nestedDir = path.join(tmpDir, 'media-cache', 'g-100', 'm-nested');
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const filePath = path.join(nestedDir, 'a.jpg');
+    fs.writeFileSync(filePath, Buffer.alloc(512, 9));
+    db.saveCachedMessage(
+      {
+        localMsgId: 'm-nested',
+        threadId: 'g-100',
+        senderName: 'A',
+        senderKey: '1001',
+        isSelf: false,
+        textContent: '',
+        hasOversizedMedia: false,
+        unsendHandled: false,
+        createdAt: Date.now()
+      },
+      [{ localMsgId: 'm-nested', mediaType: 'image', filePath, fileSize: 512, originalName: 'a.jpg' }]
+    );
+
+    const clearCacheRes = await server.fastify.inject({ method: 'POST', url: '/api/cache/clear' });
+    expect(clearCacheRes.statusCode).toBe(200);
+    expect(fs.existsSync(filePath)).toBe(false);
+    expect(fs.existsSync(nestedDir)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, 'media-cache', 'g-100'))).toBe(false);
+  });
+
+  it('supports full event REST lifecycle with attachments, WebSocket updates, send-now, sendImmediately, and disk cleanup on delete', async () => {
+    db.upsertGroups([
+      {
+        threadId: 'g-100',
+        threadUrl: 'https://www.messenger.com/t/g-100',
+        name: 'Nhóm Dự Án Alpha',
+        avatarUrl: null
+      }
+    ]);
+    db.setGroupMonitored('g-100', true);
+
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    const sentMessages: Array<{ threadId: string; text: string; attachmentPaths?: string[] }> = [];
+    const eventScheduler = new EventSchedulerService({
+      db,
+      getSessionStatus: () => currentStatus,
+      sender: {
+        sendMessageToGroup: async (threadId, payload) => {
+          sentMessages.push({
+            threadId,
+            text: payload.text,
+            attachmentPaths: payload.attachmentPaths
+          });
+          return { sent: true };
+        }
+      },
+      eventAttachmentsDir,
+      sleepFn: async () => undefined
+    });
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventScheduler,
+      eventAttachmentsDir
+    });
+
+    await server.fastify.ready();
+    const ws = await server.fastify.injectWS('/ws', {
+      socket: { remoteAddress: '127.0.0.1' } as never
+    });
+    const receivedWsEvents: WsServerEvent[] = [];
+    ws.on('message', (raw: WebSocket.RawData) => {
+      receivedWsEvents.push(JSON.parse(raw.toString()) as WsServerEvent);
+    });
+
+    try {
+      // 1. POST /api/events with base64 PNG + explicit creatorName
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const futureEventAt = Date.now() + 3_600_000;
+      const createRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/events',
+        payload: {
+          title: 'Họp Sprint',
+          content: 'Review tiến độ tuần này',
+          creatorName: 'Nguyễn Hoàng Hiệp',
+          targetScope: 'all_monitored',
+          recurrence: 'weekly',
+          eventAt: futureEventAt,
+          remindBeforeMinutes: 15,
+          uploads: [
+            {
+              fileName: 'agenda.png',
+              base64Data: `data:image/png;base64,${pngBytes.toString('base64')}`
+            }
+          ]
+        }
+      });
+
+      expect(createRes.statusCode).toBe(201);
+      const created = createRes.json().event;
+      expect(created.id).toBeGreaterThan(0);
+      expect(created.title).toBe('Họp Sprint');
+      expect(created.content).toBe('Review tiến độ tuần này');
+      expect(created.creatorName).toBe('Nguyễn Hoàng Hiệp');
+      expect(created.createdSource).toBe('dashboard');
+      expect(created.targetScope).toBe('all_monitored');
+      expect(created.recurrence).toBe('weekly');
+      expect(created.eventAt).toBe(futureEventAt);
+      expect(created.nextRunAt).toBe(futureEventAt);
+      expect(created.remindBeforeMinutes).toBe(15);
+      expect(created.enabled).toBe(true);
+      expect(created.status).toBe('scheduled');
+      expect(created.attachments).toHaveLength(1);
+      const firstAttachmentPath = created.attachments[0].filePath as string;
+      expect(
+        firstAttachmentPath.startsWith(
+          path.resolve(eventAttachmentsDir, String(created.id)) + path.sep
+        )
+      ).toBe(true);
+      expect(fs.readFileSync(firstAttachmentPath)).toEqual(pngBytes);
+
+      // WebSocket broadcast events_updated on create
+      await vi.waitFor(() => {
+        expect(receivedWsEvents.some((ev) => ev.type === 'events_updated')).toBe(true);
+      });
+
+      // 2. GET /api/events
+      const listRes = await server.fastify.inject({ method: 'GET', url: '/api/events' });
+      expect(listRes.statusCode).toBe(200);
+      expect(listRes.json().events).toHaveLength(1);
+      expect(listRes.json().deliveries).toEqual([]);
+
+      // 3. PUT /api/events/:id (replace attachment, remove old file from disk, update fields)
+      const updatedEventAt = futureEventAt + 7_200_000;
+      const notesBytes = Buffer.from('Chi tiết cuộc họp', 'utf8');
+      const updateRes = await server.fastify.inject({
+        method: 'PUT',
+        url: `/api/events/${created.id}`,
+        payload: {
+          title: 'Họp Sprint v2',
+          content: 'Cập nhật lịch họp mới',
+          creatorName: 'Trần Minh B',
+          targetScope: 'specific',
+          targetThreadIds: ['g-100'],
+          recurrence: 'daily',
+          eventAt: updatedEventAt,
+          remindBeforeMinutes: 30,
+          enabled: true,
+          keepAttachmentPaths: [],
+          uploads: [
+            {
+              fileName: 'notes.txt',
+              base64Data: notesBytes.toString('base64')
+            }
+          ]
+        }
+      });
+
+      expect(updateRes.statusCode).toBe(200);
+      const updated = updateRes.json().event;
+      expect(updated.title).toBe('Họp Sprint v2');
+      expect(updated.creatorName).toBe('Trần Minh B');
+      expect(updated.targetScope).toBe('specific');
+      expect(updated.targetThreadIds).toEqual(['g-100']);
+      expect(updated.recurrence).toBe('daily');
+      expect(updated.eventAt).toBe(updatedEventAt);
+      expect(updated.nextRunAt).toBe(updatedEventAt);
+      expect(updated.lastReminderForRunAt).toBeNull();
+      expect(updated.attachments).toHaveLength(1);
+      expect(updated.attachments[0].originalName).toBe('notes.txt');
+      expect(fs.existsSync(firstAttachmentPath)).toBe(false);
+      expect(fs.readFileSync(updated.attachments[0].filePath)).toEqual(notesBytes);
+
+      // 4. PATCH /api/events/:id/toggle
+      const pauseRes = await server.fastify.inject({
+        method: 'PATCH',
+        url: `/api/events/${created.id}/toggle`,
+        payload: { enabled: false }
+      });
+      expect(pauseRes.statusCode).toBe(200);
+      expect(pauseRes.json().event.enabled).toBe(false);
+      expect(pauseRes.json().event.status).toBe('paused');
+
+      const resumeRes = await server.fastify.inject({
+        method: 'PATCH',
+        url: `/api/events/${created.id}/toggle`,
+        payload: { enabled: true }
+      });
+      expect(resumeRes.statusCode).toBe(200);
+      expect(resumeRes.json().event.enabled).toBe(true);
+      expect(resumeRes.json().event.status).toBe('scheduled');
+
+      // 5. POST /api/events/:id/send-now
+      const sendNowRes = await server.fastify.inject({
+        method: 'POST',
+        url: `/api/events/${created.id}/send-now`
+      });
+      expect(sendNowRes.statusCode).toBe(200);
+      expect(sendNowRes.json().ok).toBe(true);
+      expect(sendNowRes.json().result).toMatchObject({ ok: true, sentCount: 1, failedCount: 0 });
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0].threadId).toBe('g-100');
+      expect(sentMessages[0].text).toContain('Trần Minh B');
+      expect(sentMessages[0].text).toContain('Cập nhật lịch họp mới');
+      expect(sentMessages[0].attachmentPaths).toEqual([updated.attachments[0].filePath]);
+
+      const afterSendList = await server.fastify.inject({ method: 'GET', url: '/api/events' });
+      expect(afterSendList.json().deliveries).toHaveLength(1);
+      expect(afterSendList.json().deliveries[0].status).toBe('SENT');
+
+      // 6. DELETE /api/events/:id removes DB row and disk directory
+      const eventDirOnDisk = path.join(eventAttachmentsDir, String(created.id));
+      expect(fs.existsSync(eventDirOnDisk)).toBe(true);
+
+      const deleteRes = await server.fastify.inject({
+        method: 'DELETE',
+        url: `/api/events/${created.id}`
+      });
+      expect(deleteRes.statusCode).toBe(200);
+      expect(deleteRes.json()).toEqual({ ok: true, removedId: created.id });
+      expect(fs.existsSync(eventDirOnDisk)).toBe(false);
+      expect(db.listScheduledEvents()).toHaveLength(0);
+
+      // 7. POST /api/events with sendImmediately + fallback creatorName to botName
+      db.updateSettings({ botName: 'Bot Thông Báo' });
+      const immediateRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/events',
+        payload: {
+          content: 'Thông báo khẩn cấp ngay bây giờ',
+          targetScope: 'all_monitored',
+          recurrence: 'once',
+          sendImmediately: true
+        }
+      });
+      expect(immediateRes.statusCode).toBe(201);
+      expect(immediateRes.json().sendResult).toMatchObject({
+        ok: true,
+        sentCount: 1,
+        failedCount: 0
+      });
+      expect(immediateRes.json().event.creatorName).toBe('Bot Thông Báo');
+      expect(immediateRes.json().event.status).toBe('completed');
+      expect(immediateRes.json().event.enabled).toBe(false);
+      expect(immediateRes.json().event.nextRunAt).toBeNull();
+    } finally {
+      ws.terminate();
+    }
+  });
+
+  it('sanitizes traversal attachment filenames, rejects >25MB uploads and missing content, and enforces adminPassword on /api/events*', async () => {
+    db.updateSettings({ adminPassword: 'secret123' });
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    // 1. Remote access without adminPassword -> 401
+    const remoteGet = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/events',
+      remoteAddress: '203.0.113.10'
+    });
+    expect(remoteGet.statusCode).toBe(401);
+
+    const remotePost = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      remoteAddress: '203.0.113.10',
+      payload: { content: 'Test', eventAt: Date.now() + 60_000 }
+    });
+    expect(remotePost.statusCode).toBe(401);
+
+    // 2. Missing content -> 400
+    const missingContentRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        title: 'Không có nội dung',
+        content: '   ',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000
+      }
+    });
+    expect(missingContentRes.statusCode).toBe(400);
+
+    // 3. Explicit whitespace-only creatorName -> 400
+    const whitespaceCreatorRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Nội dung hợp lệ',
+        creatorName: '   ',
+        eventAt: Date.now() + 60_000
+      }
+    });
+    expect(whitespaceCreatorRes.statusCode).toBe(400);
+
+    // 4. Specific scope with empty targetThreadIds -> 400
+    const missingTargetsRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Nội dung hợp lệ',
+        creatorName: 'Admin',
+        targetScope: 'specific',
+        targetThreadIds: [],
+        eventAt: Date.now() + 60_000
+      }
+    });
+    expect(missingTargetsRes.statusCode).toBe(400);
+
+    // 5. > 25 MB upload -> 400 and leaves zero events / zero files on disk
+    const oversizedBytes = Buffer.alloc(25 * 1024 * 1024 + 1, 0x41);
+    const oversizedRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Tệp quá lớn',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          {
+            fileName: 'too-big.bin',
+            base64Data: oversizedBytes.toString('base64')
+          }
+        ]
+      }
+    });
+    expect(oversizedRes.statusCode).toBe(400);
+    expect(db.listScheduledEvents()).toHaveLength(0);
+    expect(fs.existsSync(eventAttachmentsDir)).toBe(false);
+
+    // 6. > 5 attachments -> 400
+    const sixUploads = Array.from({ length: 6 }, (_, i) => ({
+      fileName: `f${i}.txt`,
+      base64Data: Buffer.from(`file-${i}`).toString('base64')
+    }));
+    const tooManyRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Quá nhiều tệp',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: sixUploads
+      }
+    });
+    expect(tooManyRes.statusCode).toBe(400);
+
+    // 7. Path traversal filename sanitization inside <eventAttachmentsDir>/<id>/
+    const traversalRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Kiểm tra bảo mật tên tệp',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          {
+            fileName: '../../evil.txt',
+            base64Data: Buffer.from('evil-content').toString('base64')
+          },
+          {
+            fileName: '..\\..\\nested\\..hidden?.txt',
+            base64Data: Buffer.from('win-content').toString('base64')
+          },
+          {
+            fileName: '...',
+            base64Data: Buffer.from('dots-content').toString('base64')
+          },
+          {
+            fileName: ' . .hidden ',
+            base64Data: Buffer.from('space-dot-content').toString('base64')
+          }
+        ]
+      }
+    });
+
+    expect(traversalRes.statusCode).toBe(201);
+    const sanitizedEvent = traversalRes.json().event;
+    const expectedDir = path.resolve(eventAttachmentsDir, String(sanitizedEvent.id));
+    expect(sanitizedEvent.attachments).toHaveLength(4);
+
+    for (const att of sanitizedEvent.attachments as Array<{ filePath: string; originalName: string }>) {
+      const resolvedFile = path.resolve(att.filePath);
+      expect(resolvedFile.startsWith(expectedDir + path.sep)).toBe(true);
+      expect(path.dirname(resolvedFile)).toBe(expectedDir);
+      expect(fs.existsSync(resolvedFile)).toBe(true);
+    }
+    expect(path.basename(sanitizedEvent.attachments[0].filePath)).toBe('evil.txt');
+    expect(path.basename(sanitizedEvent.attachments[1].filePath)).toBe('hidden_.txt');
+    expect(path.basename(sanitizedEvent.attachments[2].filePath)).toMatch(/^attachment-.*\.bin$/);
+    expect(path.basename(sanitizedEvent.attachments[3].filePath)).toBe('hidden');
+    expect(fs.existsSync(path.resolve(eventAttachmentsDir, 'evil.txt'))).toBe(false);
+    expect(fs.existsSync(path.resolve(tmpDir, 'evil.txt'))).toBe(false);
+
+    // 8. send-now without eventScheduler returns 503
+    const sendNowNoSched = await server.fastify.inject({
+      method: 'POST',
+      url: `/api/events/${sanitizedEvent.id}/send-now`
+    });
+    expect(sendNowNoSched.statusCode).toBe(503);
+
+    // 9. DELETE without eventScheduler still deletes DB row and disk dir
+    const delNoSched = await server.fastify.inject({
+      method: 'DELETE',
+      url: `/api/events/${sanitizedEvent.id}`
+    });
+    expect(delNoSched.statusCode).toBe(200);
+    expect(fs.existsSync(expectedDir)).toBe(false);
+    expect(db.listScheduledEvents()).toHaveLength(0);
+  });
+
+  it('persists eventCommandsEnabled and eventTemplate and clamps eventInterGroupDelayMs in PUT /api/settings', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    // Empty eventTemplate rejected with 400
+    const badTemplateRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { eventTemplate: '   ' }
+    });
+    expect(badTemplateRes.statusCode).toBe(400);
+
+    // Lower clamp (500 -> 1000) + persist eventCommandsEnabled & eventTemplate
+    const lowRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: {
+        eventCommandsEnabled: false,
+        eventTemplate: '[SỰ KIỆN] {{creator}}: {{content}}',
+        eventInterGroupDelayMs: 500
+      }
+    });
+    expect(lowRes.statusCode).toBe(200);
+    expect(lowRes.json().settings.eventCommandsEnabled).toBe(false);
+    expect(lowRes.json().settings.eventTemplate).toBe('[SỰ KIỆN] {{creator}}: {{content}}');
+    expect(lowRes.json().settings.eventInterGroupDelayMs).toBe(1000);
+
+    // Upper clamp (99999 -> 15000)
+    const highRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: {
+        eventInterGroupDelayMs: 99999
+      }
+    });
+    expect(highRes.statusCode).toBe(200);
+    expect(highRes.json().settings.eventInterGroupDelayMs).toBe(15000);
+
+    // Persisted on GET /api/settings
+    const getRes = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
+    expect(getRes.statusCode).toBe(200);
+    expect(getRes.json().settings.eventCommandsEnabled).toBe(false);
+    expect(getRes.json().settings.eventTemplate).toBe('[SỰ KIỆN] {{creator}}: {{content}}');
+    expect(getRes.json().settings.eventInterGroupDelayMs).toBe(15000);
+  });
+
+  it('marks immediate one-time events as failed (never stuck running) when sendEventNow fails, throws, or scheduler is missing', async () => {
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    let nextCallBehavior: 'return_error' | 'throw' = 'return_error';
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir,
+      eventScheduler: {
+        runTickNow: async () => undefined,
+        sendEventNow: async () => {
+          if (nextCallBehavior === 'throw') {
+            throw new Error('Playwright crashed');
+          }
+          return {
+            ok: false,
+            sentCount: 0,
+            failedCount: 0,
+            error: 'Phiên Messenger chưa sẵn sàng'
+          };
+        },
+        deleteEventWithFiles: async (id) => db.deleteScheduledEvent(id) !== null
+      }
+    });
+
+    // 1. sendEventNow returns { ok: false, error } without updating DB
+    const failReturnRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Gửi ngay khi chưa đăng nhập',
+        creatorName: 'Admin',
+        recurrence: 'once',
+        sendImmediately: true
+      }
+    });
+    expect(failReturnRes.statusCode).toBe(201);
+    expect(failReturnRes.json().sendResult).toEqual({
+      ok: false,
+      sentCount: 0,
+      failedCount: 0,
+      error: 'Phiên Messenger chưa sẵn sàng'
+    });
+    expect(failReturnRes.json().event.status).toBe('failed');
+    expect(failReturnRes.json().event.enabled).toBe(false);
+    expect(failReturnRes.json().event.nextRunAt).toBeNull();
+    expect(failReturnRes.json().event.lastError).toBe('Phiên Messenger chưa sẵn sàng');
+    expect(db.getScheduledEvent(failReturnRes.json().event.id)?.status).toBe('failed');
+
+    // 2. sendEventNow throws synchronously/async
+    nextCallBehavior = 'throw';
+    const throwRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Gửi ngay gặp lỗi ngoại lệ',
+        creatorName: 'Admin',
+        recurrence: 'once',
+        sendImmediately: true
+      }
+    });
+    expect(throwRes.statusCode).toBe(201);
+    expect(throwRes.json().sendResult).toEqual({
+      ok: false,
+      sentCount: 0,
+      failedCount: 0,
+      error: 'Playwright crashed'
+    });
+    expect(throwRes.json().event.status).toBe('failed');
+    expect(throwRes.json().event.enabled).toBe(false);
+    expect(throwRes.json().event.nextRunAt).toBeNull();
+    expect(throwRes.json().event.lastError).toBe('Playwright crashed');
+
+    // 3. No eventScheduler wired when sendImmediately: true, recurrence: 'once'
+    await server.close();
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    const noSchedulerRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Gửi ngay khi thiếu bộ lập lịch',
+        creatorName: 'Admin',
+        recurrence: 'once',
+        sendImmediately: true
+      }
+    });
+    expect(noSchedulerRes.statusCode).toBe(201);
+    expect(noSchedulerRes.json().event.status).toBe('failed');
+    expect(noSchedulerRes.json().event.enabled).toBe(false);
+    expect(noSchedulerRes.json().event.nextRunAt).toBeNull();
+    expect(noSchedulerRes.json().event.lastError).toBe('Bộ lập lịch sự kiện chưa sẵn sàng');
+  });
+
+  it('tolerates transient fs.rmSync errors in removeEventAttachmentDir during DELETE without skipping DB deletion or response', async () => {
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    const createRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Sự kiện có tệp đính kèm',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          {
+            fileName: 'locked.txt',
+            base64Data: Buffer.from('locked').toString('base64')
+          }
+        ]
+      }
+    });
+    expect(createRes.statusCode).toBe(201);
+    const eventId = createRes.json().event.id as number;
+
+    const rmSpy = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    });
+
+    try {
+      const delRes = await server.fastify.inject({
+        method: 'DELETE',
+        url: `/api/events/${eventId}`
+      });
+      expect(delRes.statusCode).toBe(200);
+      expect(delRes.json()).toEqual({ ok: true, removedId: eventId });
+      expect(db.getScheduledEvent(eventId)).toBeNull();
+    } finally {
+      rmSpy.mockRestore();
+    }
+  });
+
+  it('scopes 40 MB bodyLimit to event upload routes while enforcing 16 KB on /api/auth/verify and default 1 MB elsewhere', async () => {
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    // 1. > 16 KB payload to POST /api/auth/verify -> 413
+    const oversizedAuthRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      remoteAddress: '203.0.113.10',
+      payload: { password: 'a'.repeat(20 * 1024) }
+    });
+    expect(oversizedAuthRes.statusCode).toBe(413);
+
+    // 2. > 1 MB payload to a non-event route hits global 1 MB limit -> 413
+    const oversizedNonEventRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { eventTemplate: 'x'.repeat(1.2 * 1024 * 1024) }
+    });
+    expect(oversizedNonEventRes.statusCode).toBe(413);
+
+    // 3. > 1.5 MB base64 attachment to POST /api/events -> 201
+    const largeBytes = Buffer.alloc(1.5 * 1024 * 1024, 0x42);
+    const largeBase64 = largeBytes.toString('base64');
+    const createLargeRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Sự kiện đính kèm tệp > 1.5 MB',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [{ fileName: 'large-create.bin', base64Data: largeBase64 }]
+      }
+    });
+    expect(createLargeRes.statusCode).toBe(201);
+    const createdId = createLargeRes.json().event.id as number;
+    expect(createLargeRes.json().event.attachments).toHaveLength(1);
+
+    // 4. > 1.5 MB base64 attachment to PUT /api/events/:id -> 200
+    const updateLargeRes = await server.fastify.inject({
+      method: 'PUT',
+      url: `/api/events/${createdId}`,
+      payload: {
+        content: 'Cập nhật sự kiện đính kèm tệp > 1.5 MB',
+        keepAttachmentPaths: [],
+        uploads: [{ fileName: 'large-update.bin', base64Data: largeBase64 }]
+      }
+    });
+    expect(updateLargeRes.statusCode).toBe(200);
+    expect(updateLargeRes.json().event.attachments).toHaveLength(1);
+    expect(updateLargeRes.json().event.attachments[0].originalName).toBe('large-update.bin');
+  });
+
+  it('reports scan discoveredCount/groupCount on POST /api/groups/scan and clears only unmonitored groups via DELETE /api/groups/unmonitored', async () => {
+    const discoveryWithSummary = {
+      ...groupDiscovery,
+      getLastScanSummary: () => ({ discoveredCount: 2, groupCount: 1, pageUrl: 'https://www.facebook.com/messages/t/g-100' })
+    };
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery: discoveryWithSummary,
+      watcherPool
+    });
+
+    const scanRes = await server.fastify.inject({ method: 'POST', url: '/api/groups/scan' });
+    expect(scanRes.statusCode).toBe(200);
+    expect(scanRes.json().discoveredCount).toBe(2);
+    expect(scanRes.json().groupCount).toBe(1);
+
+    // Enable monitoring on g-100, leave g-200 unmonitored
+    await server.fastify.inject({
+      method: 'PATCH',
+      url: '/api/groups/g-100',
+      payload: { isMonitored: true }
+    });
+
+    const delRes = await server.fastify.inject({
+      method: 'DELETE',
+      url: '/api/groups/unmonitored'
+    });
+    expect(delRes.statusCode).toBe(200);
+    expect(delRes.json().removedCount).toBe(1);
+    expect(delRes.json().groups.map((g: { threadId: string }) => g.threadId)).toEqual(['g-100']);
+  });
+});

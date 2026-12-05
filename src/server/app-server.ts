@@ -1,0 +1,1297 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Fastify, { type FastifyInstance } from 'fastify';
+import fastifyStatic from '@fastify/static';
+import fastifyWebsocket from '@fastify/websocket';
+import type WebSocket from 'ws';
+import type {
+  AppSettings,
+  EventAttachment,
+  EventRecurrence,
+  EventTargetScope,
+  GroupRecord,
+  IgnoreMatchType,
+  RuntimeStatus,
+  WsServerEvent
+} from '../shared/types.js';
+import type { CacheCleaner } from '../storage/cache-cleaner.js';
+import type { AppDatabase } from '../storage/database.js';
+import { computeNextRunAtUtc7 } from '../core/event-formatter.js';
+import { isLikelyProfileUrlOrUid, normalizeSenderKey } from '../core/ignore-filter.js';
+import { MAX_ATTACHMENT_BYTES } from '../messenger/media-harvester.js';
+import { isAuthorizedRequest, isLoopbackAddress } from './auth-middleware.js';
+
+export interface SessionController {
+  getStatus(): RuntimeStatus;
+  getContext(): import('playwright').BrowserContext | null;
+  openLoginWindow(): Promise<void>;
+  startHeadlessSession(): Promise<boolean>;
+  pauseMonitoring(): void;
+  resumeMonitoring(): void;
+  resolveProfileSenderKey?(rawInput: string): Promise<string | null>;
+}
+
+export interface GroupDiscoveryController {
+  scanGroups(context: import('playwright').BrowserContext): Promise<GroupRecord[]>;
+  addManualGroupUrl(rawUrl: string, customName?: string): GroupRecord;
+  getLastScanSummary?(): { discoveredCount: number; groupCount: number; pageUrl: string };
+}
+
+export interface WatcherPoolController {
+  syncTabs(): Promise<void>;
+  getTabStatuses(): Record<string, 'listening' | 'loading' | 'error' | 'off'>;
+}
+
+export interface EventSchedulerController {
+  runTickNow(): Promise<void>;
+  sendEventNow(
+    eventId: number,
+    options?: { markCompletedIfOnce?: boolean }
+  ): Promise<{ ok: boolean; sentCount: number; failedCount: number; error?: string }>;
+  deleteEventWithFiles(eventId: number): Promise<boolean>;
+}
+
+export interface AppServerDeps {
+  db: AppDatabase;
+  cacheCleaner: CacheCleaner;
+  sessionManager: SessionController;
+  groupDiscovery: GroupDiscoveryController;
+  watcherPool: WatcherPoolController;
+  eventScheduler?: EventSchedulerController;
+  eventAttachmentsDir?: string;
+  staticDir?: string;
+  onRunOnStartupChange?: (enabled: boolean) => Promise<void>;
+}
+
+const WS_OPEN_STATE = 1;
+const EVENT_BODY_LIMIT_BYTES = 40 * 1024 * 1024;
+const MAX_EVENT_ATTACHMENTS = 5;
+const VALID_EVENT_SCOPES = new Set<EventTargetScope>(['all_monitored', 'specific']);
+const VALID_EVENT_RECURRENCES = new Set<EventRecurrence>(['once', 'daily', 'weekly', 'monthly']);
+
+interface DecodedEventUpload {
+  safeBaseName: string;
+  buffer: Buffer;
+}
+
+class RequestValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RequestValidationError';
+  }
+}
+
+function asBodyRecord(body: unknown): Record<string, unknown> {
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    return body as Record<string, unknown>;
+  }
+  return {};
+}
+
+function parsePositiveEventId(rawId: string): number {
+  const id = Number(rawId);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new RequestValidationError('ID sự kiện không hợp lệ');
+  }
+  return id;
+}
+
+function parseEventContent(raw: unknown, fallback?: string): string {
+  if (raw === undefined) {
+    if (fallback !== undefined) {
+      return fallback;
+    }
+    throw new RequestValidationError('Nội dung thông báo không được để trống');
+  }
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new RequestValidationError('Nội dung thông báo không được để trống');
+  }
+  return raw.trim();
+}
+
+function parseEventTitle(raw: unknown, fallback = ''): string {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== 'string') {
+    throw new RequestValidationError('Tiêu đề sự kiện không hợp lệ');
+  }
+  return raw.trim();
+}
+
+function parseCreatorName(raw: unknown, options: { fallback: string; allowEmptyFallback: boolean }): string {
+  if (raw === undefined) {
+    return options.fallback;
+  }
+  if (typeof raw !== 'string') {
+    throw new RequestValidationError('Tên người tạo sự kiện không hợp lệ');
+  }
+  if (raw.length > 0 && raw.trim().length === 0) {
+    throw new RequestValidationError('Tên người tạo sự kiện không được chỉ chứa khoảng trắng');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    if (options.allowEmptyFallback) {
+      return options.fallback;
+    }
+    throw new RequestValidationError('Tên người tạo sự kiện không được để trống');
+  }
+  return trimmed;
+}
+
+function parseEventScope(raw: unknown, fallback: EventTargetScope): EventTargetScope {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== 'string' || !VALID_EVENT_SCOPES.has(raw as EventTargetScope)) {
+    throw new RequestValidationError('Phạm vi nhóm nhận thông báo không hợp lệ');
+  }
+  return raw as EventTargetScope;
+}
+
+function parseTargetThreadIds(raw: unknown, fallback: string[]): string[] {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string')) {
+    throw new RequestValidationError('Danh sách nhóm đích không hợp lệ');
+  }
+  return Array.from(new Set(raw.map((id) => id.trim()).filter(Boolean)));
+}
+
+function parseEventRecurrence(raw: unknown, fallback: EventRecurrence): EventRecurrence {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== 'string' || !VALID_EVENT_RECURRENCES.has(raw as EventRecurrence)) {
+    throw new RequestValidationError('Chu kỳ lặp sự kiện không hợp lệ');
+  }
+  return raw as EventRecurrence;
+}
+
+function parseRemindBeforeMinutes(raw: unknown, fallback: number | null): number | null {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (raw === null) {
+    return null;
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+    throw new RequestValidationError('Thời gian nhắc trước không hợp lệ');
+  }
+  return raw > 0 ? raw : null;
+}
+
+function parseEventAt(raw: unknown, fallback: number | null): number {
+  if (raw === undefined) {
+    if (fallback !== null) {
+      return fallback;
+    }
+    throw new RequestValidationError('Thời gian diễn ra sự kiện không hợp lệ');
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new RequestValidationError('Thời gian diễn ra sự kiện không hợp lệ');
+  }
+  return raw;
+}
+
+function sanitizeUploadFileName(rawName: string, index: number): string {
+  const unixNormalized = rawName.replace(/\\/g, '/');
+  const base = path.posix.basename(unixNormalized);
+  let sanitized = base
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/^[\s.]+|[\s.]+$/g, '');
+
+  if (!sanitized) {
+    return `attachment-${index + 1}.bin`;
+  }
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(sanitized)) {
+    sanitized = `_${sanitized}`;
+  }
+  if (sanitized.length > 180) {
+    const ext = path.posix.extname(sanitized).slice(0, 20);
+    const stem = sanitized.slice(0, 180 - ext.length).replace(/[\s.]+$/, '') || 'file';
+    sanitized = `${stem}${ext}`;
+  }
+  return sanitized;
+}
+
+function decodeAndValidateUploads(rawUploads: unknown, existingKeptCount = 0): DecodedEventUpload[] {
+  if (rawUploads === undefined) {
+    return [];
+  }
+  if (!Array.isArray(rawUploads)) {
+    throw new RequestValidationError('Danh sách tệp đính kèm không hợp lệ');
+  }
+  if (
+    rawUploads.length > MAX_EVENT_ATTACHMENTS ||
+    existingKeptCount + rawUploads.length > MAX_EVENT_ATTACHMENTS
+  ) {
+    throw new RequestValidationError(`Chỉ được đính kèm tối đa ${MAX_EVENT_ATTACHMENTS} tệp`);
+  }
+
+  return rawUploads.map((item, idx) => {
+    if (!item || typeof item !== 'object') {
+      throw new RequestValidationError('Thông tin tệp đính kèm không hợp lệ');
+    }
+    const upload = item as { fileName?: unknown; base64Data?: unknown };
+    if (typeof upload.fileName !== 'string' || typeof upload.base64Data !== 'string') {
+      throw new RequestValidationError('Thiếu tên tệp hoặc dữ liệu base64 cho tệp đính kèm');
+    }
+
+    const rawB64 = upload.base64Data.trim();
+    const commaIdx = rawB64.indexOf(',');
+    const payload =
+      rawB64.startsWith('data:') && commaIdx !== -1 ? rawB64.slice(commaIdx + 1) : rawB64;
+    const compact = payload.replace(/\s+/g, '');
+
+    if (
+      !compact ||
+      compact.replace(/=/g, '').length === 0 ||
+      compact.length % 4 === 1 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)
+    ) {
+      throw new RequestValidationError('Dữ liệu tệp đính kèm không đúng định dạng base64');
+    }
+
+    const buffer = Buffer.from(compact, 'base64');
+    if (buffer.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new RequestValidationError('Tệp đính kèm vượt quá giới hạn tối đa 25 MB');
+    }
+
+    return {
+      safeBaseName: sanitizeUploadFileName(upload.fileName, idx),
+      buffer
+    };
+  });
+}
+
+function resolveUniqueFileName(baseName: string, usedNames: Set<string>): string {
+  const lowerUsed = new Set(Array.from(usedNames, (name) => name.toLowerCase()));
+  if (!lowerUsed.has(baseName.toLowerCase())) {
+    usedNames.add(baseName);
+    return baseName;
+  }
+
+  const ext = path.posix.extname(baseName);
+  const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+  let counter = 1;
+  while (true) {
+    const candidate = `${stem}-${counter}${ext}`;
+    if (!lowerUsed.has(candidate.toLowerCase())) {
+      usedNames.add(candidate);
+      return candidate;
+    }
+    counter += 1;
+  }
+}
+
+function isInsideDir(baseDir: string, targetPath: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget.startsWith(resolvedBase + path.sep);
+}
+
+function writeEventUploadsToDisk(
+  eventAttachmentsDir: string,
+  eventId: number,
+  uploads: DecodedEventUpload[],
+  reservedNames: string[] = []
+): EventAttachment[] {
+  if (uploads.length === 0) {
+    return [];
+  }
+
+  const resolvedBase = path.resolve(eventAttachmentsDir);
+  const resolvedEventDir = path.resolve(resolvedBase, String(eventId));
+  if (!isInsideDir(resolvedBase, resolvedEventDir)) {
+    throw new RequestValidationError('Thư mục lưu tệp đính kèm không hợp lệ');
+  }
+
+  fs.mkdirSync(resolvedEventDir, { recursive: true });
+  const usedNames = new Set(reservedNames);
+  const writtenPaths: string[] = [];
+  const attachments: EventAttachment[] = [];
+
+  try {
+    for (const upload of uploads) {
+      const finalName = resolveUniqueFileName(upload.safeBaseName, usedNames);
+      const targetPath = path.resolve(resolvedEventDir, finalName);
+      if (!isInsideDir(resolvedEventDir, targetPath)) {
+        throw new RequestValidationError('Đường dẫn tệp đính kèm không hợp lệ');
+      }
+      fs.writeFileSync(targetPath, upload.buffer);
+      writtenPaths.push(targetPath);
+      attachments.push({
+        filePath: targetPath,
+        originalName: finalName,
+        fileSize: upload.buffer.byteLength
+      });
+    }
+    return attachments;
+  } catch (err) {
+    for (const p of writtenPaths) {
+      try {
+        fs.rmSync(p, { force: true });
+      } catch {
+        // Best-effort rollback of partially written files
+      }
+    }
+    throw err;
+  }
+}
+
+function removeEventAttachmentFiles(
+  eventAttachmentsDir: string,
+  eventId: number,
+  filePaths: string[]
+): void {
+  const resolvedEventDir = path.resolve(eventAttachmentsDir, String(eventId));
+  for (const filePath of filePaths) {
+    if (isInsideDir(resolvedEventDir, filePath)) {
+      try {
+        fs.rmSync(path.resolve(filePath), { force: true });
+      } catch {
+        // Best-effort cleanup of removed attachment
+      }
+    }
+  }
+}
+
+function removeEventAttachmentDir(eventAttachmentsDir: string, eventId: number): void {
+  const resolvedBase = path.resolve(eventAttachmentsDir);
+  const resolvedEventDir = path.resolve(resolvedBase, String(eventId));
+  if (isInsideDir(resolvedBase, resolvedEventDir)) {
+    try {
+      fs.rmSync(resolvedEventDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of attachment directory
+    }
+  }
+}
+
+export async function createAppServer(deps: AppServerDeps): Promise<{
+  fastify: FastifyInstance;
+  listen(port: number, host?: string): Promise<string>;
+  broadcast(event: WsServerEvent): void;
+  broadcastState(): Promise<void>;
+  close(): Promise<void>;
+}> {
+  const eventAttachmentsDir = path.resolve(
+    deps.eventAttachmentsDir ?? path.join(os.tmpdir(), 'au-event-attachments')
+  );
+
+  const fastify = Fastify({
+    logger: false,
+    trustProxy: false
+  });
+
+  await fastify.register(fastifyWebsocket);
+
+  const defaultStaticDir = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../ui'
+  );
+  const candidateStaticDir = deps.staticDir
+    ? path.resolve(deps.staticDir)
+    : fs.existsSync(defaultStaticDir)
+      ? defaultStaticDir
+      : path.resolve(process.cwd(), 'dist/ui');
+
+  const hasStaticUi = fs.existsSync(path.join(candidateStaticDir, 'index.html'));
+  if (hasStaticUi) {
+    await fastify.register(fastifyStatic, {
+      root: candidateStaticDir,
+      prefix: '/',
+      wildcard: true
+    });
+  }
+
+  const wsClients = new Set<WebSocket>();
+
+  function broadcast(event: WsServerEvent): void {
+    const payload = JSON.stringify(event);
+    for (const client of wsClients) {
+      if (client.readyState === WS_OPEN_STATE) {
+        try {
+          client.send(payload);
+        } catch {
+          // Ignore transient send errors on closing sockets
+        }
+      }
+    }
+  }
+
+  async function broadcastState(): Promise<void> {
+    broadcast({
+      type: 'state_updated',
+      status: deps.sessionManager.getStatus(),
+      tabStatuses: deps.watcherPool.getTabStatuses()
+    });
+  }
+
+  function broadcastEventsUpdated(): void {
+    broadcast({
+      type: 'events_updated',
+      events: deps.db.listScheduledEvents()
+    });
+  }
+
+  // Auth guard for protected /api/* routes (all except POST /api/auth/verify) and /ws
+  fastify.addHook('onRequest', async (request, reply) => {
+    const rawUrl = request.raw.url ?? request.url;
+    const pathname = rawUrl.split('?')[0] ?? '';
+
+    const isProtectedApi = pathname.startsWith('/api/') && pathname !== '/api/auth/verify';
+    const isProtectedWs = pathname === '/ws';
+
+    if (!isProtectedApi && !isProtectedWs) {
+      return;
+    }
+
+    const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
+    const queryObj = request.query as Record<string, unknown> | undefined;
+    const queryToken = typeof queryObj?.token === 'string' ? queryObj.token : undefined;
+    const adminPassword = deps.db.getSettings().adminPassword;
+
+    const authorized = isAuthorizedRequest({
+      remoteAddress,
+      authHeader: request.headers.authorization,
+      queryToken,
+      hostHeader: request.headers.host,
+      originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
+      adminPassword
+    });
+
+    if (!authorized) {
+      return reply.code(401).send({
+        error: 'Yêu cầu mật khẩu quản trị khi truy cập từ xa',
+        requiresPassword: true
+      });
+    }
+  });
+
+  // --- Auth verification for Remote VPS modal ---
+  fastify.post<{ Body?: { password?: string } }>(
+    '/api/auth/verify',
+    { bodyLimit: 16 * 1024 },
+    async (request, reply) => {
+    const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
+    const adminPassword = deps.db.getSettings().adminPassword;
+    const passwordFromBody =
+      typeof request.body?.password === 'string' ? request.body.password : undefined;
+
+    const authorized = isAuthorizedRequest({
+      remoteAddress,
+      authHeader:
+        passwordFromBody !== undefined
+          ? `Bearer ${passwordFromBody}`
+          : request.headers.authorization,
+      hostHeader: request.headers.host,
+      originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
+      adminPassword
+    });
+
+    if (!authorized) {
+      return reply.code(401).send({
+        ok: false,
+        authorized: false,
+        requiresPassword: Boolean(adminPassword.trim()),
+        error: 'Mật khẩu quản trị không chính xác'
+      });
+    }
+
+    return {
+      ok: true,
+      authorized: true,
+      isLoopback: isLoopbackAddress(remoteAddress),
+      requiresPassword: Boolean(adminPassword.trim())
+    };
+  });
+
+  // --- WebSocket real-time state & unsend logs ---
+  fastify.get('/ws', { websocket: true }, (socket) => {
+    wsClients.add(socket);
+
+    try {
+      socket.send(
+        JSON.stringify({
+          type: 'state_updated',
+          status: deps.sessionManager.getStatus(),
+          tabStatuses: deps.watcherPool.getTabStatuses()
+        } satisfies WsServerEvent)
+      );
+    } catch {
+      // Ignore immediate close
+    }
+
+    const cleanup = () => {
+      wsClients.delete(socket);
+    };
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
+  });
+
+  // --- Overview & Session Controls ---
+  fastify.get('/api/overview', async () => {
+    const status = deps.sessionManager.getStatus();
+    const settings = deps.db.getSettings();
+    const groups = deps.db.listGroups();
+    const monitoredGroupsCount = groups.filter((g) => g.isMonitored).length;
+    const tabStatuses = deps.watcherPool.getTabStatuses();
+    const activeTabsCount = Object.values(tabStatuses).filter(
+      (s) => s === 'listening' || s === 'loading'
+    ).length;
+    const memoryRssBytes = process.memoryUsage().rss;
+    const cacheStats = await deps.cacheCleaner.getCacheStats();
+
+    return {
+      status,
+      botName: settings.botName,
+      botSenderKey: settings.botSenderKey,
+      listeningEnabled: settings.listeningEnabled,
+      hasAdminPassword: Boolean(settings.adminPassword.trim()),
+      monitoredGroupsCount,
+      totalGroupsCount: groups.length,
+      activeTabsCount,
+      tabStatuses,
+      memoryRssBytes,
+      memoryRssMb: Math.round((memoryRssBytes / (1024 * 1024)) * 10) / 10,
+      cache: {
+        totalBytes: cacheStats.totalBytes,
+        messageCount: cacheStats.messageCount,
+        maxCacheSizeMb: settings.maxCacheSizeMb,
+        cacheTtlHours: settings.cacheTtlHours
+      }
+    };
+  });
+
+  fastify.post('/api/session/login-window', async () => {
+    await deps.sessionManager.openLoginWindow();
+    await broadcastState();
+    return {
+      ok: true,
+      status: deps.sessionManager.getStatus()
+    };
+  });
+
+  fastify.post('/api/session/start-headless', async () => {
+    const started = await deps.sessionManager.startHeadlessSession();
+    if (started || deps.sessionManager.getStatus() === 'MONITORING') {
+      await deps.watcherPool.syncTabs();
+    }
+    await broadcastState();
+    return {
+      ok: started,
+      status: deps.sessionManager.getStatus()
+    };
+  });
+
+  fastify.post('/api/session/toggle-pause', async () => {
+    const currentlyEnabled = deps.db.getSettings().listeningEnabled;
+    const nextEnabled = !currentlyEnabled;
+    deps.db.updateSettings({ listeningEnabled: nextEnabled });
+    if (nextEnabled) {
+      deps.sessionManager.resumeMonitoring();
+    } else {
+      deps.sessionManager.pauseMonitoring();
+    }
+    await deps.watcherPool.syncTabs();
+    await broadcastState();
+
+    return {
+      ok: true,
+      status: deps.sessionManager.getStatus(),
+      listeningEnabled: deps.db.getSettings().listeningEnabled
+    };
+  });
+
+  fastify.post<{ Body?: { expiredOnly?: boolean } }>('/api/cache/clear', async (request) => {
+    const cleanupRes = request.body?.expiredOnly
+      ? await deps.cacheCleaner.runCleanupNow()
+      : await deps.cacheCleaner.clearAllNow();
+
+    const cache = await deps.cacheCleaner.getCacheStats();
+    return {
+      ok: true,
+      deletedMessages: cleanupRes.deletedMessages,
+      freedBytes: cleanupRes.freedBytes,
+      prunedLogs: cleanupRes.prunedLogs,
+      cache
+    };
+  });
+
+  // --- Groups Management ---
+  fastify.get('/api/groups', async () => {
+    return {
+      groups: deps.db.listGroups(),
+      tabStatuses: deps.watcherPool.getTabStatuses()
+    };
+  });
+
+  fastify.post('/api/groups/scan', async (_request, reply) => {
+    const context = deps.sessionManager.getContext();
+    if (!context) {
+      return reply.code(400).send({
+        error: 'Chưa có phiên trình duyệt hoạt động. Hãy mở đăng nhập hoặc bật chạy ngầm trước khi quét nhóm.'
+      });
+    }
+
+    try {
+      const groups = await deps.groupDiscovery.scanGroups(context);
+      const summary = deps.groupDiscovery.getLastScanSummary?.();
+      broadcast({ type: 'groups_updated', groups });
+      return {
+        groups,
+        tabStatuses: deps.watcherPool.getTabStatuses(),
+        ...(summary
+          ? {
+              discoveredCount: summary.discoveredCount,
+              groupCount: summary.groupCount
+            }
+          : {})
+      };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Không thể quét danh sách nhóm từ Messenger';
+      return reply.code(400).send({ error: message });
+    }
+  });
+
+  fastify.delete('/api/groups/unmonitored', async () => {
+    const removedCount = deps.db.deleteUnmonitoredGroups();
+    const groups = deps.db.listGroups();
+    const tabStatuses = deps.watcherPool.getTabStatuses();
+    broadcast({ type: 'groups_updated', groups });
+    await broadcastState();
+    return {
+      ok: true,
+      removedCount,
+      groups,
+      tabStatuses
+    };
+  });
+
+  fastify.post<{ Body?: { url?: string; rawUrl?: string; name?: string } }>(
+    '/api/groups/manual',
+    async (request, reply) => {
+      const rawUrl = (request.body?.url ?? request.body?.rawUrl ?? '').trim();
+      const customName =
+        typeof request.body?.name === 'string' && request.body.name.trim().length > 0
+          ? request.body.name.trim()
+          : undefined;
+
+      if (!rawUrl) {
+        return reply.code(400).send({ error: 'Vui lòng nhập đường dẫn URL nhóm Messenger' });
+      }
+
+      try {
+        const group = deps.groupDiscovery.addManualGroupUrl(rawUrl, customName);
+        const groups = deps.db.listGroups();
+        broadcast({ type: 'groups_updated', groups });
+        return reply.code(201).send({ group, groups });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'URL nhóm không hợp lệ';
+        return reply.code(400).send({ error: message });
+      }
+    }
+  );
+
+  fastify.patch<{ Params: { threadId: string }; Body?: { isMonitored?: boolean } }>(
+    '/api/groups/:threadId',
+    async (request, reply) => {
+      if (typeof request.body?.isMonitored !== 'boolean') {
+        return reply.code(400).send({ error: 'Trường isMonitored (boolean) là bắt buộc' });
+      }
+
+      const updated = deps.db.setGroupMonitored(request.params.threadId, request.body.isMonitored);
+      if (!updated) {
+        return reply.code(404).send({ error: 'Không tìm thấy nhóm cần cập nhật' });
+      }
+
+      await deps.watcherPool.syncTabs();
+      const groups = deps.db.listGroups();
+      broadcast({ type: 'groups_updated', groups });
+      await broadcastState();
+
+      return {
+        group: updated,
+        tabStatuses: deps.watcherPool.getTabStatuses()
+      };
+    }
+  );
+
+  // --- Ignore List & Recent Senders ---
+  fastify.get('/api/ignore-list', async () => {
+    return {
+      rules: deps.db.listIgnoredUsers()
+    };
+  });
+
+  fastify.post<{
+    Body?: {
+      scopeThreadId?: string | null;
+      matchType?: IgnoreMatchType;
+      matchValue?: string;
+      note?: string;
+    };
+  }>('/api/ignore-list', async (request, reply) => {
+    const matchType = request.body?.matchType;
+    const matchValue = (request.body?.matchValue ?? '').trim();
+    const note = (request.body?.note ?? '').trim();
+    const scopeRaw = request.body?.scopeThreadId;
+    const scopeThreadId =
+      typeof scopeRaw === 'string' && scopeRaw.trim().length > 0 ? scopeRaw.trim() : null;
+
+    if (matchType !== 'sender_key' && matchType !== 'display_name') {
+      return reply.code(400).send({ error: 'Loại đối chiếu (matchType) không hợp lệ' });
+    }
+    if (!matchValue) {
+      return reply.code(400).send({ error: 'Giá trị tên hoặc định danh cần bỏ qua không được để trống' });
+    }
+
+    const effectiveMatchType: IgnoreMatchType = isLikelyProfileUrlOrUid(matchValue)
+      ? 'sender_key'
+      : matchType;
+
+    let resolvedSenderKey: string | null = null;
+    if (effectiveMatchType === 'sender_key') {
+      const normalized = normalizeSenderKey(matchValue);
+      if (/^[1-9]\d{4,24}$/.test(normalized)) {
+        resolvedSenderKey = normalized;
+      } else if (typeof deps.sessionManager.resolveProfileSenderKey === 'function') {
+        resolvedSenderKey = await deps.sessionManager
+          .resolveProfileSenderKey(matchValue)
+          .catch(() => null);
+      }
+    }
+
+    const rule = deps.db.addIgnoredUser({
+      scopeThreadId,
+      matchType: effectiveMatchType,
+      matchValue,
+      resolvedSenderKey,
+      note
+    });
+
+    return reply.code(201).send({ rule });
+  });
+
+  fastify.delete<{ Params: { id: string } }>('/api/ignore-list/:id', async (request, reply) => {
+    const id = Number(request.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ error: 'ID quy tắc không hợp lệ' });
+    }
+
+    const removed = deps.db.removeIgnoredUser(id);
+    if (!removed) {
+      return reply.code(404).send({ error: 'Không tìm thấy quy tắc bỏ qua' });
+    }
+
+    return { ok: true, removedId: id };
+  });
+
+  fastify.get<{ Querystring?: { limit?: string } }>('/api/recent-senders', async (request) => {
+    const parsedLimit = Number(request.query?.limit ?? 50);
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(200, Math.max(1, Math.floor(parsedLimit)))
+      : 50;
+
+    return {
+      senders: deps.db.listRecentSenders(limit)
+    };
+  });
+
+  // --- Scheduled Events & Event Delivery Logs ---
+  fastify.get('/api/events', async () => {
+    return {
+      events: deps.db.listScheduledEvents(),
+      deliveries: deps.db.listEventDeliveries(100)
+    };
+  });
+
+  fastify.post('/api/events', { bodyLimit: EVENT_BODY_LIMIT_BYTES }, async (request, reply) => {
+    let body: Record<string, unknown>;
+    try {
+      body = asBodyRecord(request.body);
+      const settings = deps.db.getSettings();
+      const title = parseEventTitle(body.title);
+      const content = parseEventContent(body.content);
+      const creatorFallback = settings.botName?.trim() || 'Quản trị viên';
+      const creatorName = parseCreatorName(body.creatorName, {
+        fallback: creatorFallback,
+        allowEmptyFallback: true
+      });
+      const targetScope = parseEventScope(body.targetScope, 'all_monitored');
+      const parsedThreadIds = parseTargetThreadIds(body.targetThreadIds, []);
+      if (targetScope === 'specific' && parsedThreadIds.length === 0) {
+        throw new RequestValidationError('Vui lòng chọn ít nhất một nhóm nhận thông báo');
+      }
+      const targetThreadIds = targetScope === 'specific' ? parsedThreadIds : [];
+      const recurrence = parseEventRecurrence(body.recurrence, 'once');
+      if (body.sendImmediately !== undefined && typeof body.sendImmediately !== 'boolean') {
+        throw new RequestValidationError('Tham số sendImmediately phải là boolean');
+      }
+      const sendImmediately = body.sendImmediately === true;
+      const now = Date.now();
+      const eventAt = parseEventAt(body.eventAt, sendImmediately ? now : null);
+      const remindBeforeMinutes = parseRemindBeforeMinutes(body.remindBeforeMinutes, null);
+      if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+        throw new RequestValidationError('Tham số enabled phải là boolean');
+      }
+      const enabled =
+        sendImmediately && recurrence === 'once'
+          ? Boolean(deps.eventScheduler)
+          : sendImmediately && deps.eventScheduler
+            ? true
+            : (body.enabled ?? true);
+      const decodedUploads = decodeAndValidateUploads(body.uploads);
+
+      const nextRunAt = sendImmediately
+        ? recurrence === 'once'
+          ? null
+          : computeNextRunAtUtc7(eventAt, recurrence, now)
+        : eventAt;
+      const status = sendImmediately
+        ? deps.eventScheduler
+          ? recurrence === 'once'
+            ? 'running'
+            : 'scheduled'
+          : recurrence === 'once'
+            ? 'failed'
+            : enabled
+              ? 'scheduled'
+              : 'paused'
+        : enabled
+          ? 'scheduled'
+          : 'paused';
+      const initialLastError =
+        sendImmediately && !deps.eventScheduler ? 'Bộ lập lịch sự kiện chưa sẵn sàng' : null;
+
+      const created = deps.db.createScheduledEvent({
+        title,
+        content,
+        creatorName,
+        createdSource: 'dashboard',
+        targetScope,
+        targetThreadIds,
+        recurrence,
+        eventAt,
+        nextRunAt,
+        remindBeforeMinutes,
+        attachments: [],
+        enabled,
+        status,
+        lastError: initialLastError
+      });
+
+      try {
+        if (decodedUploads.length > 0) {
+          const savedAttachments = writeEventUploadsToDisk(
+            eventAttachmentsDir,
+            created.id,
+            decodedUploads
+          );
+          deps.db.updateScheduledEvent(created.id, { attachments: savedAttachments });
+        }
+      } catch (err) {
+        deps.db.deleteScheduledEvent(created.id);
+        removeEventAttachmentDir(eventAttachmentsDir, created.id);
+        throw err;
+      }
+
+      const event = deps.db.getScheduledEvent(created.id) ?? created;
+      broadcastEventsUpdated();
+
+      if (sendImmediately && deps.eventScheduler) {
+        let sendResult: { ok: boolean; sentCount: number; failedCount: number; error?: string };
+        try {
+          sendResult = await deps.eventScheduler.sendEventNow(event.id, {
+            markCompletedIfOnce: true
+          });
+        } catch (sendErr) {
+          sendResult = {
+            ok: false,
+            sentCount: 0,
+            failedCount: 0,
+            error:
+              sendErr instanceof Error && sendErr.message.trim().length > 0
+                ? sendErr.message
+                : 'Không thể gửi thông báo ngay lập tức'
+          };
+        }
+
+        const latestEvent = deps.db.getScheduledEvent(event.id);
+        if (
+          latestEvent &&
+          recurrence === 'once' &&
+          (latestEvent.status === 'running' || !sendResult.ok)
+        ) {
+          deps.db.updateScheduledEvent(event.id, {
+            enabled: false,
+            status: 'failed',
+            nextRunAt: null,
+            lastError:
+              sendResult.error?.trim() ||
+              latestEvent.lastError ||
+              'Không thể gửi thông báo ngay lập tức'
+          });
+        } else if (latestEvent && recurrence !== 'once' && !sendResult.ok) {
+          deps.db.updateScheduledEvent(event.id, {
+            lastError: sendResult.error?.trim() || 'Không thể gửi thông báo ngay lập tức'
+          });
+        }
+
+        broadcastEventsUpdated();
+        return reply.code(201).send({
+          event: deps.db.getScheduledEvent(event.id) ?? event,
+          sendResult
+        });
+      }
+
+      if (deps.eventScheduler) {
+        void Promise.resolve(deps.eventScheduler.runTickNow()).catch(() => {
+          // Non-blocking background scheduler kick
+        });
+      }
+
+      return reply.code(201).send({ event });
+    } catch (err) {
+      if (err instanceof RequestValidationError) {
+        return reply.code(400).send({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
+  fastify.put<{ Params: { id: string } }>(
+    '/api/events/:id',
+    { bodyLimit: EVENT_BODY_LIMIT_BYTES },
+    async (request, reply) => {
+    try {
+      const id = parsePositiveEventId(request.params.id);
+      const existing = deps.db.getScheduledEvent(id);
+      if (!existing) {
+        return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
+      }
+
+      const body = asBodyRecord(request.body);
+      const title = parseEventTitle(body.title, existing.title);
+      const content = parseEventContent(body.content, existing.content);
+      const creatorName = parseCreatorName(body.creatorName, {
+        fallback: existing.creatorName,
+        allowEmptyFallback: false
+      });
+      const targetScope = parseEventScope(body.targetScope, existing.targetScope);
+      const parsedThreadIds = parseTargetThreadIds(body.targetThreadIds, existing.targetThreadIds);
+      if (targetScope === 'specific' && parsedThreadIds.length === 0) {
+        throw new RequestValidationError('Vui lòng chọn ít nhất một nhóm nhận thông báo');
+      }
+      const targetThreadIds = targetScope === 'specific' ? parsedThreadIds : [];
+      const recurrence = parseEventRecurrence(body.recurrence, existing.recurrence);
+      const eventAt = parseEventAt(body.eventAt, existing.eventAt);
+      const remindBeforeMinutes = parseRemindBeforeMinutes(
+        body.remindBeforeMinutes,
+        existing.remindBeforeMinutes
+      );
+      if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+        throw new RequestValidationError('Tham số enabled phải là boolean');
+      }
+      const enabled = body.enabled ?? existing.enabled;
+
+      let keptAttachments = existing.attachments;
+      let removedAttachments: EventAttachment[] = [];
+      if (body.keepAttachmentPaths !== undefined) {
+        if (
+          !Array.isArray(body.keepAttachmentPaths) ||
+          body.keepAttachmentPaths.some((item) => typeof item !== 'string')
+        ) {
+          throw new RequestValidationError('Danh sách tệp giữ lại không hợp lệ');
+        }
+        const keepSet = new Set(body.keepAttachmentPaths.map((p) => path.resolve(p)));
+        keptAttachments = existing.attachments.filter((att) =>
+          keepSet.has(path.resolve(att.filePath))
+        );
+        removedAttachments = existing.attachments.filter(
+          (att) => !keepSet.has(path.resolve(att.filePath))
+        );
+      }
+
+      const decodedUploads = decodeAndValidateUploads(body.uploads, keptAttachments.length);
+
+      // Remove deleted attachment files before writing new uploads so replacing a same-named file works safely
+      if (removedAttachments.length > 0) {
+        removeEventAttachmentFiles(
+          eventAttachmentsDir,
+          id,
+          removedAttachments.map((att) => att.filePath)
+        );
+      }
+
+      const newAttachments =
+        decodedUploads.length > 0
+          ? writeEventUploadsToDisk(
+              eventAttachmentsDir,
+              id,
+              decodedUploads,
+              keptAttachments.map((att) => path.basename(att.filePath))
+            )
+          : [];
+
+      const updated = deps.db.updateScheduledEvent(id, {
+        title,
+        content,
+        creatorName,
+        targetScope,
+        targetThreadIds,
+        recurrence,
+        eventAt,
+        nextRunAt: eventAt,
+        remindBeforeMinutes,
+        lastReminderForRunAt: null,
+        attachments: [...keptAttachments, ...newAttachments],
+        enabled,
+        status: enabled ? 'scheduled' : 'paused',
+        lastError: null
+      });
+
+      broadcastEventsUpdated();
+      return { event: updated };
+    } catch (err) {
+      if (err instanceof RequestValidationError) {
+        return reply.code(400).send({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
+  fastify.patch<{ Params: { id: string } }>('/api/events/:id/toggle', async (request, reply) => {
+    try {
+      const id = parsePositiveEventId(request.params.id);
+      const body = asBodyRecord(request.body);
+      if (typeof body.enabled !== 'boolean') {
+        throw new RequestValidationError('Trường enabled (boolean) là bắt buộc');
+      }
+
+      const existing = deps.db.getScheduledEvent(id);
+      if (!existing) {
+        return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
+      }
+
+      const enabled = body.enabled;
+      const status = enabled
+        ? existing.nextRunAt
+          ? 'scheduled'
+          : 'completed'
+        : 'paused';
+      const updated = deps.db.updateScheduledEvent(id, { enabled, status });
+      broadcastEventsUpdated();
+      return { event: updated };
+    } catch (err) {
+      if (err instanceof RequestValidationError) {
+        return reply.code(400).send({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
+  fastify.post<{ Params: { id: string } }>('/api/events/:id/send-now', async (request, reply) => {
+    try {
+      const id = parsePositiveEventId(request.params.id);
+      const existing = deps.db.getScheduledEvent(id);
+      if (!existing) {
+        return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
+      }
+      if (!deps.eventScheduler) {
+        return reply.code(503).send({ error: 'Bộ lập lịch sự kiện chưa sẵn sàng' });
+      }
+
+      const result = await deps.eventScheduler.sendEventNow(id);
+      broadcastEventsUpdated();
+      return {
+        ok: result.ok,
+        result,
+        event: deps.db.getScheduledEvent(id)
+      };
+    } catch (err) {
+      if (err instanceof RequestValidationError) {
+        return reply.code(400).send({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
+  fastify.delete<{ Params: { id: string } }>('/api/events/:id', async (request, reply) => {
+    try {
+      const id = parsePositiveEventId(request.params.id);
+      let deleted = false;
+      if (deps.eventScheduler) {
+        deleted = await deps.eventScheduler.deleteEventWithFiles(id);
+      } else {
+        const removed = deps.db.deleteScheduledEvent(id);
+        deleted = removed !== null;
+        if (deleted) {
+          removeEventAttachmentDir(eventAttachmentsDir, id);
+        }
+      }
+
+      if (!deleted) {
+        return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
+      }
+
+      broadcastEventsUpdated();
+      return { ok: true, removedId: id };
+    } catch (err) {
+      if (err instanceof RequestValidationError) {
+        return reply.code(400).send({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
+  // --- Unsend Logs & App Settings ---
+  fastify.get<{ Querystring?: { limit?: string } }>('/api/logs', async (request) => {
+    const parsedLimit = Number(request.query?.limit ?? 100);
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(500, Math.max(1, Math.floor(parsedLimit)))
+      : 100;
+
+    return {
+      logs: deps.db.listUnsendLogs(limit)
+    };
+  });
+
+  fastify.get('/api/settings', async () => {
+    const raw = deps.db.getSettings();
+    return {
+      settings: {
+        ...raw,
+        adminPassword: ''
+      },
+      hasAdminPassword: Boolean(raw.adminPassword.trim())
+    };
+  });
+
+  fastify.put<{ Body?: Partial<AppSettings> & { clearAdminPassword?: boolean } }>(
+    '/api/settings',
+    async (request, reply) => {
+      const body = request.body ?? {};
+      const prev = deps.db.getSettings();
+      const patch: Partial<AppSettings> = {};
+
+      if (typeof body.listeningEnabled === 'boolean') {
+        patch.listeningEnabled = body.listeningEnabled;
+      }
+      if (typeof body.resendTemplate === 'string') {
+        const trimmed = body.resendTemplate.trim();
+        if (!trimmed) {
+          return reply.code(400).send({ error: 'Mẫu câu gửi lại không được để trống' });
+        }
+        patch.resendTemplate = trimmed;
+      }
+      if (typeof body.cacheTtlHours === 'number' && Number.isFinite(body.cacheTtlHours)) {
+        patch.cacheTtlHours = Math.max(1, Math.round(body.cacheTtlHours));
+      }
+      if (typeof body.maxCacheSizeMb === 'number' && Number.isFinite(body.maxCacheSizeMb)) {
+        patch.maxCacheSizeMb = Math.max(64, Math.round(body.maxCacheSizeMb));
+      }
+      if (body.clearAdminPassword === true) {
+        patch.adminPassword = '';
+      } else if (typeof body.adminPassword === 'string' && body.adminPassword.trim().length > 0) {
+        patch.adminPassword = body.adminPassword.trim();
+      }
+      if (typeof body.runOnStartup === 'boolean') {
+        patch.runOnStartup = body.runOnStartup;
+      }
+      if (typeof body.port === 'number' && Number.isInteger(body.port) && body.port > 0 && body.port <= 65535) {
+        patch.port = body.port;
+      }
+      if (typeof body.eventCommandsEnabled === 'boolean') {
+        patch.eventCommandsEnabled = body.eventCommandsEnabled;
+      }
+      if (typeof body.eventTemplate === 'string') {
+        const trimmed = body.eventTemplate.trim();
+        if (!trimmed) {
+          return reply.code(400).send({ error: 'Mẫu thông báo sự kiện không được để trống' });
+        }
+        patch.eventTemplate = trimmed;
+      }
+      if (
+        typeof body.eventInterGroupDelayMs === 'number' &&
+        Number.isFinite(body.eventInterGroupDelayMs)
+      ) {
+        patch.eventInterGroupDelayMs = Math.min(
+          15000,
+          Math.max(1000, Math.round(body.eventInterGroupDelayMs))
+        );
+      }
+
+      const settings = deps.db.updateSettings(patch);
+
+      if (
+        typeof patch.runOnStartup === 'boolean' &&
+        patch.runOnStartup !== prev.runOnStartup &&
+        deps.onRunOnStartupChange
+      ) {
+        await deps.onRunOnStartupChange(settings.runOnStartup);
+      }
+
+      if (
+        typeof patch.listeningEnabled === 'boolean' &&
+        patch.listeningEnabled !== prev.listeningEnabled
+      ) {
+        if (settings.listeningEnabled) {
+          deps.sessionManager.resumeMonitoring();
+        } else {
+          deps.sessionManager.pauseMonitoring();
+        }
+        await deps.watcherPool.syncTabs();
+        await broadcastState();
+      }
+
+      const hadPassword = prev.adminPassword.trim().length > 0;
+      const hasAdminPassword = settings.adminPassword.trim().length > 0;
+
+      return {
+        settings: {
+          ...settings,
+          adminPassword: ''
+        },
+        hasAdminPassword,
+        requiresRestartForRemoteBind: !hadPassword && hasAdminPassword
+      };
+    }
+  );
+
+  if (hasStaticUi) {
+    fastify.setNotFoundHandler((request, reply) => {
+      const rawUrl = request.raw.url ?? request.url;
+      if (rawUrl.startsWith('/api/') || rawUrl.startsWith('/ws')) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+      return reply.sendFile('index.html');
+    });
+  }
+
+  return {
+    fastify,
+    async listen(port: number, host = '127.0.0.1'): Promise<string> {
+      return await fastify.listen({ port, host });
+    },
+    broadcast,
+    broadcastState,
+    async close(): Promise<void> {
+      for (const client of wsClients) {
+        try {
+          client.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      wsClients.clear();
+      await fastify.close();
+    }
+  };
+}
