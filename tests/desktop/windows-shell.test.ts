@@ -654,19 +654,19 @@ describe('startApplication bootstrapper (src/index.ts)', () => {
 
     const schedWaitSpy = vi
       .spyOn(EventSchedulerService.prototype, 'waitForIdle')
-      .mockImplementation(async function (this: EventSchedulerService) {
+      .mockImplementation(async function (this: InstanceType<typeof EventSchedulerService>) {
         callOrder.push('scheduler.waitForIdle');
         return origSchedulerWait.call(this);
       });
     const cleanerWaitSpy = vi
       .spyOn(CacheCleaner.prototype, 'waitForIdle')
-      .mockImplementation(async function (this: CacheCleaner) {
+      .mockImplementation(async function (this: InstanceType<typeof CacheCleaner>) {
         callOrder.push('cleaner.waitForIdle');
         return origCleanerWait.call(this);
       });
     const dbCloseSpy = vi
       .spyOn(AppDatabase.prototype, 'close')
-      .mockImplementation(function (this: AppDatabase) {
+      .mockImplementation(function (this: InstanceType<typeof AppDatabase>) {
         callOrder.push('db.close');
         return origDbClose.call(this);
       });
