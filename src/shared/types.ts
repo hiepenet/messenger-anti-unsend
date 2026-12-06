@@ -3,6 +3,7 @@ export type SpecialIconType = 'like';
 export type IgnoreMatchType = 'sender_key' | 'display_name';
 export type UnsendAction = 'RESENT' | 'IGNORED' | 'FAILED';
 export type RuntimeStatus = 'STOPPED' | 'LOGIN_OPEN' | 'MONITORING' | 'PAUSED' | 'AUTH_REQUIRED';
+export type StorageMode = 'turso' | 'local';
 export type EventCreatedSource = 'dashboard' | 'chat';
 export type EventTargetScope = 'all_monitored' | 'specific';
 export type EventRecurrence = 'once' | 'daily' | 'weekly' | 'monthly';
@@ -137,6 +138,12 @@ export interface EventDeliveryLog {
   status: EventDeliveryStatus;
   errorMessage: string | null;
   deliveredAt: number;
+}
+
+export interface DbRowCounts {
+  cachedMessages: number;
+  unsendLogs: number;
+  eventDeliveries: number;
 }
 
 export type WsServerEvent =

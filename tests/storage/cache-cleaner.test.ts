@@ -3,7 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { AppDatabase } from '../../src/storage/database.js';
-import { CacheCleaner } from '../../src/storage/cache-cleaner.js';
+import {
+  CacheCleaner,
+  DEFAULT_CLEANUP_INTERVAL_MS,
+  MAX_CACHED_MESSAGES_ROWS,
+  MAX_EVENT_DELIVERIES_ROWS,
+  MAX_UNSEND_LOGS_ROWS,
+  OPPORTUNISTIC_INSERT_THRESHOLD
+} from '../../src/storage/cache-cleaner.js';
 
 describe('CacheCleaner', () => {
   let db: AppDatabase;
@@ -20,8 +27,8 @@ describe('CacheCleaner', () => {
     return filePath;
   }
 
-  beforeEach(() => {
-    db = new AppDatabase(':memory:');
+  beforeEach(async () => {
+    db = await AppDatabase.open(':memory:');
     mediaCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-unsend-cache-'));
     cleaner = new CacheCleaner(db, mediaCacheDir);
   });
@@ -32,12 +39,20 @@ describe('CacheCleaner', () => {
     fs.rmSync(mediaCacheDir, { recursive: true, force: true });
   });
 
+  it('exports the spec anti-overflow constants', () => {
+    expect(DEFAULT_CLEANUP_INTERVAL_MS).toBe(15 * 60 * 1000);
+    expect(MAX_CACHED_MESSAGES_ROWS).toBe(3000);
+    expect(MAX_UNSEND_LOGS_ROWS).toBe(1000);
+    expect(MAX_EVENT_DELIVERIES_ROWS).toBe(2000);
+    expect(OPPORTUNISTIC_INSERT_THRESHOLD).toBe(200);
+  });
+
   it('deletes cached messages and media files older than cacheTtlHours and cleans empty message directories', async () => {
     const f1 = writeAttachmentFile('msg_expired', 'photo.jpg', 1024);
     const f2 = writeAttachmentFile('msg_expired', 'clip.mp4', 2048);
     const f3 = writeAttachmentFile('msg_fresh', 'keep.jpg', 512);
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'msg_expired',
         threadId: 't1',
@@ -47,7 +62,7 @@ describe('CacheCleaner', () => {
         textContent: 'Tin cũ',
         hasOversizedMedia: false,
         unsendHandled: false,
-        createdAt: BASE_NOW - 25 * 3600_000 // 25h old (> default 24h TTL)
+        createdAt: BASE_NOW - 25 * 3600_000
       },
       [
         { localMsgId: 'msg_expired', mediaType: 'image', filePath: f1, fileSize: 1024, originalName: 'photo.jpg' },
@@ -55,7 +70,7 @@ describe('CacheCleaner', () => {
       ]
     );
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'msg_fresh',
         threadId: 't1',
@@ -65,7 +80,7 @@ describe('CacheCleaner', () => {
         textContent: 'Tin mới',
         hasOversizedMedia: false,
         unsendHandled: false,
-        createdAt: BASE_NOW - 2 * 3600_000 // 2h old
+        createdAt: BASE_NOW - 2 * 3600_000
       },
       [{ localMsgId: 'msg_fresh', mediaType: 'image', filePath: f3, fileSize: 512, originalName: 'keep.jpg' }]
     );
@@ -76,22 +91,22 @@ describe('CacheCleaner', () => {
       deletedMessages: 1,
       freedBytes: 3072,
       prunedLogs: 0,
-      prunedEventDeliveries: 0
+      prunedEventDeliveries: 0,
+      prunedEventBlobs: 0
     });
 
-    expect(db.getCachedMessage('msg_expired')).toBeNull();
+    expect(await db.getCachedMessage('msg_expired')).toBeNull();
     expect(fs.existsSync(f1)).toBe(false);
     expect(fs.existsSync(f2)).toBe(false);
     expect(fs.existsSync(path.join(mediaCacheDir, 'msg_expired'))).toBe(false);
     expect(fs.existsSync(mediaCacheDir)).toBe(true);
 
-    expect(db.getCachedMessage('msg_fresh')).not.toBeNull();
+    expect(await db.getCachedMessage('msg_fresh')).not.toBeNull();
     expect(fs.existsSync(f3)).toBe(true);
   });
 
   it('evicts oldest cached messages down to <= 80% watermark when total attachment bytes exceed maxCacheSizeMb', async () => {
-    // 1 MB = 1,048,576 bytes; 80% watermark = Math.floor(1,048,576 * 0.8) = 838,860 bytes
-    db.updateSettings({ maxCacheSizeMb: 1, cacheTtlHours: 24 });
+    await db.updateSettings({ maxCacheSizeMb: 1, cacheTtlHours: 24 });
 
     const items = [
       { id: 'm1', size: 200_000, ageMs: 40_000 },
@@ -104,7 +119,7 @@ describe('CacheCleaner', () => {
     for (const item of items) {
       const fp = writeAttachmentFile(item.id, 'data.bin', item.size);
       paths[item.id] = fp;
-      db.saveCachedMessage(
+      await db.saveCachedMessage(
         {
           localMsgId: item.id,
           threadId: 't1',
@@ -120,25 +135,22 @@ describe('CacheCleaner', () => {
       );
     }
 
-    // Total = 1,100,000 > 1,048,576.
-    // Evicting m1 leaves 900,000 (> 838,860), so m2 must also be evicted -> 600,000 (<= 838,860).
     const result = await cleaner.runCleanupNow(BASE_NOW);
     expect(result.deletedMessages).toBe(2);
     expect(result.freedBytes).toBe(500_000);
 
-    expect(db.getCachedMessage('m1')).toBeNull();
-    expect(db.getCachedMessage('m2')).toBeNull();
+    expect(await db.getCachedMessage('m1')).toBeNull();
+    expect(await db.getCachedMessage('m2')).toBeNull();
     expect(fs.existsSync(path.join(mediaCacheDir, 'm1'))).toBe(false);
     expect(fs.existsSync(path.join(mediaCacheDir, 'm2'))).toBe(false);
 
-    expect(db.getCachedMessage('m3')).not.toBeNull();
-    expect(db.getCachedMessage('m4')).not.toBeNull();
+    expect(await db.getCachedMessage('m3')).not.toBeNull();
+    expect(await db.getCachedMessage('m4')).not.toBeNull();
     expect(fs.existsSync(paths.m3)).toBe(true);
     expect(fs.existsSync(paths.m4)).toBe(true);
 
-    // Adding 250,000 bytes brings total to 850,000 (> 80% watermark, but <= 1 MB maxBytes) -> no eviction
     const f5 = writeAttachmentFile('m5', 'data.bin', 250_000);
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'm5',
         threadId: 't1',
@@ -158,11 +170,163 @@ describe('CacheCleaner', () => {
     expect(secondRun.freedBytes).toBe(0);
   });
 
+  it('enforces hard row ceilings on cached_messages, unsend_logs, and event_deliveries', async () => {
+    const cappedCleaner = new CacheCleaner(db, mediaCacheDir, {
+      maxCachedMessagesRows: 3,
+      maxUnsendLogsRows: 2,
+      maxEventDeliveriesRows: 2
+    });
+
+    for (let i = 0; i < 5; i++) {
+      const fp = writeAttachmentFile(`cap-${i}`, 'f.bin', 100);
+      await db.saveCachedMessage(
+        {
+          localMsgId: `cap-${i}`,
+          threadId: 't1',
+          senderName: 'User',
+          senderKey: 'u1',
+          isSelf: false,
+          textContent: `msg-${i}`,
+          hasOversizedMedia: false,
+          unsendHandled: false,
+          createdAt: BASE_NOW - (5 - i) * 1000
+        },
+        [{ localMsgId: `cap-${i}`, mediaType: 'file', filePath: fp, fileSize: 100, originalName: 'f.bin' }]
+      );
+    }
+
+    const nowSpy = vi.spyOn(Date, 'now');
+    for (let i = 0; i < 4; i++) {
+      nowSpy.mockReturnValueOnce(BASE_NOW - (4 - i) * 1000);
+      await db.recordUnsendLog({
+        threadId: 't1',
+        groupName: 'G1',
+        senderName: 'User',
+        textContent: `log-${i}`,
+        mediaCount: 0,
+        actionTaken: 'RESENT',
+        errorMessage: null
+      });
+    }
+
+    const ev = await db.createScheduledEvent({
+      title: 'Lịch',
+      content: 'Test',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'daily',
+      eventAt: BASE_NOW
+    });
+    for (let i = 0; i < 4; i++) {
+      nowSpy.mockReturnValueOnce(BASE_NOW - (4 - i) * 1000);
+      await db.recordEventDelivery({
+        eventId: ev.id,
+        occurrenceKey: `occ:${i}`,
+        kind: 'main',
+        threadId: 't1',
+        groupName: 'G1',
+        status: 'SENT',
+        errorMessage: null
+      });
+    }
+    nowSpy.mockRestore();
+
+    const res = await cappedCleaner.runCleanupNow(BASE_NOW);
+    expect(res).toEqual({
+      deletedMessages: 2,
+      freedBytes: 200,
+      prunedLogs: 2,
+      prunedEventDeliveries: 2,
+      prunedEventBlobs: 0
+    });
+
+    expect(await db.getCachedMessage('cap-0')).toBeNull();
+    expect(await db.getCachedMessage('cap-1')).toBeNull();
+    expect(await db.getCachedMessage('cap-2')).not.toBeNull();
+    expect(fs.existsSync(path.join(mediaCacheDir, 'cap-0'))).toBe(false);
+    expect(fs.existsSync(path.join(mediaCacheDir, 'cap-2', 'f.bin'))).toBe(true);
+
+    expect((await db.listUnsendLogs()).map((l) => l.textContent)).toEqual(['log-3', 'log-2']);
+    expect((await db.listEventDeliveries()).map((d) => d.occurrenceKey)).toEqual(['occ:3', 'occ:2']);
+  });
+
+  it('prunes blobs of completed/failed once events older than 7 days while preserving recurring and recent event blobs', async () => {
+    const nowSpy = vi.spyOn(Date, 'now');
+    const oldTime = BASE_NOW - 8 * 24 * 3600_000;
+    const recentTime = BASE_NOW - 2 * 24 * 3600_000;
+
+    nowSpy.mockReturnValue(oldTime);
+    const oldDoneOnce = await db.createScheduledEvent({
+      title: 'Once completed',
+      content: 'Xong',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'once',
+      eventAt: oldTime,
+      nextRunAt: null,
+      enabled: false,
+      status: 'completed'
+    });
+    const oldFailedOnce = await db.createScheduledEvent({
+      title: 'Once failed',
+      content: 'Lỗi',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'once',
+      eventAt: oldTime,
+      nextRunAt: null,
+      enabled: false,
+      status: 'failed'
+    });
+    const oldRecurring = await db.createScheduledEvent({
+      title: 'Weekly recurring',
+      content: 'Giữ lại',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'weekly',
+      eventAt: oldTime,
+      nextRunAt: BASE_NOW + 3600_000,
+      enabled: true,
+      status: 'scheduled'
+    });
+
+    nowSpy.mockReturnValue(recentTime);
+    const recentDoneOnce = await db.createScheduledEvent({
+      title: 'Recent once',
+      content: 'Mới xong',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'once',
+      eventAt: recentTime,
+      nextRunAt: null,
+      enabled: false,
+      status: 'completed'
+    });
+    nowSpy.mockRestore();
+
+    await db.saveEventAttachmentBlobs(oldDoneOnce.id, [{ fileName: '1.png', data: Buffer.from('1') }]);
+    await db.saveEventAttachmentBlobs(oldFailedOnce.id, [{ fileName: '2.png', data: Buffer.from('2') }]);
+    await db.saveEventAttachmentBlobs(oldRecurring.id, [{ fileName: '3.png', data: Buffer.from('3') }]);
+    await db.saveEventAttachmentBlobs(recentDoneOnce.id, [{ fileName: '4.png', data: Buffer.from('4') }]);
+
+    const res = await cleaner.runCleanupNow(BASE_NOW);
+    expect(res.prunedEventBlobs).toBe(2);
+    expect(await db.getEventAttachmentBlobs(oldDoneOnce.id)).toEqual([]);
+    expect(await db.getEventAttachmentBlobs(oldFailedOnce.id)).toEqual([]);
+    expect(await db.getEventAttachmentBlobs(oldRecurring.id)).toHaveLength(1);
+    expect(await db.getEventAttachmentBlobs(recentDoneOnce.id)).toHaveLength(1);
+  });
+
   it('prunes unsend_logs older than 7 days while keeping newer logs', async () => {
     const nowSpy = vi.spyOn(Date, 'now');
 
     nowSpy.mockReturnValueOnce(BASE_NOW - (7 * 24 * 3600_000 + 1_000));
-    db.recordUnsendLog({
+    await db.recordUnsendLog({
       threadId: 't1',
       groupName: 'Nhóm 1',
       senderName: 'Old User',
@@ -173,7 +337,7 @@ describe('CacheCleaner', () => {
     });
 
     nowSpy.mockReturnValueOnce(BASE_NOW - 6 * 24 * 3600_000);
-    const keptLog = db.recordUnsendLog({
+    const keptLog = await db.recordUnsendLog({
       threadId: 't1',
       groupName: 'Nhóm 1',
       senderName: 'Recent User',
@@ -188,7 +352,7 @@ describe('CacheCleaner', () => {
     const result = await cleaner.runCleanupNow(BASE_NOW);
     expect(result.prunedLogs).toBe(1);
 
-    const remainingLogs = db.listUnsendLogs();
+    const remainingLogs = await db.listUnsendLogs();
     expect(remainingLogs).toHaveLength(1);
     expect(remainingLogs[0].id).toBe(keptLog.id);
   });
@@ -200,7 +364,7 @@ describe('CacheCleaner', () => {
     const f2 = writeAttachmentFile('s1', 'b.jpg', 2500);
     const f3 = writeAttachmentFile('s3', 'c.jpg', 1000);
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 's1',
         threadId: 't1',
@@ -218,7 +382,7 @@ describe('CacheCleaner', () => {
       ]
     );
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 's2',
         threadId: 't1',
@@ -233,7 +397,7 @@ describe('CacheCleaner', () => {
       []
     );
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 's3',
         threadId: 't1',
@@ -261,7 +425,7 @@ describe('CacheCleaner', () => {
     });
   });
 
-  it('starts and stops periodic background cleanup cleanly', async () => {
+  it('starts and stops periodic background cleanup cleanly (including 10s startup delay on default interval)', async () => {
     vi.useFakeTimers();
     try {
       const spy = vi.spyOn(cleaner, 'runCleanupNow');
@@ -273,6 +437,50 @@ describe('CacheCleaner', () => {
       cleaner.stop();
       await vi.advanceTimersByTimeAsync(3_000);
       expect(spy).toHaveBeenCalledTimes(2);
+
+      spy.mockClear();
+      cleaner.start(); // Default 15m interval schedules 10s startup run
+      await vi.advanceTimersByTimeAsync(9_500);
+      expect(spy).toHaveBeenCalledTimes(0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      cleaner.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers debounced opportunistic cleanup when notifyMessageCached reaches threshold', async () => {
+    vi.useFakeTimers();
+    try {
+      const opportunisticCleaner = new CacheCleaner(db, mediaCacheDir, {
+        opportunisticThreshold: 3,
+        opportunisticDebounceMs: 1_000
+      });
+      const spy = vi.spyOn(opportunisticCleaner, 'runCleanupNow');
+
+      opportunisticCleaner.notifyMessageCached();
+      opportunisticCleaner.notifyMessageCached();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(spy).toHaveBeenCalledTimes(0);
+
+      // Reaching threshold triggers initial cleanup
+      opportunisticCleaner.notifyMessageCached();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      // Second burst within debounce window is deferred until debounce interval completes
+      opportunisticCleaner.notifyMessageCached();
+      opportunisticCleaner.notifyMessageCached();
+      opportunisticCleaner.notifyMessageCached();
+      opportunisticCleaner.notifyMessageCached();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(900);
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      opportunisticCleaner.stop();
     } finally {
       vi.useRealTimers();
     }
@@ -284,7 +492,7 @@ describe('CacheCleaner', () => {
     const nestedFile = path.join(nestedDir, 'pic.png');
     fs.writeFileSync(nestedFile, Buffer.alloc(1234, 0x42));
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'msg-abc',
         threadId: 'thread-999',
@@ -318,7 +526,7 @@ describe('CacheCleaner', () => {
   });
 
   it('prunes event_deliveries older than 30 days and checkpoints WAL during runCleanupNow()', async () => {
-    const ev = db.createScheduledEvent({
+    const ev = await db.createScheduledEvent({
       title: 'Nhắc lịch',
       content: 'Họp tuần',
       creatorName: 'Admin',
@@ -329,7 +537,7 @@ describe('CacheCleaner', () => {
     });
     const nowSpy = vi.spyOn(Date, 'now');
     nowSpy.mockReturnValueOnce(BASE_NOW - 31 * 24 * 3600_000);
-    db.recordEventDelivery({
+    await db.recordEventDelivery({
       eventId: ev.id,
       occurrenceKey: 'main:expired',
       kind: 'main',
@@ -339,7 +547,7 @@ describe('CacheCleaner', () => {
       errorMessage: null
     });
     nowSpy.mockReturnValueOnce(BASE_NOW - 5 * 24 * 3600_000);
-    db.recordEventDelivery({
+    await db.recordEventDelivery({
       eventId: ev.id,
       occurrenceKey: 'main:recent',
       kind: 'main',
@@ -354,6 +562,6 @@ describe('CacheCleaner', () => {
     const result = await cleaner.runCleanupNow(BASE_NOW);
     expect(result.prunedEventDeliveries).toBe(1);
     expect(walSpy).toHaveBeenCalledTimes(1);
-    expect(db.listEventDeliveries().map((d) => d.occurrenceKey)).toEqual(['main:recent']);
+    expect((await db.listEventDeliveries()).map((d) => d.occurrenceKey)).toEqual(['main:recent']);
   });
 });

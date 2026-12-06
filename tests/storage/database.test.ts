@@ -1,49 +1,184 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+const remoteMockState = vi.hoisted(() => ({
+  interceptRemoteToMemory: false,
+  capturedUrls: [] as Array<{ url: string; authToken?: string }>
+}));
+
+vi.mock('@libsql/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@libsql/client')>();
+  return {
+    ...actual,
+    createClient: (config: Parameters<typeof actual.createClient>[0]) => {
+      if (
+        remoteMockState.interceptRemoteToMemory &&
+        /^(?:libsql|https?):/i.test(config.url)
+      ) {
+        remoteMockState.capturedUrls.push({
+          url: config.url,
+          authToken: config.authToken
+        });
+        return actual.createClient({ url: ':memory:' });
+      }
+      return actual.createClient(config);
+    }
+  };
+});
+
 import { AppDatabase } from '../../src/storage/database.js';
 
 describe('AppDatabase', () => {
   let db: AppDatabase;
-  beforeEach(() => {
-    db = new AppDatabase(':memory:');
-  });
-  afterEach(() => {
-    db.close();
+  let tempDir: string;
+
+  beforeEach(async () => {
+    remoteMockState.interceptRemoteToMemory = false;
+    remoteMockState.capturedUrls = [];
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-unsend-db-'));
+    db = await AppDatabase.open(':memory:');
   });
 
-  it('provides spec default settings and persists partial updates', () => {
+  afterEach(async () => {
+    db.close();
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // On Windows, native libsql Statement wrappers retain Arc<Connection> until V8 GC finalizes them
+      v8.setFlagsFromString('--expose_gc');
+      const gc = vm.runInNewContext('gc') as () => void;
+      gc();
+      await new Promise((r) => setTimeout(r, 40));
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('provides spec default settings (including 80 MB cache cap) and persists partial updates', async () => {
     const defaults = db.getSettings();
     expect(defaults.listeningEnabled).toBe(true);
     expect(defaults.resendTemplate).toBe('[{{sender}}] vừa thu hồi: {{content}}');
     expect(defaults.cacheTtlHours).toBe(24);
-    expect(defaults.maxCacheSizeMb).toBe(2048);
+    expect(defaults.maxCacheSizeMb).toBe(80);
     expect(defaults.adminPassword).toBe('');
     expect(defaults.runOnStartup).toBe(false);
 
-    const updated = db.updateSettings({ cacheTtlHours: 12, botName: 'Bot Phụ', botSenderKey: 'bot.1' });
+    const updated = await db.updateSettings({
+      cacheTtlHours: 12,
+      botName: 'Bot Phụ',
+      botSenderKey: 'bot.1'
+    });
     expect(updated.cacheTtlHours).toBe(12);
     expect(updated.botName).toBe('Bot Phụ');
     expect(updated.botSenderKey).toBe('bot.1');
-    expect(updated.maxCacheSizeMb).toBe(2048);
+    expect(updated.maxCacheSizeMb).toBe(80);
   });
 
-  it('preserves isMonitored when upserting refreshed group metadata', () => {
-    db.upsertGroups([
-      { threadId: '1001', threadUrl: 'https://www.messenger.com/t/1001', name: 'Nhóm A', avatarUrl: null }
-    ]);
-    expect(db.listGroups()[0].isMonitored).toBe(false);
+  it('supports :memory:, local filesystem paths, file: URLs, and reports storageMode accurately', async () => {
+    expect(db.getStorageMode()).toBe('local');
 
-    db.setGroupMonitored('1001', true);
-    db.upsertGroups([
-      { threadId: '1001', threadUrl: 'https://www.messenger.com/t/1001', name: 'Nhóm A Đổi Tên', avatarUrl: 'https://img/1.png' }
-    ]);
-    const [group] = db.listGroups();
-    expect(group.name).toBe('Nhóm A Đổi Tên');
-    expect(group.avatarUrl).toBe('https://img/1.png');
-    expect(group.isMonitored).toBe(true);
+    const fileDbPath = path.join(tempDir, 'nested', 'local.db');
+    const fileDb = await AppDatabase.open(fileDbPath);
+    try {
+      expect(fileDb.getStorageMode()).toBe('local');
+      expect(fs.existsSync(fileDbPath)).toBe(true);
+      await fileDb.updateSettings({ botName: 'FileBot' });
+      await fileDb.checkpointWal();
+    } finally {
+      fileDb.close();
+    }
+
+    const fileUrlDb = await AppDatabase.open(pathToFileURL(fileDbPath).href);
+    try {
+      expect(fileUrlDb.getStorageMode()).toBe('local');
+      expect(fileUrlDb.getSettings().botName).toBe('FileBot');
+    } finally {
+      fileUrlDb.close();
+    }
+
+    remoteMockState.interceptRemoteToMemory = true;
+    const tursoDb = await AppDatabase.open({
+      url: 'libsql://my-db-org.turso.io',
+      authToken: 'test-token'
+    });
+    try {
+      expect(tursoDb.getStorageMode()).toBe('turso');
+      expect(remoteMockState.capturedUrls).toEqual([
+        { url: 'libsql://my-db-org.turso.io', authToken: 'test-token' }
+      ]);
+      await expect(tursoDb.checkpointWal()).resolves.toBeUndefined();
+    } finally {
+      tursoDb.close();
+    }
   });
 
-  it('manages global and per-group ignored_users rules', () => {
-    const rule = db.addIgnoredUser({
+  it('persists fbAppStateJson privately without exposing it in getSettings()', async () => {
+    expect(db.getFbAppStateJson()).toBe('');
+
+    const fileDbPath = path.join(tempDir, 'appstate.db');
+    const fileDb = await AppDatabase.open(fileDbPath);
+    const cookiePayload = JSON.stringify([{ key: 'c_user', value: '10001' }]);
+    try {
+      await fileDb.setFbAppStateJson(cookiePayload);
+      expect(fileDb.getFbAppStateJson()).toBe(cookiePayload);
+      const settings = fileDb.getSettings() as unknown as Record<string, unknown>;
+      expect('__fbAppStateJson' in settings).toBe(false);
+      expect('fbAppStateJson' in settings).toBe(false);
+    } finally {
+      fileDb.close();
+    }
+
+    const reopened = await AppDatabase.open(fileDbPath);
+    try {
+      expect(reopened.getFbAppStateJson()).toBe(cookiePayload);
+      await reopened.setFbAppStateJson('');
+      expect(reopened.getFbAppStateJson()).toBe('');
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('preserves isMonitored when upserting refreshed group metadata and supports clear/deleteUnmonitored caches', async () => {
+    await db.upsertGroups([
+      { threadId: '1001', threadUrl: 'https://www.messenger.com/t/1001', name: 'Nhóm A', avatarUrl: null },
+      { threadId: '1002', threadUrl: 'https://www.messenger.com/t/1002', name: 'Nhóm B', avatarUrl: null }
+    ]);
+    expect(db.listGroups().find((g) => g.threadId === '1001')?.isMonitored).toBe(false);
+
+    await db.setGroupMonitored('1001', true);
+    await db.upsertGroups([
+      {
+        threadId: '1001',
+        threadUrl: 'https://www.messenger.com/t/1001',
+        name: 'Nhóm A Đổi Tên',
+        avatarUrl: 'https://img/1.png'
+      }
+    ]);
+    const groupA = db.getGroup('1001');
+    expect(groupA?.name).toBe('Nhóm A Đổi Tên');
+    expect(groupA?.avatarUrl).toBe('https://img/1.png');
+    expect(groupA?.isMonitored).toBe(true);
+
+    // Mutating returned group does not affect RAM cache
+    if (groupA) {
+      groupA.name = 'MUTATED';
+    }
+    expect(db.getGroup('1001')?.name).toBe('Nhóm A Đổi Tên');
+
+    expect(await db.deleteUnmonitoredGroups()).toBe(1);
+    expect(db.listGroups().map((g) => g.threadId)).toEqual(['1001']);
+
+    expect(await db.clearGroups()).toBe(1);
+    expect(db.listGroups()).toEqual([]);
+    expect(db.getGroup('1001')).toBeNull();
+  });
+
+  it('manages global and per-group ignored_users rules in RAM cache', async () => {
+    const rule = await db.addIgnoredUser({
       scopeThreadId: '1001',
       matchType: 'display_name',
       matchValue: 'Nguyễn Văn B',
@@ -51,15 +186,21 @@ describe('AppDatabase', () => {
     });
     expect(rule.id).toBeGreaterThan(0);
     expect(db.listIgnoredUsers()).toHaveLength(1);
-    expect(db.removeIgnoredUser(rule.id)).toBe(true);
+
+    expect(await db.setIgnoredUserResolvedKey(rule.id, '1000999')).toBe(true);
+    expect(db.listIgnoredUsers()[0].resolvedSenderKey).toBe('1000999');
+    expect(await db.setIgnoredUserResolvedKey(999_999, 'nope')).toBe(false);
+
+    expect(await db.removeIgnoredUser(rule.id)).toBe(true);
     expect(db.listIgnoredUsers()).toHaveLength(0);
+    expect(await db.removeIgnoredUser(rule.id)).toBe(false);
   });
 
-  it('stores cached messages with attachments, updates edited text, exposes recent non-self senders, and atomically marks unsendHandled once', () => {
-    db.upsertGroups([
+  it('stores cached messages with attachments, updates edited text, exposes recent non-self senders, and atomically marks unsendHandled once', async () => {
+    await db.upsertGroups([
       { threadId: '1001', threadUrl: 'https://www.messenger.com/t/1001', name: 'Nhóm A', avatarUrl: null }
     ]);
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'm1',
         threadId: '1001',
@@ -73,7 +214,7 @@ describe('AppDatabase', () => {
       },
       [{ localMsgId: 'm1', mediaType: 'image', filePath: 'D:/tmp/1.jpg', fileSize: 1024, originalName: '1.jpg' }]
     );
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'm2',
         threadId: '1001',
@@ -88,18 +229,24 @@ describe('AppDatabase', () => {
       []
     );
 
-    expect(db.getCachedMessage('m1')?.attachments).toHaveLength(1);
-    db.updateCachedMessageText('m1', 'Xin chào đã sửa');
-    expect(db.getCachedMessage('m1')?.textContent).toBe('Xin chào đã sửa');
+    expect((await db.getCachedMessage('m1'))?.attachments).toHaveLength(1);
+    await db.updateCachedMessageText('m1', 'Xin chào đã sửa');
+    expect((await db.getCachedMessage('m1'))?.textContent).toBe('Xin chào đã sửa');
 
-    const senders = db.listRecentSenders();
+    await db.updateCachedMessageNativeSticker('m1', 'stk-123', 'https://cdn/stk.png');
+    expect((await db.getCachedMessage('m1'))?.stickerId).toBe('stk-123');
+    expect((await db.getCachedMessage('m1'))?.stickerUri).toBe('https://cdn/stk.png');
+
+    expect(await db.getBestSenderNameForKey('1001', 'user.a')).toBe('Nguyễn Văn A');
+
+    const senders = await db.listRecentSenders();
     expect(senders).toHaveLength(1);
     expect(senders[0]).toEqual(expect.objectContaining({ senderName: 'Nguyễn Văn A', groupName: 'Nhóm A' }));
 
-    expect(db.markUnsendHandled('m1')).toBe(true);
-    expect(db.markUnsendHandled('m1')).toBe(false);
+    expect(await db.markUnsendHandled('m1')).toBe(true);
+    expect(await db.markUnsendHandled('m1')).toBe(false);
 
-    const log = db.recordUnsendLog({
+    const log = await db.recordUnsendLog({
       threadId: '1001',
       groupName: 'Nhóm A',
       senderName: 'Nguyễn Văn A',
@@ -108,11 +255,11 @@ describe('AppDatabase', () => {
       actionTaken: 'RESENT',
       errorMessage: null
     });
-    expect(db.listUnsendLogs()[0].id).toBe(log.id);
+    expect((await db.listUnsendLogs())[0].id).toBe(log.id);
   });
 
-  it('persists specialIcon, supports decoupled addCachedAttachments, tracks isGroup on groups, and computes fast aggregate cache stats', () => {
-    db.upsertGroups([
+  it('persists specialIcon, supports decoupled addCachedAttachments, tracks isGroup on groups, and computes fast aggregate cache stats', async () => {
+    await db.upsertGroups([
       {
         threadId: 'g1',
         threadUrl: 'https://www.messenger.com/t/g1',
@@ -133,7 +280,7 @@ describe('AppDatabase', () => {
     expect(groups.find((g) => g.threadId === 'g1')?.isGroup).toBe(true);
     expect(groups.find((g) => g.threadId === 'dm1')?.isGroup).toBe(false);
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'm-like',
         threadId: 'g1',
@@ -148,9 +295,9 @@ describe('AppDatabase', () => {
       },
       []
     );
-    expect(db.getCachedMessage('m-like')?.specialIcon).toBe('like');
+    expect((await db.getCachedMessage('m-like'))?.specialIcon).toBe('like');
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'm-decoupled',
         threadId: 'g1',
@@ -165,7 +312,7 @@ describe('AppDatabase', () => {
       []
     );
 
-    db.addCachedAttachments(
+    await db.addCachedAttachments(
       'm-decoupled',
       [
         {
@@ -179,25 +326,25 @@ describe('AppDatabase', () => {
       true
     );
 
-    const updated = db.getCachedMessage('m-decoupled');
+    const updated = await db.getCachedMessage('m-decoupled');
     expect(updated?.hasOversizedMedia).toBe(true);
     expect(updated?.attachments).toHaveLength(1);
     expect(updated?.attachments[0].fileSize).toBe(4096);
 
-    expect(db.getCacheAggregateStats()).toEqual({
+    expect(await db.getCacheAggregateStats()).toEqual({
       messageCount: 2,
       totalBytes: 4096
     });
   });
 
-  it('includes event bot default settings and persists partial updates', () => {
+  it('includes event bot default settings and persists partial updates', async () => {
     const defaults = db.getSettings();
     expect(defaults.eventCommandsEnabled).toBe(true);
     expect(defaults.eventTemplate).toContain('{{creator}}');
     expect(defaults.eventTemplate).toContain('{{content}}');
     expect(defaults.eventInterGroupDelayMs).toBe(2500);
 
-    const updated = db.updateSettings({
+    const updated = await db.updateSettings({
       eventCommandsEnabled: false,
       eventTemplate: 'Sự kiện {{title}}: {{content}} bởi {{creator}} lúc {{time}}',
       eventInterGroupDelayMs: 4000
@@ -212,10 +359,10 @@ describe('AppDatabase', () => {
     expect(reloaded.eventInterGroupDelayMs).toBe(4000);
   });
 
-  it('supports full scheduled_events CRUD, active thread upcoming query, and cascade delete', () => {
+  it('supports full scheduled_events CRUD, active thread upcoming query, and cascade delete', async () => {
     const baseTime = 1_800_000_000_000;
 
-    const evAll = db.createScheduledEvent({
+    const evAll = await db.createScheduledEvent({
       title: 'Họp tổng kết',
       content: 'Họp toàn team lúc 20h',
       creatorName: 'Admin',
@@ -237,7 +384,7 @@ describe('AppDatabase', () => {
       { filePath: 'D:/tmp/agenda.pdf', originalName: 'agenda.pdf', fileSize: 2048 }
     ]);
 
-    const evSpecificMatch = db.createScheduledEvent({
+    const evSpecificMatch = await db.createScheduledEvent({
       title: 'Nhắc deadline',
       content: 'Nộp báo cáo',
       creatorName: 'Minh',
@@ -252,7 +399,7 @@ describe('AppDatabase', () => {
       remindBeforeMinutes: null
     });
 
-    const evOtherThread = db.createScheduledEvent({
+    const evOtherThread = await db.createScheduledEvent({
       title: 'Nhóm khác',
       content: 'Chỉ gửi g-9',
       creatorName: 'Lan',
@@ -265,7 +412,7 @@ describe('AppDatabase', () => {
       nextRunAt: baseTime + 10_000
     });
 
-    const evPaused = db.createScheduledEvent({
+    const evPaused = await db.createScheduledEvent({
       title: 'Tạm dừng',
       content: 'Đã tắt',
       creatorName: 'Admin',
@@ -278,7 +425,7 @@ describe('AppDatabase', () => {
       status: 'paused'
     });
 
-    const evCompleted = db.createScheduledEvent({
+    const evCompleted = await db.createScheduledEvent({
       title: 'Đã xong',
       content: 'Hoàn tất',
       creatorName: 'Admin',
@@ -291,10 +438,10 @@ describe('AppDatabase', () => {
       status: 'completed'
     });
 
-    expect(db.getScheduledEvent(evAll.id)).toEqual(evAll);
-    expect(db.getScheduledEvent(999_999)).toBeNull();
+    expect(await db.getScheduledEvent(evAll.id)).toEqual(evAll);
+    expect(await db.getScheduledEvent(999_999)).toBeNull();
 
-    const allListed = db.listScheduledEvents();
+    const allListed = await db.listScheduledEvents();
     expect(allListed.map((e) => e.id)).toEqual([
       evOtherThread.id,
       evSpecificMatch.id,
@@ -303,11 +450,13 @@ describe('AppDatabase', () => {
       evPaused.id
     ]);
 
-    const upcomingForG1 = db.listActiveUpcomingEventsForThread('g-1');
+    const upcomingForG1 = await db.listActiveScheduledEventsForThread('g-1');
     expect(upcomingForG1.map((e) => e.id)).toEqual([evSpecificMatch.id, evAll.id]);
-    expect(db.listActiveUpcomingEventsForThread('g-1', 1).map((e) => e.id)).toEqual([evSpecificMatch.id]);
+    expect((await db.listActiveUpcomingEventsForThread('g-1', 1)).map((e) => e.id)).toEqual([
+      evSpecificMatch.id
+    ]);
 
-    const updated = db.updateScheduledEvent(evAll.id, {
+    const updated = await db.updateScheduledEvent(evAll.id, {
       title: 'Họp tổng kết Q4',
       nextRunAt: baseTime + 120_000,
       lastReminderForRunAt: baseTime + 60_000,
@@ -322,10 +471,9 @@ describe('AppDatabase', () => {
     expect(updated?.attachments).toEqual([
       { filePath: 'D:/tmp/q4.png', originalName: 'q4.png', fileSize: 512 }
     ]);
-    expect(db.updateScheduledEvent(999_999, { title: 'Nope' })).toBeNull();
+    expect(await db.updateScheduledEvent(999_999, { title: 'Nope' })).toBeNull();
 
-    // Verify deleteScheduledEvent returns deleted record and cascade-deletes event_deliveries
-    const delivery = db.recordEventDelivery({
+    const delivery = await db.recordEventDelivery({
       eventId: evAll.id,
       occurrenceKey: `main:${baseTime + 60_000}`,
       kind: 'main',
@@ -335,19 +483,112 @@ describe('AppDatabase', () => {
       errorMessage: null
     });
     expect(delivery).not.toBeNull();
-    expect(db.hasEventDelivery(evAll.id, `main:${baseTime + 60_000}`, 'g-1')).toBe(true);
+    expect(await db.hasEventDelivery(evAll.id, `main:${baseTime + 60_000}`, 'g-1')).toBe(true);
 
-    const deleted = db.deleteScheduledEvent(evAll.id);
+    const deleted = await db.deleteScheduledEvent(evAll.id);
     expect(deleted?.id).toBe(evAll.id);
     expect(deleted?.title).toBe('Họp tổng kết Q4');
-    expect(db.getScheduledEvent(evAll.id)).toBeNull();
-    expect(db.deleteScheduledEvent(evAll.id)).toBeNull();
-    expect(db.hasEventDelivery(evAll.id, `main:${baseTime + 60_000}`, 'g-1')).toBe(false);
-    expect(db.listEventDeliveries()).toHaveLength(0);
+    expect(await db.getScheduledEvent(evAll.id)).toBeNull();
+    expect(await db.deleteScheduledEvent(evAll.id)).toBeNull();
+    expect(await db.hasEventDelivery(evAll.id, `main:${baseTime + 60_000}`, 'g-1')).toBe(false);
+    expect(await db.listEventDeliveries()).toHaveLength(0);
   });
 
-  it('records event deliveries idempotently and lists them newest first', () => {
-    const ev = db.createScheduledEvent({
+  it('tracks getNextEventWakeAtMs() across reminder windows, updates, and deletions, and lists due events', async () => {
+    const baseTime = 1_900_000_000_000;
+    expect(db.getNextEventWakeAtMs()).toBeNull();
+
+    const ev1 = await db.createScheduledEvent({
+      title: 'Sự kiện có nhắc trước',
+      content: 'Nội dung',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'once',
+      eventAt: baseTime + 60 * 60_000,
+      nextRunAt: baseTime + 60 * 60_000,
+      remindBeforeMinutes: 15
+    });
+    const remindAt1 = baseTime + 45 * 60_000;
+    expect(db.getNextEventWakeAtMs()).toBe(remindAt1);
+
+    // Not due before remindAt1
+    expect(await db.listDueScheduledEvents(remindAt1 - 1)).toEqual([]);
+    // Due at remindAt1
+    expect((await db.listDueScheduledEvents(remindAt1)).map((e) => e.id)).toEqual([ev1.id]);
+
+    // Marking reminder sent advances wake watermark to nextRunAt
+    await db.updateScheduledEvent(ev1.id, { lastReminderForRunAt: baseTime + 60 * 60_000 });
+    expect(db.getNextEventWakeAtMs()).toBe(baseTime + 60 * 60_000);
+    expect(await db.listDueScheduledEvents(baseTime + 59 * 60_000)).toEqual([]);
+    expect((await db.listDueScheduledEvents(baseTime + 60 * 60_000)).map((e) => e.id)).toEqual([
+      ev1.id
+    ]);
+
+    // Earlier event shifts wake watermark earlier
+    const ev2 = await db.createScheduledEvent({
+      title: 'Sự kiện sớm hơn',
+      content: 'Sớm',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'daily',
+      eventAt: baseTime + 30 * 60_000,
+      nextRunAt: baseTime + 30 * 60_000,
+      remindBeforeMinutes: null
+    });
+    expect(db.getNextEventWakeAtMs()).toBe(baseTime + 30 * 60_000);
+
+    // Pausing ev2 restores ev1's nextRunAt
+    await db.updateScheduledEvent(ev2.id, { enabled: false, status: 'paused' });
+    expect(db.getNextEventWakeAtMs()).toBe(baseTime + 60 * 60_000);
+
+    // Deleting ev1 clears wake watermark back to null
+    await db.deleteScheduledEvent(ev1.id);
+    expect(db.getNextEventWakeAtMs()).toBeNull();
+  });
+
+  it('round-trips event_attachment_blobs as Buffers and deletes them on cascade', async () => {
+    const ev = await db.createScheduledEvent({
+      title: 'Sự kiện có file',
+      content: 'Đính kèm ảnh',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'once',
+      eventAt: 1_900_000_100_000
+    });
+
+    const buf1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const buf2 = Buffer.from('hello turso blob', 'utf8');
+    await db.saveEventAttachmentBlobs(ev.id, [
+      { fileName: 'b.txt', data: buf2 },
+      { fileName: 'a.png', data: buf1 }
+    ]);
+
+    const loaded1 = await db.getEventAttachmentBlobs(ev.id);
+    expect(loaded1).toHaveLength(2);
+    expect(loaded1[0].fileName).toBe('a.png');
+    expect(Buffer.isBuffer(loaded1[0].data)).toBe(true);
+    expect(loaded1[0].data.equals(buf1)).toBe(true);
+    expect(loaded1[1].fileName).toBe('b.txt');
+    expect(loaded1[1].data.equals(buf2)).toBe(true);
+
+    // Re-saving replaces existing blobs atomically
+    const buf3 = Buffer.from('replacement', 'utf8');
+    await db.saveEventAttachmentBlobs(ev.id, [{ fileName: 'c.bin', data: buf3 }]);
+    const loaded2 = await db.getEventAttachmentBlobs(ev.id);
+    expect(loaded2).toHaveLength(1);
+    expect(loaded2[0].fileName).toBe('c.bin');
+    expect(loaded2[0].data.equals(buf3)).toBe(true);
+
+    // Deleting scheduled event cascades to event_attachment_blobs
+    await db.deleteScheduledEvent(ev.id);
+    expect(await db.getEventAttachmentBlobs(ev.id)).toEqual([]);
+  });
+
+  it('records event deliveries idempotently and lists them newest first', async () => {
+    const ev = await db.createScheduledEvent({
       title: 'Thông báo',
       content: 'Nội dung',
       creatorName: 'Admin',
@@ -357,9 +598,9 @@ describe('AppDatabase', () => {
       eventAt: 1_800_000_100_000
     });
 
-    expect(db.hasEventDelivery(ev.id, 'main:1800000100000', 'g-1')).toBe(false);
+    expect(await db.hasEventDelivery(ev.id, 'main:1800000100000', 'g-1')).toBe(false);
 
-    const first = db.recordEventDelivery({
+    const first = await db.recordEventDelivery({
       eventId: ev.id,
       occurrenceKey: 'main:1800000100000',
       kind: 'main',
@@ -370,10 +611,9 @@ describe('AppDatabase', () => {
     });
     expect(first).not.toBeNull();
     expect(first?.id).toBeGreaterThan(0);
-    expect(db.hasEventDelivery(ev.id, 'main:1800000100000', 'g-1')).toBe(true);
+    expect(await db.hasEventDelivery(ev.id, 'main:1800000100000', 'g-1')).toBe(true);
 
-    // Duplicate (eventId, occurrenceKey, threadId) returns null without throwing
-    const duplicate = db.recordEventDelivery({
+    const duplicate = await db.recordEventDelivery({
       eventId: ev.id,
       occurrenceKey: 'main:1800000100000',
       kind: 'main',
@@ -384,7 +624,7 @@ describe('AppDatabase', () => {
     });
     expect(duplicate).toBeNull();
 
-    const second = db.recordEventDelivery({
+    const second = await db.recordEventDelivery({
       eventId: ev.id,
       occurrenceKey: 'reminder:1800000100000',
       kind: 'reminder',
@@ -395,23 +635,136 @@ describe('AppDatabase', () => {
     });
     expect(second).not.toBeNull();
 
-    const list = db.listEventDeliveries();
+    const list = await db.listEventDeliveries();
     expect(list).toHaveLength(2);
     expect(list.map((d) => d.id)).toEqual([second!.id, first!.id]);
-    expect(db.listEventDeliveries(1)).toHaveLength(1);
+    expect(await db.listEventDeliveries(1)).toHaveLength(1);
   });
 
-  it('caches settings in RAM without leaking mutations, supports per-group feature flags, prunes old event deliveries, and checkpoints WAL safely', () => {
-    // 1. Settings RAM cache returns fresh clones and refreshes on updateSettings
+  it('enforces row caps, prunes old logs/deliveries/once-blobs, chunks large deletes, and reports getTableRowCounts()', async () => {
+    const baseTime = 1_850_000_000_000;
+
+    // Insert 260 cached messages to test chunked deletes and pruneExcessCachedMessages
+    for (let i = 0; i < 260; i++) {
+      await db.saveCachedMessage(
+        {
+          localMsgId: `bulk-${i}`,
+          threadId: 't1',
+          senderName: 'User',
+          senderKey: 'u1',
+          isSelf: false,
+          textContent: `msg ${i}`,
+          hasOversizedMedia: false,
+          unsendHandled: false,
+          createdAt: baseTime + i
+        },
+        i < 5
+          ? [{ localMsgId: `bulk-${i}`, mediaType: 'image', filePath: `D:/tmp/${i}.jpg`, fileSize: 100, originalName: `${i}.jpg` }]
+          : []
+      );
+    }
+
+    const prunedMsgs = await db.pruneExcessCachedMessages(5);
+    expect(prunedMsgs.deletedCount).toBe(255);
+    expect(prunedMsgs.filePaths).toHaveLength(5);
+    expect(await db.getCacheAggregateStats()).toEqual({ messageCount: 5, totalBytes: 0 });
+    expect((await db.listCachedMessagesOldestFirst()).map((m) => m.localMsgId)).toEqual([
+      'bulk-255',
+      'bulk-256',
+      'bulk-257',
+      'bulk-258',
+      'bulk-259'
+    ]);
+
+    // Unsend logs TTL + maxRows cap
+    const nowSpy = vi.spyOn(Date, 'now');
+    for (let i = 0; i < 4; i++) {
+      nowSpy.mockReturnValueOnce(baseTime + i * 1000);
+      await db.recordUnsendLog({
+        threadId: 't1',
+        groupName: 'G1',
+        senderName: `U${i}`,
+        textContent: `log-${i}`,
+        mediaCount: 0,
+        actionTaken: 'RESENT',
+        errorMessage: null
+      });
+    }
+    nowSpy.mockRestore();
+
+    expect(await db.pruneUnsendLogs(baseTime + 500, 2)).toBe(2);
+    expect((await db.listUnsendLogs()).map((l) => l.textContent)).toEqual(['log-3', 'log-2']);
+
+    // Event deliveries TTL + maxRows cap
+    const evDoneOld = await db.createScheduledEvent({
+      title: 'Once done old',
+      content: 'Done',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'once',
+      eventAt: baseTime - 10 * 24 * 3600_000,
+      nextRunAt: null,
+      enabled: false,
+      status: 'completed'
+    });
+    const evRecurringOld = await db.createScheduledEvent({
+      title: 'Recurring old',
+      content: 'Keep blob',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'daily',
+      eventAt: baseTime,
+      nextRunAt: baseTime + 24 * 3600_000,
+      enabled: true,
+      status: 'scheduled'
+    });
+
+    await db.saveEventAttachmentBlobs(evDoneOld.id, [{ fileName: 'old.png', data: Buffer.from('old') }]);
+    await db.saveEventAttachmentBlobs(evRecurringOld.id, [{ fileName: 'keep.png', data: Buffer.from('keep') }]);
+
+    // Backdate evDoneOld.updated_at and evRecurringOld.updated_at > 7d ago? Wait: test pruneCompletedOnceEventBlobs with future cutoff
+    const futureCutoff = Date.now() + 60_000;
+    const prunedBlobs = await db.pruneCompletedOnceEventBlobs(futureCutoff);
+    expect(prunedBlobs).toBe(1);
+    expect(await db.getEventAttachmentBlobs(evDoneOld.id)).toEqual([]);
+    expect(await db.getEventAttachmentBlobs(evRecurringOld.id)).toHaveLength(1);
+
+    const deliveryNowSpy = vi.spyOn(Date, 'now');
+    for (let i = 0; i < 4; i++) {
+      deliveryNowSpy.mockReturnValueOnce(baseTime + i * 1000);
+      await db.recordEventDelivery({
+        eventId: evRecurringOld.id,
+        occurrenceKey: `k:${i}`,
+        kind: 'main',
+        threadId: 't1',
+        groupName: 'G1',
+        status: 'SENT',
+        errorMessage: null
+      });
+    }
+    deliveryNowSpy.mockRestore();
+
+    expect(await db.pruneEventDeliveries(baseTime + 500, 2)).toBe(2);
+    expect((await db.listEventDeliveries()).map((d) => d.occurrenceKey)).toEqual(['k:3', 'k:2']);
+
+    expect(await db.getTableRowCounts()).toEqual({
+      cachedMessages: 5,
+      unsendLogs: 2,
+      eventDeliveries: 2
+    });
+  });
+
+  it('caches settings in RAM without leaking mutations, supports per-group feature flags, prunes old event deliveries, and checkpoints WAL safely', async () => {
     const s1 = db.getSettings();
     s1.resendTemplate = 'MUTATED_EXTERNALLY';
     const s2 = db.getSettings();
     expect(s2.resendTemplate).not.toBe('MUTATED_EXTERNALLY');
-    db.updateSettings({ cacheTtlHours: 48 });
+    await db.updateSettings({ cacheTtlHours: 48 });
     expect(db.getSettings().cacheTtlHours).toBe(48);
 
-    // 2. Per-group feature toggles default to true and persist independently of upsertGroups
-    db.upsertGroups([
+    await db.upsertGroups([
       { threadId: 'g-feat', threadUrl: 'https://www.messenger.com/t/g-feat', name: 'Nhóm Tính Năng', avatarUrl: null }
     ]);
     const initial = db.getGroup('g-feat');
@@ -422,7 +775,7 @@ describe('AppDatabase', () => {
       botCommandsEnabled: true
     });
 
-    const updated = db.updateGroupSettings('g-feat', {
+    const updated = await db.updateGroupSettings('g-feat', {
       isMonitored: true,
       antiUnsendEnabled: false,
       botCommandsEnabled: true
@@ -433,9 +786,13 @@ describe('AppDatabase', () => {
       botCommandsEnabled: true
     });
 
-    // Re-upserting from a group scan must preserve custom per-group feature flags
-    db.upsertGroups([
-      { threadId: 'g-feat', threadUrl: 'https://www.messenger.com/t/g-feat', name: 'Nhóm Tính Năng Đổi Tên', avatarUrl: null }
+    await db.upsertGroups([
+      {
+        threadId: 'g-feat',
+        threadUrl: 'https://www.messenger.com/t/g-feat',
+        name: 'Nhóm Tính Năng Đổi Tên',
+        avatarUrl: null
+      }
     ]);
     expect(db.getGroup('g-feat')).toMatchObject({
       name: 'Nhóm Tính Năng Đổi Tên',
@@ -444,8 +801,7 @@ describe('AppDatabase', () => {
       botCommandsEnabled: true
     });
 
-    // 3. pruneEventDeliveriesOlderThan removes only old deliveries and checkpointWal does not throw on :memory:
-    const ev = db.createScheduledEvent({
+    const ev = await db.createScheduledEvent({
       title: 'Lịch hằng ngày',
       content: 'Điểm danh',
       creatorName: 'Admin',
@@ -456,7 +812,7 @@ describe('AppDatabase', () => {
     });
     const nowSpy = vi.spyOn(Date, 'now');
     nowSpy.mockReturnValueOnce(1_800_000_000_000 - 35 * 24 * 3600_000);
-    db.recordEventDelivery({
+    await db.recordEventDelivery({
       eventId: ev.id,
       occurrenceKey: 'main:old',
       kind: 'main',
@@ -466,7 +822,7 @@ describe('AppDatabase', () => {
       errorMessage: null
     });
     nowSpy.mockReturnValueOnce(1_800_000_000_000 - 2 * 24 * 3600_000);
-    db.recordEventDelivery({
+    await db.recordEventDelivery({
       eventId: ev.id,
       occurrenceKey: 'main:new',
       kind: 'main',
@@ -477,9 +833,9 @@ describe('AppDatabase', () => {
     });
     nowSpy.mockRestore();
 
-    const pruned = db.pruneEventDeliveriesOlderThan(1_800_000_000_000 - 30 * 24 * 3600_000);
+    const pruned = await db.pruneEventDeliveriesOlderThan(1_800_000_000_000 - 30 * 24 * 3600_000);
     expect(pruned).toBe(1);
-    expect(db.listEventDeliveries().map((d) => d.occurrenceKey)).toEqual(['main:new']);
-    expect(() => db.checkpointWal()).not.toThrow();
+    expect((await db.listEventDeliveries()).map((d) => d.occurrenceKey)).toEqual(['main:new']);
+    await expect(db.checkpointWal()).resolves.toBeUndefined();
   });
 });
