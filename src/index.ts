@@ -95,6 +95,8 @@ export async function startApplication(
   let botEngine: MqttBotEngine | null = null;
   let sessionManager: SessionManager | null = null;
   let serverHandle: Awaited<ReturnType<typeof createAppServer>> | null = null;
+  let eventScheduler: EventSchedulerService | null = null;
+  let trayHandle: { stop(): void } | null = null;
 
   try {
     const envAdminPassword = (options.adminPassword ?? env.ADMIN_PASSWORD ?? '').trim();
@@ -142,7 +144,7 @@ export async function startApplication(
     });
     botEngine.start();
 
-    const eventScheduler = new EventSchedulerService({
+    const scheduler = new EventSchedulerService({
       db,
       getSessionStatus: () => sessionManager!.getStatus(),
       sender: botEngine,
@@ -152,11 +154,12 @@ export async function startApplication(
         serverHandle?.broadcast(event);
       }
     });
+    eventScheduler = scheduler;
 
     const commandRouter = new BotCommandRouter({
       db,
       logger,
-      handlers: [createEventCommandHandler(eventScheduler)]
+      handlers: [createEventCommandHandler(scheduler)]
     });
 
     botEngine.setIncomingChatMessageHandler(async (msg) => {
@@ -164,6 +167,7 @@ export async function startApplication(
     });
 
     const shell = options.shell ?? new WindowsShell();
+    const canManageStartup = process.platform === 'win32' || Boolean(options.shell);
 
     serverHandle = await createAppServer({
       db,
@@ -171,12 +175,16 @@ export async function startApplication(
       sessionManager,
       groupDiscovery,
       watcherPool: botEngine,
-      eventScheduler,
+      eventScheduler: scheduler,
       eventAttachmentsDir,
       staticDir: fs.existsSync(path.join(staticUiDir, 'index.html')) ? staticUiDir : undefined,
-      onRunOnStartupChange: async (enabled) => {
-        await shell.setRunOnWindowsStartup(enabled, launcherPath);
-      }
+      ...(canManageStartup
+        ? {
+            onRunOnStartupChange: async (enabled) => {
+              await shell.setRunOnWindowsStartup(enabled, launcherPath);
+            }
+          }
+        : {})
     });
 
     const listenAddress = await serverHandle.listen(port, host);
@@ -185,14 +193,14 @@ export async function startApplication(
       host,
       storageMode: db.getStorageMode()
     });
-    eventScheduler.start();
+    scheduler.start();
     const boundAddress = serverHandle.fastify.server.address();
     const actualPort =
       typeof boundAddress === 'object' && boundAddress !== null ? boundAddress.port : port;
     const dashboardUrl = `http://127.0.0.1:${actualPort}`;
 
-    let trayHandle: { stop(): void } | null = null;
     let shuttingDown = false;
+    let shutdownPromise: Promise<void> | null = null;
     let autoResumePromise: Promise<void> | null = null;
 
     const shouldAutoResume =
@@ -205,7 +213,7 @@ export async function startApplication(
           if (ok && !shuttingDown) {
             await botEngine!.syncTabs();
             await serverHandle?.broadcastState();
-            void eventScheduler.runTickNow().catch(() => {});
+            void scheduler.runTickNow().catch(() => {});
           }
         } catch (err) {
           logger.error('Auto-resume headless session failed', err);
@@ -216,21 +224,28 @@ export async function startApplication(
       })();
     }
 
-    const shutdown = async (): Promise<void> => {
-      if (shuttingDown) return;
+    const shutdown = (): Promise<void> => {
+      if (shutdownPromise) {
+        return shutdownPromise;
+      }
       shuttingDown = true;
 
-      trayHandle?.stop();
-      eventScheduler.stop();
-      cacheCleaner.stop();
-      await botEngine!.stop();
-      await sessionManager!.stop();
-      if (autoResumePromise) {
-        await autoResumePromise.catch(() => {});
-      }
-      await serverHandle?.close();
-      db.close();
-      logger.info('Messenger Anti-Unsend shut down cleanly');
+      shutdownPromise = (async () => {
+        trayHandle?.stop();
+        scheduler.stop();
+        cacheCleaner.stop();
+        await botEngine!.stop();
+        await sessionManager!.stop();
+        if (autoResumePromise) {
+          await autoResumePromise.catch(() => {});
+        }
+        await serverHandle?.close();
+        await Promise.allSettled([scheduler.waitForIdle(), cacheCleaner.waitForIdle()]);
+        db.close();
+        logger.info('Messenger Anti-Unsend shut down cleanly');
+      })();
+
+      return shutdownPromise;
     };
 
     if (!headlessOnly) {
@@ -271,26 +286,35 @@ export async function startApplication(
       shutdown
     };
   } catch (err) {
+    trayHandle?.stop();
+    eventScheduler?.stop();
     cacheCleaner.stop();
     await botEngine?.stop().catch(() => {});
     await sessionManager?.stop().catch(() => {});
     await serverHandle?.close().catch(() => {});
+    await Promise.allSettled([
+      eventScheduler ? eventScheduler.waitForIdle() : Promise.resolve(),
+      cacheCleaner.waitForIdle()
+    ]);
     db.close();
     throw err;
   }
 }
 
-function parseCliArgs(argv: string[]): { headlessOnly: boolean; port?: number } {
-  let headlessOnly = false;
+export function parseCliArgs(argv: string[]): { headlessOnly?: boolean; port?: number } {
+  let headlessOnly: boolean | undefined;
   let port: number | undefined;
 
   for (const arg of argv) {
     if (arg === '--headless-only' || arg === '--server-mode') {
       headlessOnly = true;
     } else if (arg.startsWith('--port=')) {
-      const parsed = Number(arg.slice('--port='.length));
-      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
-        port = parsed;
+      const rawPort = arg.slice('--port='.length).trim();
+      if (rawPort.length > 0 && /^\d+$/.test(rawPort)) {
+        const parsed = Number(rawPort);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
+          port = parsed;
+        }
       }
     }
   }

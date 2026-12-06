@@ -70,11 +70,20 @@ export interface MessengerTransport {
 }
 
 const FATAL_AUTH_ERROR_RE =
-  /not logged in|checkpoint|login|account locked|1357001|1357004|session expired|invalid appstate/i;
+  /not logged in|checkpoint|login|account locked|1357001|1357004|session expired|invalid appstate|error retrieving userid|blocked by facebook|logging in from an unknown location/i;
 const WS3_GET_SEQ_ID_WRAPPER_RE = /failed to get sequence id[\s\S]*invalid appstate/i;
 const FATAL_AUTH_ERROR_CODES = new Set([1357001, 1357004]);
 const NUMERIC_UID_RE = /^[1-9]\d*$/;
 const BASE64_FORMAT_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const GENERIC_FACEBOOK_NAME_RE = /^(?:facebook|facebook user|messenger|unknown)$/i;
+
+export function isGenericFacebookName(name: string | null | undefined): boolean {
+  if (typeof name !== 'string') {
+    return true;
+  }
+  const trimmed = name.trim();
+  return trimmed.length === 0 || GENERIC_FACEBOOK_NAME_RE.test(trimmed);
+}
 
 function toIsoStringIfPresent(raw: unknown): string | undefined {
   if (typeof raw === 'string' && raw.trim()) {
@@ -92,13 +101,10 @@ export function normalizeFcaCookieEntry(raw: unknown): FcaCookieEntry | null {
   }
 
   const record = raw as Record<string, unknown>;
-  const rawKey =
-    typeof record.key === 'string'
-      ? record.key
-      : typeof record.name === 'string'
-        ? record.name
-        : '';
-  const key = rawKey.trim();
+  const key =
+    (typeof record.key === 'string' && record.key.trim()) ||
+    (typeof record.name === 'string' && record.name.trim()) ||
+    '';
   if (!key) {
     return null;
   }

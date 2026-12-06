@@ -50,6 +50,7 @@ export class CacheCleaner {
   private hasRunCleanup = false;
   private lastCleanupAtMs = 0;
   private activeCleanup: Promise<CleanupResult> | null = null;
+  private readonly pendingRuns = new Set<Promise<unknown>>();
 
   constructor(db: AppDatabase, mediaCacheDir: string, options: CacheCleanerOptions = {}) {
     this.db = db;
@@ -151,24 +152,37 @@ export class CacheCleaner {
     }
   }
 
-  private async serializedRun(fn: () => Promise<CleanupResult>): Promise<CleanupResult> {
-    while (this.activeCleanup !== null) {
-      try {
-        await this.activeCleanup;
-      } catch {
-        // Previous run failed; proceed cleanly with next cleanup run
-      }
+  async waitForIdle(): Promise<void> {
+    while (this.pendingRuns.size > 0) {
+      await Promise.allSettled([...this.pendingRuns]);
     }
+  }
 
-    const promise = fn();
-    this.activeCleanup = promise;
-    try {
-      return await promise;
-    } finally {
-      if (this.activeCleanup === promise) {
-        this.activeCleanup = null;
+  private serializedRun(fn: () => Promise<CleanupResult>): Promise<CleanupResult> {
+    const runPromise = (async () => {
+      while (this.activeCleanup !== null) {
+        try {
+          await this.activeCleanup;
+        } catch {
+          // Previous run failed; proceed cleanly with next cleanup run
+        }
       }
-    }
+
+      const promise = fn();
+      this.activeCleanup = promise;
+      try {
+        return await promise;
+      } finally {
+        if (this.activeCleanup === promise) {
+          this.activeCleanup = null;
+        }
+      }
+    })();
+
+    this.pendingRuns.add(runPromise);
+    return runPromise.finally(() => {
+      this.pendingRuns.delete(runPromise);
+    });
   }
 
   private async executeCleanup(nowMs: number): Promise<CleanupResult> {
@@ -184,17 +198,20 @@ export class CacheCleaner {
     const excessResult = await this.db.pruneExcessCachedMessages(this.maxCachedMessagesRows);
 
     const maxBytes = Math.max(0, settings.maxCacheSizeMb) * 1024 * 1024;
-    const remaining = await this.db.listCachedMessagesOldestFirst();
-    let currentBytes = remaining.reduce((sum, item) => sum + item.totalBytes, 0);
+    const stats = await this.db.getCacheAggregateStats();
 
     const evictedIds: string[] = [];
-    if (currentBytes > maxBytes) {
-      const targetBytes = Math.floor(maxBytes * QUOTA_WATERMARK_RATIO);
-      for (const item of remaining) {
-        if (currentBytes <= targetBytes) break;
-        if (item.totalBytes === 0 && maxBytes > 0) continue;
-        evictedIds.push(item.localMsgId);
-        currentBytes -= item.totalBytes;
+    if (stats.totalBytes > maxBytes) {
+      const remaining = await this.db.listCachedMessagesOldestFirst();
+      let currentBytes = remaining.reduce((sum, item) => sum + item.totalBytes, 0);
+      if (currentBytes > maxBytes) {
+        const targetBytes = Math.floor(maxBytes * QUOTA_WATERMARK_RATIO);
+        for (const item of remaining) {
+          if (currentBytes <= targetBytes) break;
+          if (item.totalBytes === 0 && maxBytes > 0) continue;
+          evictedIds.push(item.localMsgId);
+          currentBytes -= item.totalBytes;
+        }
       }
     }
 

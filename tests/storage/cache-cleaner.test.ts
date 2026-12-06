@@ -266,6 +266,7 @@ describe('CacheCleaner', () => {
       recurrence: 'once',
       eventAt: oldTime,
       nextRunAt: null,
+      attachments: [{ filePath: '/tmp/1.png', originalName: '1.png', fileSize: 1 }],
       enabled: false,
       status: 'completed'
     });
@@ -278,6 +279,7 @@ describe('CacheCleaner', () => {
       recurrence: 'once',
       eventAt: oldTime,
       nextRunAt: null,
+      attachments: [{ filePath: '/tmp/2.png', originalName: '2.png', fileSize: 1 }],
       enabled: false,
       status: 'failed'
     });
@@ -290,6 +292,7 @@ describe('CacheCleaner', () => {
       recurrence: 'weekly',
       eventAt: oldTime,
       nextRunAt: BASE_NOW + 3600_000,
+      attachments: [{ filePath: '/tmp/3.png', originalName: '3.png', fileSize: 1 }],
       enabled: true,
       status: 'scheduled'
     });
@@ -304,6 +307,7 @@ describe('CacheCleaner', () => {
       recurrence: 'once',
       eventAt: recentTime,
       nextRunAt: null,
+      attachments: [{ filePath: '/tmp/4.png', originalName: '4.png', fileSize: 1 }],
       enabled: false,
       status: 'completed'
     });
@@ -318,8 +322,12 @@ describe('CacheCleaner', () => {
     expect(res.prunedEventBlobs).toBe(2);
     expect(await db.getEventAttachmentBlobs(oldDoneOnce.id)).toEqual([]);
     expect(await db.getEventAttachmentBlobs(oldFailedOnce.id)).toEqual([]);
+    expect((await db.getScheduledEvent(oldDoneOnce.id))?.attachments).toEqual([]);
+    expect((await db.getScheduledEvent(oldFailedOnce.id))?.attachments).toEqual([]);
     expect(await db.getEventAttachmentBlobs(oldRecurring.id)).toHaveLength(1);
+    expect((await db.getScheduledEvent(oldRecurring.id))?.attachments).toHaveLength(1);
     expect(await db.getEventAttachmentBlobs(recentDoneOnce.id)).toHaveLength(1);
+    expect((await db.getScheduledEvent(recentDoneOnce.id))?.attachments).toHaveLength(1);
   });
 
   it('prunes unsend_logs older than 7 days while keeping newer logs', async () => {
@@ -563,5 +571,80 @@ describe('CacheCleaner', () => {
     expect(result.prunedEventDeliveries).toBe(1);
     expect(walSpy).toHaveBeenCalledTimes(1);
     expect((await db.listEventDeliveries()).map((d) => d.occurrenceKey)).toEqual(['main:recent']);
+  });
+
+  it('skips listCachedMessagesOldestFirst() when totalBytes <= maxBytes and checks aggregate stats first', async () => {
+    await db.updateSettings({ maxCacheSizeMb: 1, cacheTtlHours: 24 });
+    const fp = writeAttachmentFile('under-cap', 'small.bin', 1024);
+    await db.saveCachedMessage(
+      {
+        localMsgId: 'under-cap',
+        threadId: 't1',
+        senderName: 'User',
+        senderKey: 'u1',
+        isSelf: false,
+        textContent: 'small',
+        hasOversizedMedia: false,
+        unsendHandled: false,
+        createdAt: BASE_NOW - 1000
+      },
+      [{ localMsgId: 'under-cap', mediaType: 'file', filePath: fp, fileSize: 1024, originalName: 'small.bin' }]
+    );
+
+    const statsSpy = vi.spyOn(db, 'getCacheAggregateStats');
+    const listOldestSpy = vi.spyOn(db, 'listCachedMessagesOldestFirst');
+
+    const res = await cleaner.runCleanupNow(BASE_NOW);
+    expect(res.deletedMessages).toBe(0);
+    expect(statsSpy).toHaveBeenCalledTimes(1);
+    expect(listOldestSpy).not.toHaveBeenCalled();
+
+    // When totalBytes exceeds maxBytes, listCachedMessagesOldestFirst IS called to evict
+    const fpBig = writeAttachmentFile('over-cap', 'big.bin', 2 * 1024 * 1024);
+    await db.saveCachedMessage(
+      {
+        localMsgId: 'over-cap',
+        threadId: 't1',
+        senderName: 'User',
+        senderKey: 'u1',
+        isSelf: false,
+        textContent: 'big',
+        hasOversizedMedia: false,
+        unsendHandled: false,
+        createdAt: BASE_NOW - 500
+      },
+      [{ localMsgId: 'over-cap', mediaType: 'file', filePath: fpBig, fileSize: 2 * 1024 * 1024, originalName: 'big.bin' }]
+    );
+
+    await cleaner.runCleanupNow(BASE_NOW);
+    expect(listOldestSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('waitForIdle() resolves only after an in-flight cleanup run finishes', async () => {
+    let releaseExpired!: (ids: string[]) => void;
+    const origListExpired = db.listExpiredMessageIds.bind(db);
+    vi.spyOn(db, 'listExpiredMessageIds').mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          releaseExpired = (ids) => {
+            resolve(ids);
+          };
+        })
+    );
+
+    const runPromise = cleaner.runCleanupNow(BASE_NOW);
+    cleaner.stop();
+
+    let idleResolved = false;
+    const idlePromise = cleaner.waitForIdle().then(() => {
+      idleResolved = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(idleResolved).toBe(false);
+
+    releaseExpired(await origListExpired(BASE_NOW));
+    await Promise.all([runPromise, idlePromise]);
+    expect(idleResolved).toBe(true);
   });
 });

@@ -705,6 +705,7 @@ describe('AppDatabase', () => {
       recurrence: 'once',
       eventAt: baseTime - 10 * 24 * 3600_000,
       nextRunAt: null,
+      attachments: [{ filePath: '/tmp/old.png', originalName: 'old.png', fileSize: 3 }],
       enabled: false,
       status: 'completed'
     });
@@ -717,6 +718,7 @@ describe('AppDatabase', () => {
       recurrence: 'daily',
       eventAt: baseTime,
       nextRunAt: baseTime + 24 * 3600_000,
+      attachments: [{ filePath: '/tmp/keep.png', originalName: 'keep.png', fileSize: 4 }],
       enabled: true,
       status: 'scheduled'
     });
@@ -729,7 +731,9 @@ describe('AppDatabase', () => {
     const prunedBlobs = await db.pruneCompletedOnceEventBlobs(futureCutoff);
     expect(prunedBlobs).toBe(1);
     expect(await db.getEventAttachmentBlobs(evDoneOld.id)).toEqual([]);
+    expect((await db.getScheduledEvent(evDoneOld.id))?.attachments).toEqual([]);
     expect(await db.getEventAttachmentBlobs(evRecurringOld.id)).toHaveLength(1);
+    expect((await db.getScheduledEvent(evRecurringOld.id))?.attachments).toHaveLength(1);
 
     const deliveryNowSpy = vi.spyOn(Date, 'now');
     for (let i = 0; i < 4; i++) {

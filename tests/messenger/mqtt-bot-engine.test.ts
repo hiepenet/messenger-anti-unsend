@@ -1540,4 +1540,219 @@ describe('MqttBotEngine', () => {
       await sessionManager.stop();
     }
   });
+
+  it('ignores stale runEpoch continuations across rapid stop()/start(), ignores detached client listeners, skips download wait when antiUnsendEnabled is false, and filters Facebook User', async () => {
+    // 1. Pre-check antiUnsendEnabled === false BEFORE waitForPendingDownload (no 3s stall)
+    let releaseSlowImg!: () => void;
+    const slowImgGate = new Promise<void>((resolve) => {
+      releaseSlowImg = resolve;
+    });
+    let enteredSlowHttp!: () => void;
+    const enteredSlowHttpPromise = new Promise<void>((resolve) => {
+      enteredSlowHttp = resolve;
+    });
+
+    const { baseUrl } = await startHttpFixture(async (req, res) => {
+      if (req.url === '/slow-stall.png') {
+        enteredSlowHttp();
+        await slowImgGate;
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(MOCK_PNG.length) });
+        res.end(MOCK_PNG);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    let releaseUserLookup!: (val: Record<string, { name: string }>) => void;
+    let blocked90001Once = false;
+    const controlled = createControlledClient({
+      onGetUserInfo: async (ids) => {
+        if (ids.includes('90001') && !blocked90001Once) {
+          blocked90001Once = true;
+          return new Promise<Record<string, { name: string }>>((resolve) => {
+            releaseUserLookup = resolve;
+          });
+        }
+        if (ids.includes('90002')) {
+          return { '90002': { name: 'Facebook User' } };
+        }
+        return Object.fromEntries(ids.map((id) => [id, { name: `Real Name ${id}` }]));
+      }
+    });
+
+    // Keep an un-cleared callback handle to simulate a leaky client1 listener that keeps firing after disconnect/detach
+    let rawClient1OnEvent: ((ev: MqttIncomingEvent) => void) | null = null;
+    let rawClient1OnError: ((err: Error) => void) | null = null;
+    const leakyClient1: MessengerApiClient = {
+      ...controlled.client,
+      listen: vi.fn((onEvent, onError) => {
+        rawClient1OnEvent = onEvent;
+        rawClient1OnError = onError;
+        return () => {
+          // Intentionally do NOT clear callbacks to prove engine guards client !== this.attachedClient
+        };
+      })
+    };
+
+    const client2 = createControlledClient({ userNames: { '90003': 'Client2 User' } });
+    let connectAttempt = 0;
+    const transport: MessengerTransport = {
+      connect: vi.fn(async () => {
+        connectAttempt += 1;
+        return connectAttempt === 1 ? leakyClient1 : client2.client;
+      })
+    };
+    const sessionManager = new SessionManager({
+      db,
+      transport,
+      reconnectDelaysMs: [20, 50]
+    });
+    await sessionManager.connectWithAppState(createValidAppStateJson());
+
+    await db.upsertGroups([
+      {
+        threadId: 'group-1',
+        threadUrl: 'https://www.messenger.com/t/group-1',
+        name: 'Nhóm Chính',
+        avatarUrl: null,
+        isGroup: true
+      }
+    ]);
+    await db.setGroupMonitored('group-1', true);
+
+    const engine = new MqttBotEngine({
+      db,
+      sessionManager,
+      downloader: new MediaDownloader({ mediaCacheDir }),
+      actionLock: new TabActionLock(),
+      minSendDelayMs: 0,
+      pendingDownloadWaitMs: 3000
+    });
+    engine.start();
+
+    try {
+      // A. Generic 'Facebook User' must NOT poison userNameCache or DB
+      await db.saveCachedMessage(
+        {
+          localMsgId: 'mid.seed.90002',
+          threadId: 'group-1',
+          senderName: 'Tên Thật 90002',
+          senderKey: '90002',
+          isSelf: false,
+          textContent: 'seed',
+          hasOversizedMedia: false,
+          unsendHandled: false,
+          createdAt: Date.now() - 5000
+        },
+        []
+      );
+      rawClient1OnEvent!({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.fbuser.1',
+        senderId: '90002',
+        body: 'Test generic name',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+      await vi.waitFor(async () => {
+        const cached = await db.getCachedMessage('mid.fbuser.1');
+        expect(cached?.senderName).toBe('Tên Thật 90002');
+      });
+
+      // B. Pre-check antiUnsendEnabled === false skips 3000ms waitForPendingDownload
+      rawClient1OnEvent!({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.fastskip.1',
+        senderId: '90002',
+        body: 'Photo msg',
+        attachments: [{ type: 'photo', id: 'p1', url: `${baseUrl}/slow-stall.png`, filename: null, fileSize: null }],
+        timestampMs: Date.now()
+      });
+      await enteredSlowHttpPromise;
+      await db.updateGroupSettings('group-1', { antiUnsendEnabled: false });
+
+      const t0 = Date.now();
+      rawClient1OnEvent!({
+        type: 'message_unsend',
+        threadId: 'group-1',
+        messageId: 'mid.fastskip.1',
+        senderId: '90002',
+        deletionTimestampMs: Date.now()
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(Date.now() - t0).toBeLessThan(500);
+      expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+
+      // C. Stale inFlightDownloads & getUserInfo across stop()/start() epoch boundary
+      await db.updateGroupSettings('group-1', { antiUnsendEnabled: true });
+
+      // 1) Release slowImgGate AFTER stop() + start() -> epoch 1 download must NOT write attachments in epoch 2
+      await engine.stop();
+      engine.start();
+
+      // Re-emit mid.fastskip.1 in epoch 2? First verify releasing epoch 1's download does NOT add attachments to mid.fastskip.1!
+      releaseSlowImg();
+      await new Promise((r) => setTimeout(r, 40));
+      const fastSkipAfter = await db.getCachedMessage('mid.fastskip.1');
+      expect(fastSkipAfter?.attachments).toEqual([]);
+
+      // 2) Pending getUserInfo when stop() is called must NOT populate userNameCache once released
+      rawClient1OnEvent!({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.epoch.1',
+        senderId: '90001',
+        body: 'Epoch 1 message',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+      await vi.waitFor(() => expect(typeof releaseUserLookup).toBe('function'));
+
+      const stopPromise = engine.stop();
+      releaseUserLookup({ '90001': { name: 'Old Epoch Stale Name' } });
+      await stopPromise;
+      engine.start();
+
+      // New message from 90001 in new epoch must query fresh instead of using stale 'Old Epoch Stale Name'
+      rawClient1OnEvent!({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.epoch.2',
+        senderId: '90001',
+        body: 'Epoch 2 message',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+      await vi.waitFor(async () => {
+        const cached = await db.getCachedMessage('mid.epoch.2');
+        expect(cached?.senderName).toBe('Real Name 90001');
+      });
+
+      // D. Switch SessionManager to client2, then fire stale event/error from leaky client1 -> MUST be ignored!
+      await sessionManager.connectWithAppState(createValidAppStateJson());
+      expect(sessionManager.getClient()).toBe(client2.client);
+
+      rawClient1OnEvent!({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.stale.client1',
+        senderId: '90003',
+        body: 'Should be dropped',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+      rawClient1OnError!(new Error('Not logged in (1357001)'));
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(sessionManager.getStatus()).toBe('MONITORING');
+      expect(sessionManager.getClient()).toBe(client2.client);
+      expect(await db.getCachedMessage('mid.stale.client1')).toBeNull();
+    } finally {
+      releaseSlowImg();
+      await engine.stop();
+      await sessionManager.stop();
+    }
+  });
 });

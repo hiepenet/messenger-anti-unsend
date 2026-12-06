@@ -269,7 +269,7 @@ describe('render.yaml', () => {
     expect(content).toContain('name: messenger-anti-unsend');
     expect(content).toContain('runtime: node');
     expect(content).toContain('plan: free');
-    expect(content).toContain('buildCommand: npm ci && npm run build');
+    expect(content).toContain('buildCommand: npm ci --include=dev && npm run build');
     expect(content).toContain('startCommand: npm start');
     expect(content).toContain('healthCheckPath: /health');
     for (const key of [
@@ -555,5 +555,175 @@ describe('startApplication bootstrapper (src/index.ts)', () => {
       expect(disconnectSpy).toHaveBeenCalledTimes(1);
       await removeDirSafe(tmpRoot);
     }
+  });
+
+  it('guards onRunOnStartupChange on non-Windows platforms so toggling runOnStartup succeeds without reg.exe', async () => {
+    const os = await import('node:os');
+    const { startApplication } = await import('../../src/index.js');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'au-linux-startup-'));
+    const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
+    const setStartupSpy = vi
+      .spyOn(WindowsShell.prototype, 'setRunOnWindowsStartup')
+      .mockRejectedValue(new Error('spawn reg.exe ENOENT'));
+
+    try {
+      const app = await startApplication({
+        dataDir: path.join(tmpRoot, 'data'),
+        port: 0,
+        autoResumeSession: false
+      });
+
+      try {
+        const res = await fetch(`${app.dashboardUrl}/api/settings`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ runOnStartup: true })
+        });
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.settings.runOnStartup).toBe(true);
+        expect(setStartupSpy).not.toHaveBeenCalled();
+      } finally {
+        await app.shutdown();
+      }
+    } finally {
+      setStartupSpy.mockRestore();
+      platformSpy.mockRestore();
+      await removeDirSafe(tmpRoot);
+    }
+  });
+
+  it('cleans up trayHandle and eventScheduler if startup throws before returning', async () => {
+    const os = await import('node:os');
+    const { startApplication } = await import('../../src/index.js');
+    const { EventSchedulerService } = await import('../../src/core/event-scheduler.js');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'au-startup-err-'));
+    const trayStopSpy = vi.fn();
+    const schedulerStopSpy = vi.spyOn(EventSchedulerService.prototype, 'stop');
+
+    const fakeShell = {
+      openDashboardWindow: () => {
+        throw new Error('Failed to launch dashboard window');
+      },
+      startSystemTray: () => ({ stop: trayStopSpy }),
+      setRunOnWindowsStartup: vi.fn().mockResolvedValue(undefined)
+    };
+
+    try {
+      await expect(
+        startApplication({
+          dataDir: path.join(tmpRoot, 'data'),
+          port: 0,
+          headlessOnly: false,
+          autoResumeSession: false,
+          shell: fakeShell as never
+        })
+      ).rejects.toThrow('Failed to launch dashboard window');
+
+      expect(trayStopSpy).toHaveBeenCalledTimes(1);
+      expect(schedulerStopSpy).toHaveBeenCalled();
+    } finally {
+      schedulerStopSpy.mockRestore();
+      await removeDirSafe(tmpRoot);
+    }
+  });
+
+  it('shares a single shutdown promise for concurrent callers and awaits scheduler/cleaner idle before closing DB', async () => {
+    const os = await import('node:os');
+    const { startApplication } = await import('../../src/index.js');
+    const { EventSchedulerService } = await import('../../src/core/event-scheduler.js');
+    const { CacheCleaner } = await import('../../src/storage/cache-cleaner.js');
+    const { AppDatabase } = await import('../../src/storage/database.js');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'au-concurrent-shutdown-'));
+    let releaseConnect!: () => void;
+    const connectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    let enteredConnect!: () => void;
+    const enteredConnectPromise = new Promise<void>((resolve) => {
+      enteredConnect = resolve;
+    });
+
+    const callOrder: string[] = [];
+    const origSchedulerWait = EventSchedulerService.prototype.waitForIdle;
+    const origCleanerWait = CacheCleaner.prototype.waitForIdle;
+    const origDbClose = AppDatabase.prototype.close;
+
+    const schedWaitSpy = vi
+      .spyOn(EventSchedulerService.prototype, 'waitForIdle')
+      .mockImplementation(async function (this: EventSchedulerService) {
+        callOrder.push('scheduler.waitForIdle');
+        return origSchedulerWait.call(this);
+      });
+    const cleanerWaitSpy = vi
+      .spyOn(CacheCleaner.prototype, 'waitForIdle')
+      .mockImplementation(async function (this: CacheCleaner) {
+        callOrder.push('cleaner.waitForIdle');
+        return origCleanerWait.call(this);
+      });
+    const dbCloseSpy = vi
+      .spyOn(AppDatabase.prototype, 'close')
+      .mockImplementation(function (this: AppDatabase) {
+        callOrder.push('db.close');
+        return origDbClose.call(this);
+      });
+
+    const app = await startApplication({
+      dataDir: path.join(tmpRoot, 'data'),
+      port: 0,
+      headlessOnly: true,
+      fbAppStateJson: JSON.stringify([
+        { key: 'c_user', value: '1000888777666', domain: '.facebook.com', path: '/' },
+        { key: 'xs', value: 'xs_secret_123', domain: '.facebook.com', path: '/' }
+      ]),
+      transport: {
+        connect: async () => {
+          enteredConnect();
+          await connectGate;
+          throw new Error('Cancelled during shutdown');
+        }
+      }
+    });
+
+    try {
+      await enteredConnectPromise;
+      const p1 = app.shutdown();
+      let p2Resolved = false;
+      const p2 = app.shutdown().then(() => {
+        p2Resolved = true;
+      });
+
+      await new Promise((r) => setTimeout(r, 30));
+      expect(p2Resolved).toBe(false);
+
+      releaseConnect();
+      await Promise.all([p1, p2]);
+      expect(p2Resolved).toBe(true);
+      expect(dbCloseSpy).toHaveBeenCalledTimes(1);
+      expect(callOrder.indexOf('scheduler.waitForIdle')).toBeGreaterThanOrEqual(0);
+      expect(callOrder.indexOf('cleaner.waitForIdle')).toBeGreaterThanOrEqual(0);
+      expect(callOrder.indexOf('db.close')).toBeGreaterThan(callOrder.indexOf('scheduler.waitForIdle'));
+      expect(callOrder.indexOf('db.close')).toBeGreaterThan(callOrder.indexOf('cleaner.waitForIdle'));
+    } finally {
+      schedWaitSpy.mockRestore();
+      cleanerWaitSpy.mockRestore();
+      dbCloseSpy.mockRestore();
+      await removeDirSafe(tmpRoot);
+    }
+  });
+});
+
+describe('parseCliArgs (src/index.ts)', () => {
+  it('leaves headlessOnly undefined when omitted so auto-detection works on Linux/Render', async () => {
+    const mod = await import('../../src/index.js');
+    expect(mod.parseCliArgs([])).toEqual({ headlessOnly: undefined, port: undefined });
+    expect(mod.parseCliArgs(['--headless-only'])).toEqual({ headlessOnly: true, port: undefined });
+    expect(mod.parseCliArgs(['--server-mode', '--port=4123'])).toEqual({
+      headlessOnly: true,
+      port: 4123
+    });
   });
 });

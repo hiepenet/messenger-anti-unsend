@@ -826,7 +826,7 @@ export class AppDatabase {
             WHERE sender_key = ?
               AND is_self = 0
               AND TRIM(sender_name) != ''
-              AND sender_name != 'Unknown'
+              AND LOWER(TRIM(sender_name)) NOT IN ('unknown', 'facebook user', 'facebook', 'messenger')
             ORDER BY
               CASE WHEN thread_id = ? THEN 0 ELSE 1 END ASC,
               created_at DESC
@@ -1349,17 +1349,31 @@ export class AppDatabase {
   }
 
   async pruneCompletedOnceEventBlobs(cutoffMs: number): Promise<number> {
-    const rs = await this.client.execute({
-      sql: `DELETE FROM event_attachment_blobs
-            WHERE event_id IN (
-              SELECT id FROM scheduled_events
-              WHERE recurrence = 'once'
-                AND status IN ('completed', 'failed')
-                AND updated_at < ?
-            )`,
-      args: [cutoffMs]
-    });
-    return rs.rowsAffected;
+    const [deleteRs] = await this.client.batch(
+      [
+        {
+          sql: `DELETE FROM event_attachment_blobs
+                WHERE event_id IN (
+                  SELECT id FROM scheduled_events
+                  WHERE recurrence = 'once'
+                    AND status IN ('completed', 'failed')
+                    AND updated_at < ?
+                )`,
+          args: [cutoffMs]
+        },
+        {
+          sql: `UPDATE scheduled_events
+                SET attachment_paths_json = '[]'
+                WHERE recurrence = 'once'
+                  AND status IN ('completed', 'failed')
+                  AND updated_at < ?
+                  AND attachment_paths_json != '[]'`,
+          args: [cutoffMs]
+        }
+      ],
+      'write'
+    );
+    return deleteRs.rowsAffected;
   }
 
   // --- Diagnostics & Maintenance ---

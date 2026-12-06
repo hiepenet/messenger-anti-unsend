@@ -1019,6 +1019,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       const initialLastError =
         sendImmediately && !deps.eventScheduler ? 'Bộ lập lịch sự kiện chưa sẵn sàng' : null;
 
+      const hasUploads = decodedUploads.length > 0;
       const created = await deps.db.createScheduledEvent({
         title,
         content,
@@ -1031,20 +1032,24 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         nextRunAt,
         remindBeforeMinutes,
         attachments: [],
-        enabled,
-        status,
+        enabled: hasUploads ? false : enabled,
+        status: hasUploads ? 'paused' : status,
         lastError: initialLastError
       });
 
       try {
-        if (decodedUploads.length > 0) {
+        if (hasUploads) {
           const { attachments: savedAttachments, blobs } = writeEventUploadsToDisk(
             eventAttachmentsDir,
             created.id,
             decodedUploads
           );
           await deps.db.saveEventAttachmentBlobs(created.id, blobs);
-          await deps.db.updateScheduledEvent(created.id, { attachments: savedAttachments });
+          await deps.db.updateScheduledEvent(created.id, {
+            enabled,
+            status,
+            attachments: savedAttachments
+          });
         }
       } catch (err) {
         await deps.db.deleteScheduledEvent(created.id);
@@ -1201,19 +1206,22 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           }
         }
 
-        const written =
-          decodedUploads.length > 0
-            ? writeEventUploadsToDisk(
-                eventAttachmentsDir,
-                id,
-                decodedUploads,
-                keptAttachments.map((att) => path.basename(att.filePath))
-              )
-            : { attachments: [], blobs: [] };
-
+        let written: { attachments: EventAttachment[]; blobs: EventBlobRecord[] } = {
+          attachments: [],
+          blobs: []
+        };
         let blobsOverwritten = false;
         let updated: Awaited<ReturnType<typeof deps.db.updateScheduledEvent>> = null;
         try {
+          if (decodedUploads.length > 0) {
+            written = writeEventUploadsToDisk(
+              eventAttachmentsDir,
+              id,
+              decodedUploads,
+              keptAttachments.map((att) => path.basename(att.filePath))
+            );
+          }
+
           if (attachmentsChanged) {
             await deps.db.saveEventAttachmentBlobs(id, [...keptResolved.blobs, ...written.blobs]);
             blobsOverwritten = true;

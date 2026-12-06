@@ -807,7 +807,7 @@ describe('EventSchedulerService', () => {
 
       senderImpl = async (threadId, payload) => {
         if (threadId === 'g1') {
-          throw new Error('Playwright target closed');
+          throw new Error('MQTT transport disconnected');
         }
         sentCalls.push({ threadId, text: payload.text });
         return { sent: true };
@@ -819,7 +819,7 @@ describe('EventSchedulerService', () => {
       expect(sentCalls[0].threadId).toBe('g2');
       const updated = (await db.getScheduledEvent(ev.id))!;
       expect(updated.status).toBe('completed');
-      expect(updated.lastError).toBe('Playwright target closed');
+      expect(updated.lastError).toBe('MQTT transport disconnected');
       const deliveries = await db.listEventDeliveries();
       expect(deliveries.find((d) => d.threadId === 'g1')?.status).toBe('FAILED');
       expect(deliveries.find((d) => d.threadId === 'g2')?.status).toBe('SENT');
@@ -1143,6 +1143,111 @@ describe('EventSchedulerService', () => {
       expect(sentCalls[1].attachmentPaths).toEqual([inDirPath, expectedFallbackPath]);
       expect(fs.readFileSync(inDirPath).equals(pngBytes)).toBe(true);
       expect(fs.readFileSync(expectedFallbackPath).equals(notesBytes)).toBe(true);
+    });
+
+    it('omits missing attachments without Turso blobs, guards dot-segment fallback names, writes atomically without stray temp files, and supports waitForIdle()', async () => {
+      await seedGroups();
+      const missingPath = path.join(attachmentsDir, '999', 'aged-out.png');
+      const warnSpy = vi.fn();
+      const localScheduler = new EventSchedulerService({
+        db,
+        getSessionStatus: () => status,
+        sender,
+        eventAttachmentsDir: attachmentsDir,
+        logger: { info: vi.fn(), warn: warnSpy, error: vi.fn() },
+        onEvent: (ev) => emittedEvents.push(ev),
+        nowFn: () => nowMs,
+        sleepFn: async () => undefined
+      });
+
+      const agedOutEv = await db.createScheduledEvent({
+        title: 'Aged out',
+        content: 'Text still sends without missing attachment',
+        creatorName: 'Admin',
+        createdSource: 'dashboard',
+        targetScope: 'specific',
+        targetThreadIds: ['g1'],
+        recurrence: 'once',
+        eventAt: nowMs,
+        nextRunAt: nowMs,
+        attachments: [{ filePath: missingPath, originalName: 'aged-out.png', fileSize: 123 }]
+      });
+
+      await localScheduler.runTickNow();
+      expect(sentCalls).toHaveLength(1);
+      expect(sentCalls[0].attachmentPaths).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Guard '.' / '..' fallback on originalName + atomic write leaves no .tmp-* sibling files
+      const dotBlobBytes = Buffer.from('dot-guarded-payload', 'utf8');
+      const dotEv = await db.createScheduledEvent({
+        title: 'Dot guard',
+        content: 'Dot guard test',
+        creatorName: 'Admin',
+        createdSource: 'dashboard',
+        targetScope: 'specific',
+        targetThreadIds: ['g1'],
+        recurrence: 'once',
+        eventAt: nowMs + 1000,
+        nextRunAt: nowMs + 1000,
+        attachments: [{ filePath: '/nonexistent-outside-tmp/1/..', originalName: '..', fileSize: dotBlobBytes.byteLength }]
+      });
+      await db.saveEventAttachmentBlobs(dotEv.id, [{ fileName: '..', data: dotBlobBytes }]);
+
+      nowMs += 1000;
+      await localScheduler.runTickNow();
+      expect(sentCalls).toHaveLength(2);
+      const restoredPaths = sentCalls[1].attachmentPaths ?? [];
+      expect(restoredPaths).toHaveLength(1);
+      expect(restoredPaths[0]).toBe(path.join(attachmentsDir, String(dotEv.id), 'attachment'));
+      expect(fs.readFileSync(restoredPaths[0]).equals(dotBlobBytes)).toBe(true);
+      const dirEntries = fs.readdirSync(path.join(attachmentsDir, String(dotEv.id)));
+      expect(dirEntries).toEqual(['attachment']);
+
+      // waitForIdle() waits for in-flight runTickNow() to finish DB persistence after stop()
+      let releaseSend!: () => void;
+      const sendGate = new Promise<void>((resolve) => {
+        releaseSend = resolve;
+      });
+      let enteredSend!: () => void;
+      const enteredSendPromise = new Promise<void>((resolve) => {
+        enteredSend = resolve;
+      });
+      senderImpl = async (threadId, payload) => {
+        enteredSend();
+        await sendGate;
+        sentCalls.push({ threadId, text: payload.text });
+        return { sent: true };
+      };
+
+      const slowEv = await db.createScheduledEvent({
+        title: 'Slow tick',
+        content: 'Wait for idle',
+        creatorName: 'Admin',
+        createdSource: 'dashboard',
+        targetScope: 'specific',
+        targetThreadIds: ['g1'],
+        recurrence: 'once',
+        eventAt: nowMs + 1000,
+        nextRunAt: nowMs + 1000
+      });
+      nowMs += 1000;
+      const tickPromise = localScheduler.runTickNow();
+      await enteredSendPromise;
+      localScheduler.stop();
+
+      let idleDone = false;
+      const idlePromise = localScheduler.waitForIdle().then(() => {
+        idleDone = true;
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(idleDone).toBe(false);
+
+      releaseSend();
+      await Promise.all([tickPromise, idlePromise]);
+      expect(idleDone).toBe(true);
+      expect((await db.getScheduledEvent(slowEv.id))?.status).toBe('completed');
+      expect((await db.getScheduledEvent(agedOutEv.id))?.status).toBe('completed');
     });
   });
 });

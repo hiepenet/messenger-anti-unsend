@@ -13,6 +13,7 @@ import type {
   Ws3FcaUserInfo
 } from '../types/ws3-fca.js';
 import {
+  isGenericFacebookName,
   normalizeFcaCookieEntry,
   type FcaCookieEntry,
   type MessengerApiClient,
@@ -29,8 +30,11 @@ const DEFAULT_LOGIN_OPTIONS: Ws3FcaLoginOptions = {
   updatePresence: false,
   autoMarkDelivery: false,
   autoMarkRead: false,
-  online: false
+  online: false,
+  autoReconnect: false
 };
+
+const WS3_FCA_INTERNAL_CACHE_RE = /[\\/]node_modules[\\/]ws3-fca[\\/](?:module|src)[\\/]/i;
 
 const SUPPORTED_ATTACHMENT_KINDS = new Set<MqttAttachmentKind>([
   'photo',
@@ -266,7 +270,8 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
         if (!item || typeof item !== 'object') continue;
         const id = pickNonEmptyString(item.id, item.userID);
         if (id) {
-          result[id] = { name: typeof item.name === 'string' ? item.name : '' };
+          const rawName = typeof item.name === 'string' ? item.name.trim() : '';
+          result[id] = { name: isGenericFacebookName(rawName) ? '' : rawName };
         }
       }
       return result;
@@ -275,7 +280,8 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
     if (raw && typeof raw === 'object') {
       for (const [id, info] of Object.entries(raw)) {
         if (info && typeof info === 'object') {
-          result[id] = { name: typeof info.name === 'string' ? info.name : '' };
+          const rawName = typeof info.name === 'string' ? info.name.trim() : '';
+          result[id] = { name: isGenericFacebookName(rawName) ? '' : rawName };
         }
       }
     }
@@ -298,11 +304,13 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
       const threadId = pickNonEmptyString(thread.threadID);
       if (!threadId) continue;
 
-      const explicitName = pickNonEmptyString(thread.name, thread.threadName);
+      const rawExplicitName = pickNonEmptyString(thread.name, thread.threadName);
+      const explicitName =
+        rawExplicitName && !isGenericFacebookName(rawExplicitName) ? rawExplicitName : null;
       const participantNames = Array.isArray(thread.userInfo)
         ? thread.userInfo
             .map((u) => (typeof u?.name === 'string' ? u.name.trim() : ''))
-            .filter(Boolean)
+            .filter((name) => name.length > 0 && !isGenericFacebookName(name))
             .join(', ')
         : '';
 
@@ -321,9 +329,19 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
     threadId: string,
     payload: { body?: string; sticker?: string; attachmentPaths?: string[] }
   ): Promise<{ messageId?: string }> {
+    const attachmentPaths = payload.attachmentPaths ?? [];
+    for (const filePath of attachmentPaths) {
+      try {
+        await fs.promises.access(filePath, fs.constants.R_OK);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`Không thể đọc tệp đính kèm (${filePath}): ${detail}`);
+      }
+    }
+
     const streams: fs.ReadStream[] = [];
     try {
-      for (const filePath of payload.attachmentPaths ?? []) {
+      for (const filePath of attachmentPaths) {
         const stream = fs.createReadStream(filePath);
         // Prevent uncaught async ENOENT 'error' events from crashing Node before sendMessage rejects
         stream.on('error', () => {});
@@ -485,6 +503,12 @@ export class Ws3FcaTransport implements MessengerTransport {
       return this.customLogin;
     }
     const require = createRequire(import.meta.url);
+    const entryPath = require.resolve('ws3-fca');
+    for (const cacheKey of Object.keys(require.cache)) {
+      if (cacheKey === entryPath || WS3_FCA_INTERNAL_CACHE_RE.test(cacheKey)) {
+        delete require.cache[cacheKey];
+      }
+    }
     const mod = require('ws3-fca') as Ws3FcaModule;
     const loginFn = mod?.login ?? mod?.default?.login;
     if (typeof loginFn !== 'function') {

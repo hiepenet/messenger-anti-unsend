@@ -1,3 +1,4 @@
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -87,6 +88,7 @@ export class EventSchedulerService {
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickRunning = false;
+  private readonly activeOps = new Set<Promise<unknown>>();
   private readonly commandCooldowns = new Map<string, number>();
 
   constructor(deps: EventSchedulerServiceDeps) {
@@ -123,6 +125,19 @@ export class EventSchedulerService {
     }
   }
 
+  async waitForIdle(): Promise<void> {
+    while (this.activeOps.size > 0) {
+      await Promise.allSettled([...this.activeOps]);
+    }
+  }
+
+  private trackOp<T>(promise: Promise<T>): Promise<T> {
+    this.activeOps.add(promise);
+    return promise.finally(() => {
+      this.activeOps.delete(promise);
+    });
+  }
+
   async runTickNow(): Promise<void> {
     if (this.tickRunning) {
       return;
@@ -138,25 +153,36 @@ export class EventSchedulerService {
     }
 
     this.tickRunning = true;
-    try {
-      const candidates = await this.db.listDueScheduledEvents(now);
+    return this.trackOp(
+      (async () => {
+        try {
+          const candidates = await this.db.listDueScheduledEvents(now);
 
-      for (const candidate of candidates) {
-        if (this.getSessionStatus() !== 'MONITORING') {
-          break;
+          for (const candidate of candidates) {
+            if (this.getSessionStatus() !== 'MONITORING') {
+              break;
+            }
+            const current = await this.db.getScheduledEvent(candidate.id);
+            if (!current || !current.enabled || current.nextRunAt === null) {
+              continue;
+            }
+            await this.processScheduledEvent(current);
+          }
+        } finally {
+          this.tickRunning = false;
         }
-        const current = await this.db.getScheduledEvent(candidate.id);
-        if (!current || !current.enabled || current.nextRunAt === null) {
-          continue;
-        }
-        await this.processScheduledEvent(current);
-      }
-    } finally {
-      this.tickRunning = false;
-    }
+      })()
+    );
   }
 
   async sendEventNow(
+    eventId: number,
+    options?: { markCompletedIfOnce?: boolean }
+  ): Promise<SendEventNowResult> {
+    return this.trackOp(this.sendEventNowInternal(eventId, options));
+  }
+
+  private async sendEventNowInternal(
     eventId: number,
     options?: { markCompletedIfOnce?: boolean }
   ): Promise<SendEventNowResult> {
@@ -278,6 +304,10 @@ export class EventSchedulerService {
   }
 
   async deleteEventWithFiles(eventId: number): Promise<boolean> {
+    return this.trackOp(this.deleteEventWithFilesInternal(eventId));
+  }
+
+  private async deleteEventWithFilesInternal(eventId: number): Promise<boolean> {
     if (!Number.isInteger(eventId) || eventId <= 0) {
       return false;
     }
@@ -301,6 +331,10 @@ export class EventSchedulerService {
   }
 
   async handleIncomingChatMessage(input: IncomingChatMessageInput): Promise<boolean> {
+    return this.trackOp(this.handleIncomingChatMessageInternal(input));
+  }
+
+  private async handleIncomingChatMessageInternal(input: IncomingChatMessageInput): Promise<boolean> {
     if (input.isSelf) {
       return false;
     }
@@ -755,8 +789,8 @@ export class EventSchedulerService {
     const existenceFlags = await Promise.all(
       event.attachments.map(async (att) => {
         try {
-          await fs.access(att.filePath);
-          return true;
+          await fs.access(att.filePath, fsConstants.R_OK);
+          return (await fs.stat(att.filePath)).isFile();
         } catch {
           return false;
         }
@@ -773,8 +807,15 @@ export class EventSchedulerService {
     for (let i = 0; i < event.attachments.length; i += 1) {
       const att = event.attachments[i];
       if (existenceFlags[i]) {
-        resolvedPaths.push(att.filePath);
-        continue;
+        try {
+          await fs.access(att.filePath, fsConstants.R_OK);
+          if ((await fs.stat(att.filePath)).isFile()) {
+            resolvedPaths.push(att.filePath);
+            continue;
+          }
+        } catch {
+          // Fall through to Turso blob recovery if file became unreadable
+        }
       }
 
       const nativeBase = path.basename(att.filePath);
@@ -789,23 +830,49 @@ export class EventSchedulerService {
           filePath: att.filePath,
           originalName: att.originalName
         });
-        resolvedPaths.push(att.filePath);
         continue;
       }
 
       const rawBase = path.win32.basename(blob.fileName);
+      const origBase = path.win32.basename(att.originalName);
       const safeBlobName =
         rawBase && rawBase !== '.' && rawBase !== '..'
           ? rawBase
-          : path.win32.basename(att.originalName) || 'attachment';
+          : origBase && origBase !== '.' && origBase !== '..'
+            ? origBase
+            : 'attachment';
 
       const targetPath = this.isInsideEventAttachmentsDir(att.filePath)
         ? path.resolve(att.filePath)
         : path.join(this.eventAttachmentsDir, String(event.id), safeBlobName);
 
+      if (!this.isInsideEventAttachmentsDir(targetPath)) {
+        this.logger?.warn('Resolved event attachment path escapes attachment directory', {
+          eventId: event.id,
+          targetPath
+        });
+        continue;
+      }
+
       await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.writeFile(targetPath, blob.data);
-      resolvedPaths.push(targetPath);
+      const tempPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        await fs.writeFile(tempPath, blob.data);
+        await fs.rename(tempPath, targetPath);
+      } catch (writeErr) {
+        await fs.rm(tempPath, { force: true }).catch(() => {});
+        throw writeErr;
+      }
+
+      try {
+        await fs.access(targetPath, fsConstants.R_OK);
+        resolvedPaths.push(targetPath);
+      } catch {
+        this.logger?.warn('Restored event attachment is not readable on disk', {
+          eventId: event.id,
+          targetPath
+        });
+      }
     }
 
     return resolvedPaths;

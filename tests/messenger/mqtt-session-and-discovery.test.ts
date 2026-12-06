@@ -8,6 +8,7 @@ import type { AppLogger, RuntimeStatus } from '../../src/shared/types.js';
 import {
   isFatalFacebookAuthError,
   normalizeAppStateInput,
+  normalizeFcaCookieEntry,
   type FcaCookieEntry,
   type MessengerApiClient,
   type MessengerTransport,
@@ -239,6 +240,30 @@ describe('normalizeAppStateInput & isFatalFacebookAuthError', () => {
     // Bare wrapper without originalError falls back to wrapper message -> true
     expect(isFatalFacebookAuthError(new Error(wrapperMsg))).toBe(true);
   });
+
+  it('flags ws3-fca ERROR_RETRIEVING / unknown-location / blocked login messages as fatal auth', () => {
+    expect(
+      isFatalFacebookAuthError(
+        new Error(
+          'Error retrieving userID. This can be caused by many factors, including being blocked by Facebook for logging in from an unknown location. Try logging in with a browser to verify.'
+        )
+      )
+    ).toBe(true);
+    expect(isFatalFacebookAuthError(new Error('Error retrieving userID'))).toBe(true);
+    expect(isFatalFacebookAuthError(new Error('Blocked by Facebook'))).toBe(true);
+    expect(isFatalFacebookAuthError(new Error('Logging in from an unknown location'))).toBe(true);
+  });
+
+  it('falls back from whitespace-only key to name in normalizeFcaCookieEntry', () => {
+    expect(
+      normalizeFcaCookieEntry({ key: '   ', name: 'c_user', value: '10000123456' })
+    ).toEqual({
+      key: 'c_user',
+      value: '10000123456',
+      domain: '.facebook.com',
+      path: '/'
+    });
+  });
 });
 
 describe('Ws3FcaTransport', () => {
@@ -341,7 +366,8 @@ describe('Ws3FcaTransport', () => {
         updatePresence: false,
         autoMarkDelivery: false,
         autoMarkRead: false,
-        online: false
+        online: false,
+        autoReconnect: false
       },
       expect.any(Function)
     );
@@ -619,6 +645,97 @@ describe('Ws3FcaTransport', () => {
 
     resolveListen({ stop: stopEmitter });
     await vi.waitFor(() => expect(stopEmitter).toHaveBeenCalledTimes(1));
+  });
+
+  it('isolates ws3-fca module singletons (CookieJar/api/ctx) across resolveLoginFn() and connect() while keeping third-party deps cached', async () => {
+    const require = createRequire(import.meta.url);
+    const transport = new Ws3FcaTransport();
+    const resolveLogin = () =>
+      (transport as unknown as { resolveLoginFn(): Ws3FcaLoginFn }).resolveLoginFn();
+
+    const login1 = resolveLogin();
+    const axiosPkgKey = require.resolve('axios');
+    const cachedAxiosBefore = require.cache[axiosPkgKey];
+    const ws3UtilsKey = Object.keys(require.cache).find((k) =>
+      /[\\/]node_modules[\\/]ws3-fca[\\/]src[\\/]utils[\\/]index\.js$/i.test(k)
+    );
+    expect(ws3UtilsKey).toBeDefined();
+    const utils1 = require.cache[ws3UtilsKey!]!.exports as {
+      getJar(): { setCookieSync(cookie: string, url: string): void; getCookiesSync(url: string): unknown[] };
+    };
+    const jar1 = utils1.getJar();
+    jar1.setCookieSync('c_user=100001111111111; Domain=.facebook.com; Path=/', 'https://www.facebook.com');
+    expect(jar1.getCookiesSync('https://www.facebook.com')).toHaveLength(1);
+
+    const login2 = resolveLogin();
+    expect(login2).not.toBe(login1);
+    expect(require.cache[axiosPkgKey]).toBe(cachedAxiosBefore);
+
+    const utils2 = require.cache[ws3UtilsKey!]!.exports as typeof utils1;
+    const jar2 = utils2.getJar();
+    expect(jar2).not.toBe(jar1);
+    expect(jar2.getCookiesSync('https://www.facebook.com')).toHaveLength(0);
+
+    // connect() also clears ws3-fca cache before login()
+    const clientKey = Object.keys(require.cache).find((k) =>
+      /[\\/]node_modules[\\/]ws3-fca[\\/]src[\\/]core[\\/]client\.js$/i.test(k)
+    );
+    expect(clientKey).toBeDefined();
+    const clientModuleBeforeConnect = require.cache[clientKey!];
+
+    await expect(
+      transport.connect({} as unknown as FcaCookieEntry[])
+    ).rejects.toThrow(/Invalid appState format/i);
+    expect(require.cache[clientKey!]).not.toBe(clientModuleBeforeConnect);
+  });
+
+  it('rejects missing attachmentPath immediately in sendMessage before calling ws3-fca sendMessage', async () => {
+    const sendMessageSpy = vi.fn(async () => ({ messageID: 'm.never' }));
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: sendMessageSpy,
+      listenMqtt: async () => ({ stop: () => {} })
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+    const missingFile = path.join(tempDir, 'does-not-exist.png');
+
+    await expect(
+      client.sendMessage('888111', { body: 'Test', attachmentPaths: [missingFile] })
+    ).rejects.toThrow(/does-not-exist\.png/);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('normalizes ws3-fca generic fallback names (Facebook User, Unknown) to empty string in getUserInfo', async () => {
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => ({
+        '100': { name: 'Facebook User' },
+        '200': { name: 'Unknown' },
+        '300': { name: 'Nguyễn Văn Thật' }
+      }),
+      getThreadList: async () => [],
+      sendMessage: async () => ({ messageID: 'm1' }),
+      listenMqtt: async () => ({ stop: () => {} })
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+
+    expect(await client.getUserInfo(['100', '200', '300'])).toEqual({
+      '100': { name: '' },
+      '200': { name: '' },
+      '300': { name: 'Nguyễn Văn Thật' }
+    });
   });
 });
 
@@ -919,6 +1036,61 @@ describe('SessionManager (MQTT)', () => {
     await sm.stop();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(connectMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('ignores generic Facebook User fallback for botName, cancels late reconnect timers before attaching client, and preserves STOPPED when stopped mid-connect with fatal auth error', async () => {
+    vi.useFakeTimers();
+
+    // 1. Facebook User fallback must not overwrite/set botName; late handleStreamError during connect must not arm stray timer
+    let sm!: SessionManager;
+    let connectCallCount = 0;
+    const client1 = createMockClient({
+      getCurrentUserId: vi.fn(() => '100001234567890'),
+      getUserInfo: vi.fn(async () => ({
+        '100001234567890': { name: 'Facebook User' }
+      }))
+    });
+
+    let rejectSecondConnect!: (err: Error) => void;
+    const smTransport: MessengerTransport = {
+      connect: vi.fn(async () => {
+        connectCallCount += 1;
+        if (connectCallCount === 1) {
+          // Simulate a late transient stream error firing while connect() is resolving
+          sm.handleStreamError(new Error('Late transient socket drop'));
+          return client1;
+        }
+        return new Promise<MessengerApiClient>((_resolve, reject) => {
+          rejectSecondConnect = reject;
+        });
+      })
+    };
+
+    sm = new SessionManager({
+      db,
+      transport: smTransport,
+      envAppState: JSON.stringify(makeValidC3CCookies('100001234567890')),
+      reconnectDelaysMs: [50, 100],
+      logger: createMemoryLogger()
+    });
+
+    expect(await sm.startHeadlessSession()).toBe(true);
+    expect(sm.getStatus()).toBe('MONITORING');
+    expect(db.getSettings().botName).toBeNull();
+
+    // Advancing timers must NOT trigger a stray reconnect from the late handleStreamError
+    await vi.advanceTimersByTimeAsync(500);
+    expect(connectCallCount).toBe(1);
+
+    // 2. Calling stop() mid-connect when transport rejects with fatal auth error must keep STOPPED (not AUTH_REQUIRED)
+    const pendingConnect = sm.startHeadlessSession();
+    await vi.waitFor(() => expect(connectCallCount).toBe(2));
+    const pendingStop = sm.stop();
+    rejectSecondConnect(new Error('Not logged in (1357001)'));
+
+    expect(await pendingConnect).toBe(false);
+    await pendingStop;
+    expect(sm.getStatus()).toBe('STOPPED');
   });
 });
 

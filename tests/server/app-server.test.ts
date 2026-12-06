@@ -1381,6 +1381,130 @@ describe('createAppServer REST + WebSocket integration', () => {
     updateSpy.mockRestore();
   });
 
+  it('prevents 5s scheduler from firing POST /api/events before attachment/blob writes complete', async () => {
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    let enteredBlobs!: () => void;
+    const enteredBlobsPromise = new Promise<void>((resolve) => {
+      enteredBlobs = resolve;
+    });
+    let releaseBlobs!: () => void;
+    const blobsGate = new Promise<void>((resolve) => {
+      releaseBlobs = resolve;
+    });
+
+    const origSaveBlobs = db.saveEventAttachmentBlobs.bind(db);
+    const saveBlobsSpy = vi
+      .spyOn(db, 'saveEventAttachmentBlobs')
+      .mockImplementationOnce(async (eventId, blobs) => {
+        enteredBlobs();
+        await blobsGate;
+        return origSaveBlobs(eventId, blobs);
+      });
+
+    const dueAt = Date.now() - 1000;
+    const payloadBuf = Buffer.from('attachment-race-bytes', 'utf8');
+    const postPromise = server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        title: 'Due event with upload',
+        content: 'Do not send before attachment finishes',
+        creatorName: 'Admin',
+        eventAt: dueAt,
+        uploads: [{ fileName: 'poster.bin', base64Data: payloadBuf.toString('base64') }]
+      }
+    });
+
+    await enteredBlobsPromise;
+
+    // While blobs are still writing, event MUST stay disabled/paused so scheduler cannot pick it up early
+    const allMid = await db.listScheduledEvents();
+    expect(allMid).toHaveLength(1);
+    expect(allMid[0].enabled).toBe(false);
+    expect(allMid[0].status).toBe('paused');
+    expect(await db.listDueScheduledEvents(Date.now() + 60_000)).toEqual([]);
+    expect(db.getNextEventWakeAtMs()).toBeNull();
+
+    releaseBlobs();
+    const res = await postPromise;
+    saveBlobsSpy.mockRestore();
+
+    expect(res.statusCode).toBe(201);
+    const finalEvent = res.json().event;
+    expect(finalEvent.enabled).toBe(true);
+    expect(finalEvent.status).toBe('scheduled');
+    expect(finalEvent.attachments).toHaveLength(1);
+    expect((await db.listDueScheduledEvents(Date.now() + 60_000)).map((e) => e.id)).toEqual([
+      finalEvent.id
+    ]);
+  });
+
+  it('restores overwritten same-named removed files from removedDiskBackups if writeEventUploadsToDisk fails mid-batch during PUT /api/events/:id', async () => {
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    const bufAlpha = Buffer.from('alpha-keep-bytes', 'utf8');
+    const bufBeta = Buffer.from('beta-original-bytes', 'utf8');
+    const createRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Sự kiện rollback disk failure',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          { fileName: 'alpha.bin', base64Data: bufAlpha.toString('base64') },
+          { fileName: 'beta.bin', base64Data: bufBeta.toString('base64') }
+        ]
+      }
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json().event;
+    const alphaPath = created.attachments[0].filePath as string;
+    const betaPath = created.attachments[1].filePath as string;
+    const blockingGammaDir = path.join(path.dirname(betaPath), 'gamma.bin');
+    // Force writeFileSync on the 2nd upload ('gamma.bin') to fail with EISDIR after overwriting 'beta.bin'
+    fs.mkdirSync(blockingGammaDir, { recursive: true });
+
+    const putRes = await server.fastify.inject({
+      method: 'PUT',
+      url: `/api/events/${created.id}`,
+      payload: {
+        keepAttachmentPaths: [alphaPath],
+        uploads: [
+          { fileName: 'beta.bin', base64Data: Buffer.from('beta-overwritten', 'utf8').toString('base64') },
+          { fileName: 'gamma.bin', base64Data: Buffer.from('gamma-fails', 'utf8').toString('base64') }
+        ]
+      }
+    });
+
+    expect(putRes.statusCode).toBe(500);
+    expect(fs.existsSync(alphaPath)).toBe(true);
+    expect(fs.readFileSync(alphaPath)).toEqual(bufAlpha);
+    expect(fs.existsSync(betaPath)).toBe(true);
+    expect(fs.readFileSync(betaPath)).toEqual(bufBeta);
+    expect(await db.getEventAttachmentBlobs(created.id)).toEqual([
+      { fileName: 'alpha.bin', data: bufAlpha },
+      { fileName: 'beta.bin', data: bufBeta }
+    ]);
+  });
+
   it('sanitizes traversal attachment filenames, rejects >2MB single / >3 attachments and missing content, and enforces adminPassword on /api/events*', async () => {
     await db.updateSettings({ adminPassword: 'secret123' });
     const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');

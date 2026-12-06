@@ -9,7 +9,11 @@ import type { AppLogger, SpecialIconType, WsServerEvent } from '../shared/types.
 import type { CacheCleaner } from '../storage/cache-cleaner.js';
 import type { AppDatabase } from '../storage/database.js';
 import type { MediaDownloader } from './media-downloader.js';
-import type { MessengerApiClient, MqttIncomingEvent } from './mqtt-types.js';
+import {
+  isGenericFacebookName,
+  type MessengerApiClient,
+  type MqttIncomingEvent
+} from './mqtt-types.js';
 import type { SessionManager } from './session-manager.js';
 
 export type IncomingChatMessageHandler = (msg: IncomingBotMessage) => Promise<void> | void;
@@ -51,6 +55,7 @@ export class MqttBotEngine implements EventMessageSender {
   private readonly pendingDownloadWaitMs: number;
 
   private started = false;
+  private runEpoch = 0;
   private attachedClient: MessengerApiClient | null = null;
   private unsubClient: (() => void) | null = null;
   private unsubStatus: (() => void) | null = null;
@@ -86,6 +91,7 @@ export class MqttBotEngine implements EventMessageSender {
     if (this.started) {
       return;
     }
+    this.runEpoch += 1;
     this.started = true;
 
     this.unsubClient = this.sessionManager.addClientListener((client) => {
@@ -103,6 +109,7 @@ export class MqttBotEngine implements EventMessageSender {
       return;
     }
     this.started = false;
+    this.runEpoch += 1;
 
     this.unsubListen?.();
     this.unsubListen = null;
@@ -208,18 +215,25 @@ export class MqttBotEngine implements EventMessageSender {
       return;
     }
 
+    const epoch = this.runEpoch;
     this.unsubListen = client.listen(
       (event) => {
-        this.dispatchIncomingEvent(event);
+        if (!this.started || epoch !== this.runEpoch || client !== this.attachedClient) {
+          return;
+        }
+        this.dispatchIncomingEvent(event, epoch);
       },
       (err) => {
+        if (!this.started || epoch !== this.runEpoch || client !== this.attachedClient) {
+          return;
+        }
         this.sessionManager.handleStreamError(err);
       }
     );
   }
 
-  private dispatchIncomingEvent(event: MqttIncomingEvent): void {
-    if (!this.started) {
+  private dispatchIncomingEvent(event: MqttIncomingEvent, epoch: number): void {
+    if (!this.started || epoch !== this.runEpoch) {
       return;
     }
 
@@ -232,7 +246,7 @@ export class MqttBotEngine implements EventMessageSender {
       if (this.isBotOrSelfSender(event.senderId, this.sessionManager.getClient())) {
         return;
       }
-      this.enqueueThreadIngest(event.threadId, () => this.handleIncomingMessage(event));
+      this.enqueueThreadIngest(event.threadId, epoch, () => this.handleIncomingMessage(event, epoch));
       return;
     }
 
@@ -240,7 +254,12 @@ export class MqttBotEngine implements EventMessageSender {
       const priorIngest = this.threadIngestQueues.get(event.threadId) ?? Promise.resolve();
       const op = priorIngest
         .catch(() => {})
-        .then(() => this.handleMessageUnsent(event))
+        .then(() => {
+          if (!this.started || epoch !== this.runEpoch) {
+            return;
+          }
+          return this.handleMessageUnsent(event, epoch);
+        })
         .catch((err) => {
           this.logger?.warn('Error handling MQTT message_unsend event', {
             threadId: event.threadId,
@@ -255,11 +274,11 @@ export class MqttBotEngine implements EventMessageSender {
     }
   }
 
-  private enqueueThreadIngest(threadId: string, task: () => Promise<void>): void {
+  private enqueueThreadIngest(threadId: string, epoch: number, task: () => Promise<void>): void {
     const prev = this.threadIngestQueues.get(threadId) ?? Promise.resolve();
     const next = prev
       .then(async () => {
-        if (!this.started) {
+        if (!this.started || epoch !== this.runEpoch) {
           return;
         }
         await task();
@@ -278,11 +297,11 @@ export class MqttBotEngine implements EventMessageSender {
     this.threadIngestQueues.set(threadId, next);
   }
 
-  private enqueueCommand(threadId: string, task: () => Promise<void>): void {
+  private enqueueCommand(threadId: string, epoch: number, task: () => Promise<void>): void {
     const prev = this.commandQueues.get(threadId) ?? Promise.resolve();
     const next = prev
       .then(async () => {
-        if (!this.started) {
+        if (!this.started || epoch !== this.runEpoch) {
           return;
         }
         await task();
@@ -302,9 +321,10 @@ export class MqttBotEngine implements EventMessageSender {
   }
 
   private async handleIncomingMessage(
-    event: Extract<MqttIncomingEvent, { type: 'message' }>
+    event: Extract<MqttIncomingEvent, { type: 'message' }>,
+    epoch: number
   ): Promise<void> {
-    if (!this.started) {
+    if (!this.started || epoch !== this.runEpoch) {
       return;
     }
 
@@ -318,8 +338,8 @@ export class MqttBotEngine implements EventMessageSender {
       return;
     }
 
-    const senderName = await this.resolveSenderName(event.threadId, event.senderId, client);
-    if (!this.started) {
+    const senderName = await this.resolveSenderName(event.threadId, event.senderId, client, epoch);
+    if (!this.started || epoch !== this.runEpoch) {
       return;
     }
 
@@ -362,17 +382,22 @@ export class MqttBotEngine implements EventMessageSender {
       )
     );
 
+    if (!this.started || epoch !== this.runEpoch) {
+      return;
+    }
+
     this.cacheCleaner?.notifyMessageCached();
 
     if (mediaAttachments.length > 0 && !this.inFlightDownloads.has(event.messageId)) {
-      const downloadPromise = (async () => {
+      let downloadPromise!: Promise<void>;
+      downloadPromise = (async () => {
         try {
           const result = await this.downloader.downloadAttachments(
             event.threadId,
             event.messageId,
             mediaAttachments
           );
-          if (!this.started) {
+          if (!this.started || epoch !== this.runEpoch) {
             return;
           }
           if (result.attachments.length > 0 || result.hasOversizedMedia) {
@@ -398,7 +423,9 @@ export class MqttBotEngine implements EventMessageSender {
             error: err instanceof Error ? err.message : String(err)
           });
         } finally {
-          this.inFlightDownloads.delete(event.messageId);
+          if (this.inFlightDownloads.get(event.messageId) === downloadPromise) {
+            this.inFlightDownloads.delete(event.messageId);
+          }
         }
       })();
       this.inFlightDownloads.set(event.messageId, downloadPromise);
@@ -420,9 +447,9 @@ export class MqttBotEngine implements EventMessageSender {
         textContent: event.body
       };
 
-      this.enqueueCommand(event.threadId, async () => {
+      this.enqueueCommand(event.threadId, epoch, async () => {
         const handler = this.onIncomingChatMessage;
-        if (!this.started || !handler) {
+        if (!this.started || epoch !== this.runEpoch || !handler) {
           return;
         }
         const currentGroup = this.db.getGroup(event.threadId);
@@ -442,9 +469,23 @@ export class MqttBotEngine implements EventMessageSender {
   }
 
   private async handleMessageUnsent(
-    event: Extract<MqttIncomingEvent, { type: 'message_unsend' }>
+    event: Extract<MqttIncomingEvent, { type: 'message_unsend' }>,
+    epoch: number
   ): Promise<void> {
-    if (!this.started) {
+    if (!this.started || epoch !== this.runEpoch) {
+      return;
+    }
+
+    const preStatus = this.sessionManager.getStatus();
+    const preSettings = this.db.getSettings();
+    const preGroup = this.db.getGroup(event.threadId);
+    if (
+      preStatus !== 'MONITORING' ||
+      !preSettings.listeningEnabled ||
+      !preGroup ||
+      !preGroup.isMonitored ||
+      preGroup.antiUnsendEnabled === false
+    ) {
       return;
     }
 
@@ -453,7 +494,7 @@ export class MqttBotEngine implements EventMessageSender {
       await this.waitForPendingDownload(inFlight);
     }
 
-    if (!this.started) {
+    if (!this.started || epoch !== this.runEpoch) {
       return;
     }
 
@@ -471,6 +512,9 @@ export class MqttBotEngine implements EventMessageSender {
     }
 
     const cached = await this.trackDbOp(this.db.getCachedMessage(event.messageId));
+    if (!this.started || epoch !== this.runEpoch) {
+      return;
+    }
     if (!cached || cached.isSelf || cached.unsendHandled) {
       return;
     }
@@ -548,6 +592,9 @@ export class MqttBotEngine implements EventMessageSender {
 
     try {
       await this.actionLock.runExclusive(event.threadId, async () => {
+        if (!this.started || epoch !== this.runEpoch) {
+          throw new Error('Bot engine đã dừng trước khi gửi lại tin nhắn');
+        }
         const client = this.sessionManager.getClient();
         if (!client || this.sessionManager.getStatus() !== 'MONITORING') {
           throw new Error('Phiên Messenger chưa sẵn sàng để gửi lại tin nhắn');
@@ -615,7 +662,8 @@ export class MqttBotEngine implements EventMessageSender {
   private resolveSenderName(
     threadId: string,
     senderId: string,
-    client: MessengerApiClient | null
+    client: MessengerApiClient | null,
+    epoch = this.runEpoch
   ): Promise<string> {
     const trimmedId = senderId.trim();
     if (!trimmedId) {
@@ -638,8 +686,10 @@ export class MqttBotEngine implements EventMessageSender {
         try {
           const info = await activeClient.getUserInfo([trimmedId]);
           const resolvedName = info?.[trimmedId]?.name?.trim();
-          if (resolvedName && resolvedName !== 'Unknown') {
-            this.setLruUserName(trimmedId, resolvedName);
+          if (resolvedName && !isGenericFacebookName(resolvedName)) {
+            if (this.started && epoch === this.runEpoch) {
+              this.setLruUserName(trimmedId, resolvedName);
+            }
             return resolvedName;
           }
         } catch {
@@ -650,7 +700,7 @@ export class MqttBotEngine implements EventMessageSender {
       const bestDbName = await this.trackDbOp(
         this.db.getBestSenderNameForKey(threadId, trimmedId)
       );
-      if (bestDbName && bestDbName.trim().length > 0) {
+      if (bestDbName && !isGenericFacebookName(bestDbName)) {
         return bestDbName.trim();
       }
       return `Người dùng ${trimmedId}`;

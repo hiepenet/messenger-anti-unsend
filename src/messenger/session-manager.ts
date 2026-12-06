@@ -3,6 +3,7 @@ import type { AppLogger, RuntimeStatus } from '../shared/types.js';
 import type { AppDatabase } from '../storage/database.js';
 import {
   isFatalFacebookAuthError,
+  isGenericFacebookName,
   normalizeAppStateInput,
   type FcaCookieEntry,
   type MessengerApiClient,
@@ -215,6 +216,12 @@ export class SessionManager {
       try {
         client = await this.transport.connect(cookies);
       } catch (err) {
+        if (this.intentionallyStopped) {
+          this.cancelReconnectTimer();
+          this.reconnectAttempt = 0;
+          this.setStatus('STOPPED');
+          return false;
+        }
         if (isFatalFacebookAuthError(err)) {
           this.logger?.warn('Facebook session requires re-authentication', err);
           this.intentionallyStopped = true;
@@ -247,6 +254,7 @@ export class SessionManager {
         return false;
       }
 
+      this.cancelReconnectTimer();
       this.client = client;
       this.reconnectAttempt = 0;
       this.startCookiePersistTimer();
@@ -275,7 +283,7 @@ export class SessionManager {
     try {
       const info = await client.getUserInfo([uid]);
       const rawName = info?.[uid]?.name?.trim();
-      if (rawName && !/^(?:facebook|messenger)$/i.test(rawName)) {
+      if (rawName && !isGenericFacebookName(rawName)) {
         resolvedName = rawName;
       }
     } catch {
