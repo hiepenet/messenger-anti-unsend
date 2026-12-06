@@ -204,6 +204,41 @@ describe('normalizeAppStateInput & isFatalFacebookAuthError', () => {
     );
     expect(isFatalFacebookAuthError(null)).toBe(false);
   });
+
+  it('inspects ws3-fca getSeqID wrapper originalError before flagging fatal auth', () => {
+    const wrapperMsg =
+      'Failed to get sequence ID. This is often caused by an invalid appstate. Please try generating a new appstate.json file.';
+
+    // Transient network originalError must NOT be misclassified as fatal auth
+    expect(
+      isFatalFacebookAuthError({
+        message: wrapperMsg,
+        originalError: new Error('ECONNRESET')
+      })
+    ).toBe(false);
+    expect(
+      isFatalFacebookAuthError(
+        Object.assign(new Error(wrapperMsg), { originalError: new Error('ETIMEDOUT') })
+      )
+    ).toBe(false);
+
+    // Real auth originalError inside wrapper MUST return true
+    expect(
+      isFatalFacebookAuthError({
+        message: wrapperMsg,
+        originalError: { error: 1357001 }
+      })
+    ).toBe(true);
+    expect(
+      isFatalFacebookAuthError({
+        message: wrapperMsg,
+        originalError: 'Not logged in'
+      })
+    ).toBe(true);
+
+    // Bare wrapper without originalError falls back to wrapper message -> true
+    expect(isFatalFacebookAuthError(new Error(wrapperMsg))).toBe(true);
+  });
 });
 
 describe('Ws3FcaTransport', () => {

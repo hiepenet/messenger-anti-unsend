@@ -71,6 +71,7 @@ export interface MessengerTransport {
 
 const FATAL_AUTH_ERROR_RE =
   /not logged in|checkpoint|login|account locked|1357001|1357004|session expired|invalid appstate/i;
+const WS3_GET_SEQ_ID_WRAPPER_RE = /failed to get sequence id[\s\S]*invalid appstate/i;
 const FATAL_AUTH_ERROR_CODES = new Set([1357001, 1357004]);
 const NUMERIC_UID_RE = /^[1-9]\d*$/;
 const BASE64_FORMAT_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
@@ -246,6 +247,17 @@ function inspectErrorForFatalAuth(
     }
   }
 
+  // ws3-fca's getSeqID() wraps any transient HTTP/network error in a generic "invalid appstate" message
+  // with descriptiveError.originalError = err; inspect originalError first instead of trusting wrapper text alone.
+  const isWs3GetSeqIdWrapper =
+    typeof obj.message === 'string' &&
+    WS3_GET_SEQ_ID_WRAPPER_RE.test(obj.message) &&
+    obj.originalError != null;
+
+  if (isWs3GetSeqIdWrapper && inspectErrorForFatalAuth(obj.originalError, visited, depth + 1)) {
+    return true;
+  }
+
   for (const strKey of [
     'message',
     'error',
@@ -253,6 +265,9 @@ function inspectErrorForFatalAuth(
     'errorDescription',
     'detail'
   ] as const) {
+    if (strKey === 'message' && isWs3GetSeqIdWrapper) {
+      continue;
+    }
     const val = obj[strKey];
     if (typeof val === 'string' && FATAL_AUTH_ERROR_RE.test(val)) {
       return true;
@@ -260,8 +275,11 @@ function inspectErrorForFatalAuth(
   }
 
   for (const nestedKey of ['originalError', 'detail', 'cause', 'error'] as const) {
+    if (isWs3GetSeqIdWrapper && nestedKey === 'originalError') {
+      continue;
+    }
     const nested = obj[nestedKey];
-    if (nested && typeof nested === 'object' && inspectErrorForFatalAuth(nested, visited, depth + 1)) {
+    if (nested != null && inspectErrorForFatalAuth(nested, visited, depth + 1)) {
       return true;
     }
   }
