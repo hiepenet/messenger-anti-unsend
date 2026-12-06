@@ -15,7 +15,10 @@ import {
   type MqttIncomingEvent,
   type MqttThreadSummary
 } from '../../src/messenger/mqtt-types.js';
-import { Ws3FcaTransport } from '../../src/messenger/ws3-transport.js';
+import {
+  Ws3FcaTransport,
+  normalizeRawWs3Attachment
+} from '../../src/messenger/ws3-transport.js';
 import { SessionManager } from '../../src/messenger/session-manager.js';
 import {
   GroupDiscoveryService,
@@ -736,6 +739,396 @@ describe('Ws3FcaTransport', () => {
       '200': { name: '' },
       '300': { name: 'Nguyễn Văn Thật' }
     });
+  });
+
+  it('extracts real photo, video, audio, animated_image, and file URLs from Facebook mercury / mercuryJSON deltas', () => {
+    // 1. Modern Facebook NewMessage photo delta that unpatched ws3-fca returned as { type: "share", isUnrecognized: true } or url: null
+    const photoAtt = normalizeRawWs3Attachment({
+      id: 'att-photo-1',
+      fbid: '9001',
+      filename: 'anh-test.jpg',
+      fileSize: '42000',
+      imageMetadata: { width: 800, height: 600 },
+      mercury: {
+        blob_attachment: {
+          __typename: 'MessageImage',
+          legacy_attachment_id: '9001',
+          filename: 'anh-test.jpg',
+          large_preview: { uri: 'https://scontent.xx.fbcdn.net/v/photo-large.jpg' },
+          preview: { uri: 'https://scontent.xx.fbcdn.net/v/photo-prev.jpg' },
+          thumbnail: { uri: 'https://scontent.xx.fbcdn.net/v/photo-thumb.jpg' }
+        }
+      }
+    });
+    expect(photoAtt).toMatchObject({
+      type: 'photo',
+      ID: '9001',
+      filename: 'anh-test.jpg',
+      url: 'https://scontent.xx.fbcdn.net/v/photo-large.jpg'
+    });
+
+    // 2. Video delta encoded in mercuryJSON string — MUST use playable_url and NEVER fall back to thumbnail
+    const videoWithPlayable = normalizeRawWs3Attachment({
+      id: 'att-video-1',
+      fbid: '9002',
+      mercuryJSON: JSON.stringify({
+        blob_attachment: {
+          __typename: 'MessageVideo',
+          legacy_attachment_id: '9002',
+          filename: 'clip.mp4',
+          playable_url: 'https://video.xx.fbcdn.net/v/clip.mp4',
+          large_image: { uri: 'https://scontent.xx.fbcdn.net/v/video-thumb.jpg' }
+        }
+      })
+    });
+    expect(videoWithPlayable).toMatchObject({
+      type: 'video',
+      ID: '9002',
+      filename: 'clip.mp4',
+      url: 'https://video.xx.fbcdn.net/v/clip.mp4'
+    });
+
+    const videoMissingPlayable = normalizeRawWs3Attachment({
+      id: 'att-video-2',
+      fbid: '9003',
+      mercuryJSON: JSON.stringify({
+        blob_attachment: {
+          __typename: 'MessageVideo',
+          legacy_attachment_id: '9003',
+          filename: 'clip2.mp4',
+          large_image: { uri: 'https://scontent.xx.fbcdn.net/v/video-thumb-only.jpg' }
+        }
+      })
+    });
+    expect(videoMissingPlayable).toMatchObject({
+      type: 'video',
+      ID: '9003',
+      url: undefined
+    });
+
+    // 3. Voice recording (MessageAudio) in mercuryJSON
+    const audioAtt = normalizeRawWs3Attachment({
+      id: 'att-audio-1',
+      mercuryJSON: JSON.stringify({
+        blob_attachment: {
+          __typename: 'MessageAudio',
+          url_shimhash: 'aud-9004',
+          filename: 'audioclip-123.mp4',
+          playable_url: 'https://cdn.fbsbx.com/v/t59.3654-21/voice.mp4'
+        }
+      })
+    });
+    expect(audioAtt).toMatchObject({
+      type: 'audio',
+      ID: 'aud-9004',
+      filename: 'audioclip-123.mp4',
+      url: 'https://cdn.fbsbx.com/v/t59.3654-21/voice.mp4'
+    });
+
+    // 4. Document file (MessageFile) in mercuryJSON
+    const fileAtt = normalizeRawWs3Attachment({
+      id: 'att-file-1',
+      mercuryJSON: JSON.stringify({
+        blob_attachment: {
+          __typename: 'MessageFile',
+          message_file_fbid: 'file-9005',
+          filename: 'bao-cao.pdf',
+          url: 'https://cdn.fbsbx.com/v/t59.2708-21/bao-cao.pdf'
+        }
+      })
+    });
+    expect(fileAtt).toMatchObject({
+      type: 'file',
+      ID: 'file-9005',
+      filename: 'bao-cao.pdf',
+      url: 'https://cdn.fbsbx.com/v/t59.2708-21/bao-cao.pdf'
+    });
+  });
+
+  it('hydrates missing photo/video/audio URLs via resolvePhotoUrl & getThreadHistory and preserves unsend ordering', async () => {
+    let mqttCb: ((err: unknown, ev: Record<string, unknown> | null) => void) | null = null;
+    let releaseHistory!: () => void;
+    const historyGate = new Promise<void>((resolve) => {
+      releaseHistory = resolve;
+    });
+
+    const resolvePhotoUrl = vi.fn(async (photoId: string) => `https://scontent.fbcdn.net/${photoId}.jpg`);
+    const getThreadHistory = vi.fn(async () => {
+      await historyGate;
+      return [
+        {
+          type: 'message',
+          messageID: 'mid.media.2',
+          threadID: 'grp-1',
+          senderID: '20001',
+          body: '',
+          attachments: [
+            {
+              type: 'video',
+              ID: 'vid-1',
+              filename: 'demo.mp4',
+              url: 'https://video.fbcdn.net/demo.mp4',
+              previewUrl: 'https://scontent.fbcdn.net/thumb.jpg'
+            },
+            {
+              type: 'audio',
+              ID: 'aud-1',
+              filename: 'voice.mp4',
+              url: 'https://cdn.fbsbx.com/voice.mp4'
+            }
+          ]
+        }
+      ];
+    });
+
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: async () => ({ messageID: 'm1' }),
+      resolvePhotoUrl,
+      getThreadHistory,
+      listenMqtt: async (cb) => {
+        mqttCb = cb as never;
+        return { stop: () => {} };
+      }
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+
+    const received: MqttIncomingEvent[] = [];
+    client.listen(
+      (ev) => received.push(ev),
+      () => {}
+    );
+    await vi.waitFor(() => expect(mqttCb).not.toBeNull());
+
+    // Case A: photo with url: null hydrated via resolvePhotoUrl
+    mqttCb!(null, {
+      type: 'message',
+      threadID: 'grp-1',
+      messageID: 'mid.photo.1',
+      senderID: '20001',
+      body: '',
+      timestamp: '1700000000100',
+      attachments: [{ type: 'photo', ID: 'fbid-77', filename: 'p.jpg', url: null }]
+    });
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(resolvePhotoUrl).toHaveBeenCalledWith('fbid-77', expect.any(Function));
+    expect(received[0]).toMatchObject({
+      type: 'message',
+      messageId: 'mid.photo.1',
+      attachments: [
+        { type: 'photo', id: 'fbid-77', url: 'https://scontent.fbcdn.net/fbid-77.jpg' }
+      ]
+    });
+
+    // Case B: unrecognized video/audio delta hydrated via getThreadHistory, and fast unsend MUST wait behind hydration
+    mqttCb!(null, {
+      type: 'message',
+      threadID: 'grp-1',
+      messageID: 'mid.media.2',
+      senderID: '20001',
+      body: '',
+      timestamp: '1700000000200',
+      attachments: [
+        { type: 'video', ID: 'vid-1', previewUrl: 'https://scontent.fbcdn.net/thumb.jpg', url: null },
+        { type: 'share', ID: 'aud-1', isUnrecognized: true }
+      ]
+    });
+    // Fire unsend BEFORE getThreadHistory finishes!
+    mqttCb!(null, {
+      type: 'message_unsend',
+      threadID: 'grp-1',
+      messageID: 'mid.media.2',
+      senderID: '20001',
+      deletionTimestamp: '1700000000300'
+    });
+
+    // Neither mid.media.2 nor its unsend should have overtaken hydration yet
+    await new Promise((r) => setTimeout(r, 20));
+    expect(received).toHaveLength(1);
+
+    releaseHistory();
+    await vi.waitFor(() => expect(received).toHaveLength(3));
+    expect(received[1]).toMatchObject({
+      type: 'message',
+      messageId: 'mid.media.2',
+      attachments: [
+        { type: 'video', id: 'vid-1', url: 'https://video.fbcdn.net/demo.mp4' },
+        { type: 'audio', id: 'aud-1', url: 'https://cdn.fbsbx.com/voice.mp4' }
+      ]
+    });
+    expect(received[2]).toMatchObject({
+      type: 'message_unsend',
+      messageId: 'mid.media.2'
+    });
+  });
+
+  it('uploads photo, video, voice audio, and pdf via Mercury with bracketed *_ids[i] keys and audio-only voice_clip', async () => {
+    const photoPath = path.join(tempDir, 'pic.jpg');
+    const videoPath = path.join(tempDir, 'clip.mp4');
+    const audioPath = path.join(tempDir, 'voice.ogg');
+    const pdfPath = path.join(tempDir, 'doc.pdf');
+    fs.writeFileSync(photoPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    fs.writeFileSync(videoPath, Buffer.from('video-bytes'));
+    fs.writeFileSync(audioPath, Buffer.from('OggS-audio'));
+    fs.writeFileSync(pdfPath, Buffer.from('%PDF-1.4'));
+
+    const uploadCalls: Array<{ url: string; form: Record<string, unknown> }> = [];
+    const postCalls: Array<{ url: string; form: Record<string, unknown> }> = [];
+    const uploadResponses = [
+      // Note filename BEFORE image_id to verify key-order independence!
+      'for (;;);' + JSON.stringify({ payload: { metadata: [{ filename: 'pic.jpg', image_id: '111' }] } }),
+      // Object-keyed metadata {"0": {...}} as returned by Facebook!
+      'for (;;);' + JSON.stringify({ payload: { metadata: { '0': { filetype: 'video/mp4', video_id: '222' } } } }),
+      'for (;;);' + JSON.stringify({ payload: { metadata: { upload_1024: { audio_id: '333', filename: 'voice.ogg' } } } }),
+      'for (;;);' + JSON.stringify({ payload: { metadata: [{ file_id: '444', filename: 'doc.pdf' }] } })
+    ];
+
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: vi.fn(async () => {
+        throw new Error('legacy ws3-fca sendMessage should not be called when ctx+defaultFuncs exist');
+      }),
+      listenMqtt: async () => ({ stop: () => {} }),
+      ctx: {
+        userID: '10001',
+        clientID: 'client-xyz',
+        jar: {},
+        globalOptions: {}
+      },
+      defaultFuncs: {
+        postFormData: vi.fn(async (url: string, _jar: unknown, form: Record<string, unknown>) => {
+          uploadCalls.push({ url, form });
+          const body = uploadResponses.shift()!;
+          return { statusCode: 200, body };
+        }),
+        post: vi.fn(async (url: string, _jar: unknown, form: Record<string, unknown>) => {
+          postCalls.push({ url, form });
+          return {
+            statusCode: 200,
+            body:
+              'for (;;);' +
+              JSON.stringify({
+                payload: {
+                  actions: [{ thread_fbid: '888111', message_id: 'mid.mercury.99', timestamp: 1700000 }]
+                }
+              })
+          };
+        })
+      }
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+
+    const res = await client.sendMessage('888111', {
+      body: '[Minh] vừa thu hồi:',
+      attachmentPaths: [photoPath, videoPath, audioPath, pdfPath]
+    });
+
+    expect(res).toEqual({ messageId: 'mid.mercury.99' });
+    expect(uploadCalls).toHaveLength(4);
+    // voice_clip MUST be set ONLY for audio (.ogg), NOT for jpg/mp4/pdf!
+    expect(uploadCalls[0].form.voice_clip).toBeUndefined();
+    expect(uploadCalls[1].form.voice_clip).toBeUndefined();
+    expect(uploadCalls[2].form.voice_clip).toBe('true');
+    expect(uploadCalls[3].form.voice_clip).toBeUndefined();
+
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0].url).toBe('https://www.facebook.com/messaging/send/');
+    expect(postCalls[0].form).toMatchObject({
+      thread_fbid: '888111',
+      body: '[Minh] vừa thu hồi:',
+      has_attachment: true,
+      'image_ids[0]': '111',
+      'video_ids[0]': '222',
+      'audio_ids[0]': '333',
+      'file_ids[0]': '444'
+    });
+    // Must NOT include bare/empty unindexed array keys
+    expect(postCalls[0].form.image_ids).toBeUndefined();
+    expect(postCalls[0].form.gif_ids).toBeUndefined();
+  });
+
+  it('patches real ws3-fca formatDeltaMessage and upload headers at runtime without modifying node_modules', () => {
+    const transport = new Ws3FcaTransport();
+    (transport as unknown as { resolveLoginFn(): Ws3FcaLoginFn }).resolveLoginFn();
+
+    const req = createRequire(import.meta.url);
+    const utils = req('ws3-fca/src/utils') as {
+      formatDeltaMessage(m: unknown): { attachments: Array<Record<string, unknown>> };
+      getHeaders(url: string, options: unknown, ctx: unknown, custom?: unknown): Record<string, string>;
+    };
+
+    const deltaMsg = utils.formatDeltaMessage({
+      delta: {
+        messageMetadata: {
+          actorFbId: '20001',
+          threadKey: { threadFbId: '1822946325426245' },
+          messageId: 'mid.real.photo.1',
+          timestamp: '1796547232297'
+        },
+        body: '',
+        attachments: [
+          {
+            id: 'att-1',
+            fbid: '555111',
+            filename: 'img.jpg',
+            imageMetadata: { width: 1080, height: 1920 },
+            mercury: {
+              blob_attachment: {
+                __typename: 'MessageImage',
+                legacy_attachment_id: '555111',
+                filename: 'img.jpg',
+                large_preview: { uri: 'https://scontent.fbcdn.net/real-photo.jpg' }
+              }
+            }
+          },
+          {
+            id: 'att-2',
+            mercuryJSON: JSON.stringify({
+              blob_attachment: {
+                __typename: 'MessageAudio',
+                url_shimhash: 'aud-555',
+                filename: 'audioclip-1.mp4',
+                playable_url: 'https://cdn.fbsbx.com/real-voice.mp4'
+              }
+            })
+          }
+        ]
+      }
+    });
+
+    expect(deltaMsg.attachments).toHaveLength(2);
+    expect(deltaMsg.attachments[0]).toMatchObject({
+      type: 'photo',
+      ID: '555111',
+      url: 'https://scontent.fbcdn.net/real-photo.jpg'
+    });
+    expect(deltaMsg.attachments[1]).toMatchObject({
+      type: 'audio',
+      ID: 'aud-555',
+      url: 'https://cdn.fbsbx.com/real-voice.mp4'
+    });
+
+    const uploadHeaders = utils.getHeaders(
+      'https://upload.facebook.com/ajax/mercury/upload.php',
+      {},
+      {}
+    );
+    expect(uploadHeaders.Origin).toBe('https://www.facebook.com');
+    expect(uploadHeaders.Referer).toBe('https://www.facebook.com/');
   });
 });
 

@@ -1755,4 +1755,76 @@ describe('MqttBotEngine', () => {
       await sessionManager.stop();
     }
   });
+
+  it('sends Facebook cookies only to Facebook/FBSBX/FBCDN media hosts and rejects HTML login redirects', async () => {
+    const seenHeaders: Array<{ url: string; cookie: string | null }> = [];
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex'
+    );
+    const fakeFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      seenHeaders.push({ url, cookie: headers.get('cookie') });
+
+      if (url.includes('login-redirect.mp4')) {
+        return new Response('<!DOCTYPE html><html><body>Log in to Facebook</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' }
+        });
+      }
+
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { 'content-type': 'image/png' }
+      });
+    }) as unknown as typeof fetch;
+
+    const cookieTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'au-cookie-media-'));
+    const downloader = new MediaDownloader({
+      mediaCacheDir: path.join(cookieTempDir, 'cookie-media-cache'),
+      fetchFn: fakeFetch
+    });
+
+    try {
+    const result = await downloader.downloadAttachments(
+      'group-cookie',
+      'msg-cookie-1',
+      [
+        {
+          type: 'photo',
+          id: 'p1',
+          url: 'https://cdn.fbsbx.com/v/t59/photo.png',
+          filename: 'photo.png',
+          fileSize: pngBytes.length
+        },
+        {
+          type: 'photo',
+          id: 'p2',
+          url: 'https://example.org/public.png',
+          filename: 'public.png',
+          fileSize: pngBytes.length
+        },
+        {
+          type: 'video',
+          id: 'v1',
+          url: 'https://video.xx.fbcdn.net/login-redirect.mp4',
+          filename: 'login-redirect.mp4',
+          fileSize: null
+        }
+      ],
+      { cookieHeader: 'c_user=10001; xs=secret_xs' }
+    );
+
+    expect(seenHeaders.find((h) => h.url.includes('cdn.fbsbx.com'))?.cookie).toBe(
+      'c_user=10001; xs=secret_xs'
+    );
+    expect(seenHeaders.find((h) => h.url.includes('example.org'))?.cookie).toBeNull();
+    // HTML login redirect for video MUST be rejected, leaving only the 2 valid PNGs!
+    expect(result.attachments).toHaveLength(2);
+    expect(result.attachments.every((a) => a.mediaType === 'image')).toBe(true);
+    } finally {
+      fs.rmSync(cookieTempDir, { recursive: true, force: true });
+    }
+  });
 });

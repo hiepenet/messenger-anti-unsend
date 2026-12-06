@@ -116,7 +116,7 @@ export async function startApplication(
     cacheCleaner.start();
 
     const actionLock = new TabActionLock();
-    const transport = options.transport ?? new Ws3FcaTransport();
+    const transport = options.transport ?? new Ws3FcaTransport({ logger });
     const downloader = new MediaDownloader({ mediaCacheDir, logger });
     const groupDiscovery = new GroupDiscoveryService(db, logger);
 

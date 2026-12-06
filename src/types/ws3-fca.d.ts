@@ -50,16 +50,19 @@ export interface Ws3FcaRawAttachment {
   id?: string;
   fbid?: string;
   stickerID?: string;
-  url?: string;
-  largePreviewUrl?: string;
-  previewUrl?: string;
-  animatedGifUrl?: string;
-  facebookUrl?: string;
-  thumbnailUrl?: string;
-  filename?: string;
-  fullFileName?: string;
-  name?: string;
-  fileSize?: number;
+  url?: string | null;
+  playableUrl?: string | null;
+  largePreviewUrl?: string | null;
+  previewUrl?: string | null;
+  animatedGifUrl?: string | null;
+  facebookUrl?: string | null;
+  thumbnailUrl?: string | null;
+  filename?: string | null;
+  fullFileName?: string | null;
+  name?: string | null;
+  fileSize?: number | string | null;
+  mimeType?: string | null;
+  isUnrecognized?: boolean;
 }
 
 export interface Ws3FcaRawEvent {
@@ -90,6 +93,38 @@ export interface Ws3FcaSendMessageResult {
   timestamp?: number | string;
 }
 
+export interface Ws3FcaHttpResponse {
+  statusCode?: number;
+  body?: unknown;
+}
+
+export interface Ws3FcaDefaultFuncs {
+  post(
+    url: string,
+    jar: unknown,
+    form: Record<string, unknown>,
+    ctx?: unknown,
+    customHeader?: Record<string, unknown>
+  ): Promise<Ws3FcaHttpResponse>;
+  postFormData(
+    url: string,
+    jar: unknown,
+    form: Record<string, unknown>,
+    qs?: Record<string, unknown>,
+    ctx?: unknown
+  ): Promise<Ws3FcaHttpResponse>;
+}
+
+export interface Ws3FcaContext {
+  userID?: string;
+  clientID?: string;
+  jar?: unknown;
+  globalOptions?: { pageID?: string; [key: string]: unknown };
+  fb_dtsg?: string;
+  jazoest?: string;
+  [key: string]: unknown;
+}
+
 export interface Ws3FcaApi {
   getCurrentUserID(): string;
   getAppState(): Ws3FcaCookie[];
@@ -106,6 +141,16 @@ export interface Ws3FcaApi {
     tags: string[],
     callback?: (err: unknown, threads: Ws3FcaThreadInfo[]) => void
   ): Promise<Ws3FcaThreadInfo[]>;
+  getThreadHistory?(
+    threadID: string,
+    amount: number,
+    timestamp: number | null,
+    callback?: (err: unknown, history: Ws3FcaRawEvent[]) => void
+  ): Promise<Ws3FcaRawEvent[]>;
+  resolvePhotoUrl?(
+    photoID: string,
+    callback?: (err: unknown, url: string) => void
+  ): Promise<string>;
   sendMessage(
     message: string | Ws3FcaSendMessagePayload,
     threadID: string,
@@ -115,6 +160,8 @@ export interface Ws3FcaApi {
   listenMqtt(
     callback: (err: unknown, event: Ws3FcaRawEvent | null) => void
   ): Promise<Ws3FcaListenHandle> | Ws3FcaListenHandle;
+  ctx?: Ws3FcaContext;
+  defaultFuncs?: Ws3FcaDefaultFuncs;
 }
 
 export type Ws3FcaLoginFn = (

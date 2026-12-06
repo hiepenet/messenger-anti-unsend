@@ -8,6 +8,29 @@ export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAGIC_SNIFF_BYTES = 64;
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
+const FACEBOOK_MEDIA_HOST_SUFFIXES = ['facebook.com', 'messenger.com', 'fbsbx.com', 'fbcdn.net'];
+
+export interface DownloadAttachmentsOptions {
+  cookieHeader?: string;
+}
+
+function isFacebookMediaHost(rawUrl: string): boolean {
+  try {
+    const hostname = new URL(rawUrl).hostname.toLowerCase();
+    return FACEBOOK_MEDIA_HOST_SUFFIXES.some(
+      (suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function looksLikeHtmlDocument(buf: Buffer): boolean {
+  const sample = buf.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+  return sample.startsWith('<!doctype html') || sample.startsWith('<html');
+}
 
 export interface DownloadedAttachment {
   mediaType: MediaType;
@@ -246,7 +269,9 @@ function resolveDownloadNames(params: {
     return { fileName, originalName: explicitName };
   }
 
-  const chosenExt = sniffedExt ?? mimeExt ?? urlExt ?? DEFAULT_EXT_BY_KIND[attachment.type];
+  const rawChosenExt = sniffedExt ?? mimeExt ?? urlExt ?? DEFAULT_EXT_BY_KIND[attachment.type];
+  const chosenExt =
+    attachment.type === 'audio' && rawChosenExt === '.mp4' ? '.m4a' : rawChosenExt;
   const stemCandidate =
     explicitName ||
     (urlParsed?.name ? sanitizePathSegment(urlParsed.name, defaultStem) : '') ||
@@ -290,7 +315,8 @@ export class MediaDownloader {
   async downloadAttachments(
     threadId: string,
     messageId: string,
-    attachments: MqttIncomingAttachment[]
+    attachments: MqttIncomingAttachment[],
+    options?: DownloadAttachmentsOptions
   ): Promise<DownloadBatchResult> {
     if (!Array.isArray(attachments) || attachments.length === 0) {
       return { attachments: [], hasOversizedMedia: false };
@@ -303,13 +329,17 @@ export class MediaDownloader {
       throw new Error('Invalid media cache target directory');
     }
 
+    const cookieHeader = options?.cookieHeader?.trim() || undefined;
+
     const outcomes = await Promise.all(
       attachments.map((att, index) => {
         if (att.type === 'sticker' || !isHttpOrHttpsUrl(att.url)) {
           return Promise.resolve<SingleDownloadOutcome>({ status: 'skipped' });
         }
         const validUrl = att.url.trim();
-        return this.withSemaphore(() => this.downloadSingle(targetDir, att, validUrl, index));
+        return this.withSemaphore(() =>
+          this.downloadSingle(targetDir, att, validUrl, index, cookieHeader)
+        );
       })
     );
 
@@ -338,7 +368,8 @@ export class MediaDownloader {
     targetDir: string,
     attachment: MqttIncomingAttachment,
     url: string,
-    index: number
+    index: number,
+    cookieHeader?: string
   ): Promise<SingleDownloadOutcome> {
     const controller = new AbortController();
     const timeoutHandle = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -349,9 +380,18 @@ export class MediaDownloader {
     let moved = false;
 
     try {
+      const requestHeaders: Record<string, string> = {
+        'User-Agent': BROWSER_USER_AGENT
+      };
+      if (cookieHeader && isFacebookMediaHost(url)) {
+        requestHeaders['Cookie'] = cookieHeader;
+        requestHeaders['Referer'] = 'https://www.messenger.com/';
+      }
+
       const response = await this.fetchFn(url, {
         signal: controller.signal,
-        redirect: 'follow'
+        redirect: 'follow',
+        headers: requestHeaders
       });
 
       if (!response.ok) {
@@ -360,6 +400,22 @@ export class MediaDownloader {
         this.logger?.warn('Attachment download returned non-OK status', {
           url,
           status: response.status
+        });
+        return { status: 'error' };
+      }
+
+      const contentTypeHeader = (response.headers.get('content-type') ?? '').toLowerCase();
+      const finalResponseUrl = typeof response.url === 'string' ? response.url.toLowerCase() : '';
+      const isHtmlResponse = contentTypeHeader.includes('text/html');
+      const isLoginRedirect =
+        finalResponseUrl.includes('/login') || finalResponseUrl.includes('/checkpoint');
+      if (isLoginRedirect || (isHtmlResponse && attachment.type !== 'file')) {
+        await response.body?.cancel().catch(() => {});
+        controller.abort();
+        this.logger?.warn('Attachment download returned HTML/login page instead of media', {
+          url,
+          attachmentType: attachment.type,
+          contentType: contentTypeHeader
         });
         return { status: 'error' };
       }
@@ -428,6 +484,14 @@ export class MediaDownloader {
       fh = null;
 
       const headBytes = Buffer.concat(headChunks);
+      if (attachment.type !== 'file' && looksLikeHtmlDocument(headBytes)) {
+        this.logger?.warn('Attachment download payload looks like HTML instead of media', {
+          url,
+          attachmentType: attachment.type
+        });
+        return { status: 'error' };
+      }
+
       const { fileName, originalName } = resolveDownloadNames({
         attachment,
         url,

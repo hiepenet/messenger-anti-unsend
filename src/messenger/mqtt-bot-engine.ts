@@ -27,7 +27,7 @@ export const LIKE_STICKER_IDS = new Set([
 
 const MAX_USER_NAME_CACHE_SIZE = 1000;
 const DEFAULT_MIN_SEND_DELAY_MS = 1000;
-const DEFAULT_PENDING_DOWNLOAD_WAIT_MS = 4000;
+const DEFAULT_PENDING_DOWNLOAD_WAIT_MS = 8000;
 
 export interface MqttBotEngineDeps {
   db: AppDatabase;
@@ -361,6 +361,16 @@ export class MqttBotEngine implements EventMessageSender {
     const mediaAttachments = event.attachments.filter(
       (att) => att.type !== 'sticker' && Boolean(att.url && att.url.trim().length > 0)
     );
+    const unresolvedMediaCount = event.attachments.filter(
+      (att) => att.type !== 'sticker' && (!att.url || att.url.trim().length === 0)
+    ).length;
+    if (unresolvedMediaCount > 0) {
+      this.logger?.warn('Incoming message contains media attachments without downloadable URLs', {
+        threadId: event.threadId,
+        messageId: event.messageId,
+        unresolvedMediaCount
+      });
+    }
 
     await this.trackDbOp(
       this.db.saveCachedMessage(
@@ -392,10 +402,12 @@ export class MqttBotEngine implements EventMessageSender {
       let downloadPromise!: Promise<void>;
       downloadPromise = (async () => {
         try {
+          const cookieHeader = this.buildCookieHeader(client);
           const result = await this.downloader.downloadAttachments(
             event.threadId,
             event.messageId,
-            mediaAttachments
+            mediaAttachments,
+            cookieHeader ? { cookieHeader } : undefined
           );
           if (!this.started || epoch !== this.runEpoch) {
             return;
@@ -734,6 +746,24 @@ export class MqttBotEngine implements EventMessageSender {
       }
     }
     this.userNameCache.set(uid, name);
+  }
+
+  private buildCookieHeader(client: MessengerApiClient | null): string | undefined {
+    if (!client) {
+      return undefined;
+    }
+    try {
+      const entries = client.getAppState();
+      if (!Array.isArray(entries) || entries.length === 0) {
+        return undefined;
+      }
+      const pairs = entries
+        .filter((c) => c && typeof c.key === 'string' && c.key.trim().length > 0)
+        .map((c) => `${c.key.trim()}=${c.value ?? ''}`);
+      return pairs.length > 0 ? pairs.join('; ') : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private isBotOrSelfSender(senderId: string, client: MessengerApiClient | null): boolean {
