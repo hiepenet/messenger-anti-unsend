@@ -666,7 +666,7 @@ describe('startApplication bootstrapper (src/index.ts)', () => {
       });
     const dbCloseSpy = vi
       .spyOn(AppDatabase.prototype, 'close')
-      .mockImplementation(function (this: InstanceType<typeof AppDatabase>) {
+      .mockImplementation(function (this: Awaited<ReturnType<typeof AppDatabase.open>>) {
         callOrder.push('db.close');
         return origDbClose.call(this);
       });
