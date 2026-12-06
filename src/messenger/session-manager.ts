@@ -1,46 +1,70 @@
-import fs from 'node:fs';
-import { chromium, type BrowserContext, type Page } from 'playwright';
-import { normalizeSenderKey, parseProfileUidFromFacebookHtml } from '../core/ignore-filter.js';
+import { normalizeSenderKey } from '../core/ignore-filter.js';
 import type { AppLogger, RuntimeStatus } from '../shared/types.js';
 import type { AppDatabase } from '../storage/database.js';
+import {
+  isFatalFacebookAuthError,
+  normalizeAppStateInput,
+  type FcaCookieEntry,
+  type MessengerApiClient,
+  type MessengerTransport
+} from './mqtt-types.js';
 
-const AUTH_OR_CHECKPOINT_PATH_RE = /(?:^|\/)(?:login(?:\.php)?|checkpoint)(?:\/|$)/i;
-const MAX_RESOLVED_PROFILE_CACHE = 500;
-const HEADLESS_BLOCKED_URL_PATTERNS: ReadonlyArray<string | RegExp> = [
-  /\.woff2?(?:\?|$)/i,
-  /\/ajax\/bz(?:\?|$)/i,
-  /\/logging_client_events/i,
-  /^https?:\/\/pixel\.facebook\.com\//i
-];
+const DEFAULT_RECONNECT_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+const COOKIE_PERSIST_INTERVAL_MS = 30 * 60 * 1000;
+const RESERVED_SENDER_KEYS = new Set([
+  'facebook',
+  'messenger',
+  'groups',
+  'home',
+  'watch',
+  'marketplace'
+]);
 
-export function isAuthOrCheckpointUrl(rawUrl: string): boolean {
-  if (!rawUrl) {
-    return false;
-  }
-  try {
-    const parsed = new URL(rawUrl);
-    return AUTH_OR_CHECKPOINT_PATH_RE.test(parsed.pathname);
-  } catch {
-    return AUTH_OR_CHECKPOINT_PATH_RE.test(rawUrl);
-  }
+function isUsableSenderKey(raw: string | null): boolean {
+  if (!raw) return false;
+  const norm = normalizeSenderKey(raw);
+  if (!norm) return false;
+  return !RESERVED_SENDER_KEYS.has(norm);
+}
+
+export interface SessionManagerDeps {
+  db: AppDatabase;
+  transport: MessengerTransport;
+  envAppState?: string;
+  onStatusChange?: (status: RuntimeStatus) => void;
+  logger?: AppLogger;
+  reconnectDelaysMs?: number[];
 }
 
 export class SessionManager {
-  private context: BrowserContext | null = null;
+  private readonly db: AppDatabase;
+  private readonly transport: MessengerTransport;
+  private readonly envAppState: string;
+  private readonly logger?: AppLogger;
+  private readonly reconnectDelaysMs: number[];
+
+  private client: MessengerApiClient | null = null;
   private status: RuntimeStatus = 'STOPPED';
   private transitionChain: Promise<void> = Promise.resolve();
   private readonly statusListeners = new Set<(status: RuntimeStatus) => void>();
-  private readonly resolvedProfileCache = new Map<string, string>();
-  private closingContextIntentionally = false;
+  private readonly clientListeners = new Set<(client: MessengerApiClient | null) => void>();
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private cookiePersistTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectAttempt = 0;
+  private intentionallyStopped = false;
 
-  constructor(
-    private readonly profileDir: string,
-    private readonly db: AppDatabase,
-    onStatusChange?: (status: RuntimeStatus) => void,
-    private readonly logger?: AppLogger
-  ) {
-    if (onStatusChange) {
-      this.statusListeners.add(onStatusChange);
+  constructor(deps: SessionManagerDeps) {
+    this.db = deps.db;
+    this.transport = deps.transport;
+    this.envAppState = deps.envAppState ?? '';
+    this.logger = deps.logger;
+    this.reconnectDelaysMs =
+      deps.reconnectDelaysMs && deps.reconnectDelaysMs.length > 0
+        ? [...deps.reconnectDelaysMs]
+        : [...DEFAULT_RECONNECT_DELAYS_MS];
+
+    if (deps.onStatusChange) {
+      this.statusListeners.add(deps.onStatusChange);
     }
   }
 
@@ -48,8 +72,12 @@ export class SessionManager {
     return this.status;
   }
 
-  getContext(): BrowserContext | null {
-    return this.context;
+  getClient(): MessengerApiClient | null {
+    return this.client;
+  }
+
+  hasConfiguredAppState(): boolean {
+    return Boolean(this.db.getFbAppStateJson().trim() || this.envAppState.trim());
   }
 
   addStatusListener(listener: (status: RuntimeStatus) => void): () => void {
@@ -59,217 +87,294 @@ export class SessionManager {
     };
   }
 
-  async openLoginWindow(targetUrl: string = 'https://www.messenger.com/'): Promise<void> {
+  addClientListener(listener: (client: MessengerApiClient | null) => void): () => void {
+    this.clientListeners.add(listener);
+    return () => {
+      this.clientListeners.delete(listener);
+    };
+  }
+
+  async connectWithAppState(rawAppState: string): Promise<boolean> {
+    // Validate and normalize BEFORE touching DB or disconnecting active session
+    const { cookies } = normalizeAppStateInput(rawAppState);
+    await this.db.setFbAppStateJson(JSON.stringify(cookies));
+    return this.startHeadlessSession();
+  }
+
+  async startHeadlessSession(): Promise<boolean> {
+    return this.startHeadlessSessionInternal(false);
+  }
+
+  handleStreamError(err: Error): void {
+    if (this.intentionallyStopped) {
+      return;
+    }
+
+    const hadClient = this.client !== null;
+    if (hadClient) {
+      const prevClient = this.client!;
+      this.client = null;
+      this.stopCookiePersistTimer();
+      void prevClient.disconnect().catch(() => {});
+    }
+
+    if (isFatalFacebookAuthError(err)) {
+      this.logger?.warn('Fatal Facebook authentication error on MQTT stream', err);
+      this.intentionallyStopped = true;
+      this.cancelReconnectTimer();
+      this.reconnectAttempt = 0;
+      this.setStatus('AUTH_REQUIRED');
+      if (hadClient) {
+        this.emitClientListeners(null);
+      }
+      return;
+    }
+
+    // Ignore duplicate stream errors emitted by an already-closing socket while reconnect is pending
+    if (!hadClient && this.reconnectTimer !== null) {
+      return;
+    }
+
+    this.logger?.warn('Transient MQTT stream error; scheduling reconnect', err);
+    this.setStatus('STOPPED');
+    if (hadClient) {
+      this.emitClientListeners(null);
+    }
+    this.scheduleReconnect();
+  }
+
+  async clearAppStateAndStop(): Promise<void> {
+    this.intentionallyStopped = true;
+    this.cancelReconnectTimer();
+    this.reconnectAttempt = 0;
+
     await this.runExclusiveTransition(async () => {
-      await this.closeContextOnly();
-      fs.mkdirSync(this.profileDir, { recursive: true });
-
-      const context = await chromium.launchPersistentContext(this.profileDir, {
-        headless: false,
-        locale: 'vi-VN',
-        acceptDownloads: true,
-        args: ['--mute-audio', '--disable-blink-features=AutomationControlled']
-      });
-
-      this.context = context;
-      this.setStatus('LOGIN_OPEN');
-      this.logger?.info('Opened Chromium login window', { targetUrl });
-
-      context.on('close', () => {
-        if (!this.closingContextIntentionally && this.context === context) {
-          this.context = null;
-          if (this.status === 'LOGIN_OPEN') {
-            this.setStatus('STOPPED');
-          }
-        }
-      });
-
-      const page = context.pages()[0] ?? (await context.newPage());
-      page.on('framenavigated', (frame) => {
-        if (frame === page.mainFrame() && !isAuthOrCheckpointUrl(frame.url())) {
-          void this.captureAndPersistBotIdentity(page);
-        }
-      });
-
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
-      if (!isAuthOrCheckpointUrl(page.url())) {
-        await this.captureAndPersistBotIdentity(page);
-      }
+      await this.disconnectClientOnly();
+      await this.db.setFbAppStateJson('');
+      this.setStatus('STOPPED');
     });
   }
 
-  async startHeadlessSession(targetUrl: string = 'https://www.messenger.com/'): Promise<boolean> {
-    return this.runExclusiveTransition(async () => {
-      await this.closeContextOnly();
-      fs.mkdirSync(this.profileDir, { recursive: true });
-
-      const context = await chromium.launchPersistentContext(this.profileDir, {
-        headless: true,
-        locale: 'vi-VN',
-        viewport: { width: 900, height: 640 },
-        acceptDownloads: true,
-        args: [
-          '--mute-audio',
-          '--disable-blink-features=AutomationControlled',
-          '--disable-gpu',
-          '--disable-dev-shm-usage',
-          '--disable-extensions',
-          '--disable-background-networking',
-          '--disable-component-update',
-          '--disable-features=Translate',
-          '--js-flags=--max-old-space-size=256'
-        ]
-      });
-
-      // Narrow URL-pattern route interception so normal HTML/JS/CSS/media never pay Node<->Chromium IPC cost
-      for (const pattern of HEADLESS_BLOCKED_URL_PATTERNS) {
-        await context.route(pattern, (route) => route.abort()).catch(() => {});
-      }
-
-      this.context = context;
-
-      context.on('close', () => {
-        if (!this.closingContextIntentionally && this.context === context) {
-          this.context = null;
-          if (this.status === 'MONITORING' || this.status === 'PAUSED') {
-            this.logger?.warn('Headless Chromium context closed unexpectedly');
-            this.setStatus('STOPPED');
-          }
-        }
-      });
-
-      const page = context.pages()[0] ?? (await context.newPage());
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
-
-      const landedUrl = page.url();
-      const requiresAuth =
-        isAuthOrCheckpointUrl(landedUrl) || (await this.hasUnauthenticatedGateOnPage(page));
-
-      if (requiresAuth) {
-        this.logger?.warn('Headless session requires re-authentication', { landedUrl });
-        await this.closeContextOnly();
-        this.setStatus('AUTH_REQUIRED');
-        return false;
-      }
-
-      await this.captureAndPersistBotIdentity(page);
-      this.attachHeadlessAuthWatchers(context);
-      const { listeningEnabled } = this.db.getSettings();
-      const nextStatus: RuntimeStatus = listeningEnabled ? 'MONITORING' : 'PAUSED';
-      this.setStatus(nextStatus);
-      this.logger?.info('Headless session active', { status: nextStatus, landedUrl });
-      return true;
-    });
-  }
-
-  pauseMonitoring(): void {
-    this.db.updateSettings({ listeningEnabled: false });
+  async pauseMonitoring(): Promise<void> {
+    await this.db.updateSettings({ listeningEnabled: false });
     if (this.status === 'MONITORING') {
       this.setStatus('PAUSED');
     }
   }
 
-  resumeMonitoring(): void {
-    this.db.updateSettings({ listeningEnabled: true });
-    if (this.status === 'PAUSED' && this.context !== null) {
+  async resumeMonitoring(): Promise<void> {
+    await this.db.updateSettings({ listeningEnabled: true });
+    if (this.status === 'PAUSED' && this.client !== null) {
       this.setStatus('MONITORING');
     }
   }
 
-  async resolveProfileSenderKey(rawInput: string): Promise<string | null> {
-    const normalized = normalizeSenderKey(rawInput);
-    if (!normalized) {
-      return null;
-    }
-    if (/^[1-9]\d{4,24}$/.test(normalized)) {
-      return normalized;
-    }
-    if (/\s/.test(normalized)) {
-      return null;
-    }
-
-    const cached = this.resolvedProfileCache.get(normalized);
-    if (cached) {
-      return cached;
-    }
-
-    const context = this.context;
-    if (!context) {
-      return null;
-    }
-
-    const lookupUrl = `https://www.facebook.com/${encodeURIComponent(normalized)}`;
-    let userAgent =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-
-    const existingPage = context.pages()[0];
-    if (existingPage && !existingPage.isClosed()) {
-      const ua = await existingPage.evaluate(() => navigator.userAgent).catch(() => null);
-      if (ua) {
-        userAgent = ua;
-      }
-    }
-
-    try {
-      const resp = await context.request.get(lookupUrl, {
-        timeout: 10_000,
-        headers: {
-          'User-Agent': userAgent,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
-          'Sec-Fetch-Dest': 'document',
-          'Sec-Fetch-Mode': 'navigate',
-          'Sec-Fetch-Site': 'none',
-          'Sec-Fetch-User': '?1',
-          'Upgrade-Insecure-Requests': '1'
-        }
-      });
-      if (resp.ok()) {
-        const html = await resp.text();
-        const uid = parseProfileUidFromFacebookHtml(html, normalized);
-        if (uid) {
-          this.cacheResolvedProfile(normalized, uid);
-          return uid;
-        }
-      }
-    } catch {
-      // Fall through to lightweight page fallback if direct request failed
-    }
-
-    if (this.context !== context) {
-      return null;
-    }
-
-    let tmpPage: Page | null = null;
-    try {
-      tmpPage = await context.newPage();
-      await tmpPage.goto(lookupUrl, { waitUntil: 'domcontentloaded', timeout: 10_000 });
-      if (!isAuthOrCheckpointUrl(tmpPage.url())) {
-        const html = await tmpPage
-          .evaluate(() => document.documentElement?.innerHTML ?? '')
-          .catch(() => '');
-        const uid = parseProfileUidFromFacebookHtml(html, normalized);
-        if (uid) {
-          this.cacheResolvedProfile(normalized, uid);
-          return uid;
-        }
-      }
-    } catch {
-      // Ignore offline/network errors gracefully
-    } finally {
-      if (tmpPage && !tmpPage.isClosed()) {
-        await tmpPage.close().catch(() => {});
-      }
-    }
-
-    return null;
-  }
-
   async stop(): Promise<void> {
+    this.intentionallyStopped = true;
+    this.cancelReconnectTimer();
+    this.reconnectAttempt = 0;
+
     await this.runExclusiveTransition(async () => {
-      await this.closeContextOnly();
+      await this.disconnectClientOnly();
       this.setStatus('STOPPED');
     });
+  }
+
+  private async startHeadlessSessionInternal(isReconnect: boolean): Promise<boolean> {
+    return this.runExclusiveTransition(async () => {
+      if (isReconnect && this.intentionallyStopped) {
+        return false;
+      }
+
+      if (!isReconnect) {
+        this.intentionallyStopped = false;
+        this.reconnectAttempt = 0;
+      }
+      this.cancelReconnectTimer();
+      await this.disconnectClientOnly();
+
+      const rawSource = this.db.getFbAppStateJson().trim() || this.envAppState.trim();
+      if (!rawSource) {
+        this.setStatus('AUTH_REQUIRED');
+        return false;
+      }
+
+      let cookies: FcaCookieEntry[];
+      let cUserId: string;
+      try {
+        const normalized = normalizeAppStateInput(rawSource);
+        cookies = normalized.cookies;
+        cUserId = normalized.cUserId;
+      } catch (err) {
+        this.logger?.warn('Configured AppState cookie is invalid', err);
+        this.setStatus('AUTH_REQUIRED');
+        return false;
+      }
+
+      let client: MessengerApiClient;
+      try {
+        client = await this.transport.connect(cookies);
+      } catch (err) {
+        if (isFatalFacebookAuthError(err)) {
+          this.logger?.warn('Facebook session requires re-authentication', err);
+          this.intentionallyStopped = true;
+          this.cancelReconnectTimer();
+          this.reconnectAttempt = 0;
+          this.setStatus('AUTH_REQUIRED');
+          return false;
+        }
+
+        this.logger?.error('Failed to connect Messenger transport', err);
+        this.setStatus('STOPPED');
+        if (isReconnect && !this.intentionallyStopped) {
+          this.scheduleReconnect();
+        }
+        return false;
+      }
+
+      if (this.intentionallyStopped) {
+        await client.disconnect().catch(() => {});
+        this.setStatus('STOPPED');
+        return false;
+      }
+
+      const uid = client.getCurrentUserId().trim() || cUserId;
+      await this.resolveAndPersistBotIdentity(client, uid);
+
+      if (this.intentionallyStopped) {
+        await client.disconnect().catch(() => {});
+        this.setStatus('STOPPED');
+        return false;
+      }
+
+      this.client = client;
+      this.reconnectAttempt = 0;
+      this.startCookiePersistTimer();
+
+      const nextStatus: RuntimeStatus = this.db.getSettings().listeningEnabled
+        ? 'MONITORING'
+        : 'PAUSED';
+      const statusChanged = this.status !== nextStatus;
+      this.status = nextStatus;
+
+      this.emitClientListeners(client);
+      if (statusChanged) {
+        this.emitStatusListeners(nextStatus);
+      }
+
+      this.logger?.info('Headless MQTT session active', { status: nextStatus, uid });
+      return true;
+    });
+  }
+
+  private async resolveAndPersistBotIdentity(
+    client: MessengerApiClient,
+    uid: string
+  ): Promise<void> {
+    let resolvedName: string | null = null;
+    try {
+      const info = await client.getUserInfo([uid]);
+      const rawName = info?.[uid]?.name?.trim();
+      if (rawName && !/^(?:facebook|messenger)$/i.test(rawName)) {
+        resolvedName = rawName;
+      }
+    } catch {
+      // Best-effort full name lookup; do not fail session connection
+    }
+
+    const prevSettings = this.db.getSettings();
+    const prevNormKey = isUsableSenderKey(prevSettings.botSenderKey)
+      ? normalizeSenderKey(prevSettings.botSenderKey!)
+      : '';
+    const nextNormKey = isUsableSenderKey(uid) ? normalizeSenderKey(uid) : '';
+
+    const switchedAccount = Boolean(prevNormKey && nextNormKey && prevNormKey !== nextNormKey);
+    if (switchedAccount) {
+      this.logger?.info('Detected Facebook account switch; clearing previous account groups', {
+        prevBotKey: prevNormKey,
+        nextBotKey: nextNormKey
+      });
+      await this.db.updateSettings({
+        botSenderKey: uid,
+        botName: resolvedName
+      });
+      await this.db.clearGroups();
+      return;
+    }
+
+    await this.db.updateSettings({
+      botSenderKey: uid,
+      ...(resolvedName ? { botName: resolvedName } : {})
+    });
+  }
+
+  private startCookiePersistTimer(): void {
+    this.stopCookiePersistTimer();
+    this.cookiePersistTimer = setInterval(() => {
+      void this.persistCurrentAppState();
+    }, COOKIE_PERSIST_INTERVAL_MS);
+    this.cookiePersistTimer.unref?.();
+  }
+
+  private stopCookiePersistTimer(): void {
+    if (this.cookiePersistTimer !== null) {
+      clearInterval(this.cookiePersistTimer);
+      this.cookiePersistTimer = null;
+    }
+  }
+
+  private async persistCurrentAppState(): Promise<void> {
+    const current = this.client;
+    if (!current) {
+      return;
+    }
+    try {
+      const cookies = current.getAppState();
+      if (Array.isArray(cookies) && cookies.length > 0) {
+        await this.db.setFbAppStateJson(JSON.stringify(cookies));
+      }
+    } catch (err) {
+      this.logger?.warn('Failed to persist refreshed AppState cookies', err);
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.intentionallyStopped || this.reconnectTimer !== null) {
+      return;
+    }
+    const idx = Math.min(this.reconnectAttempt, this.reconnectDelaysMs.length - 1);
+    const delayMs = this.reconnectDelaysMs[idx] ?? 5_000;
+    this.reconnectAttempt += 1;
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.intentionallyStopped) {
+        void this.startHeadlessSessionInternal(true);
+      }
+    }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
+
+  private cancelReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private async disconnectClientOnly(): Promise<void> {
+    this.stopCookiePersistTimer();
+    const existing = this.client;
+    if (!existing) {
+      return;
+    }
+    this.client = null;
+    try {
+      await existing.disconnect();
+    } catch {
+      // Ignore disconnect errors during teardown
+    }
+    this.emitClientListeners(null);
   }
 
   private setStatus(nextStatus: RuntimeStatus): void {
@@ -277,325 +382,26 @@ export class SessionManager {
       return;
     }
     this.status = nextStatus;
+    this.emitStatusListeners(nextStatus);
+  }
+
+  private emitStatusListeners(status: RuntimeStatus): void {
     for (const listener of this.statusListeners) {
       try {
-        listener(nextStatus);
+        listener(status);
       } catch {
         // Keep status notification resilient against listener errors
       }
     }
   }
 
-  private attachHeadlessAuthWatchers(context: BrowserContext): void {
-    const watchPage = (page: Page) => {
-      page.on('framenavigated', (frame) => {
-        if (this.context !== context) {
-          return;
-        }
-        if (frame === page.mainFrame() && isAuthOrCheckpointUrl(frame.url())) {
-          this.setStatus('AUTH_REQUIRED');
-        }
-      });
-    };
-
-    for (const existingPage of context.pages()) {
-      watchPage(existingPage);
-    }
-    context.on('page', watchPage);
-  }
-
-  private async hasUnauthenticatedGateOnPage(page: Page): Promise<boolean> {
-    try {
-      return await page.evaluate(() => {
-        // Read-only DOM check: never focus, click, or modify any login/checkpoint elements
-        const hasChatSurface =
-          document.querySelector(
-            '[data-current-user], [data-bot-name], [role="navigation"] a[href*="/t/"], [role="main"] [role="textbox"]'
-          ) !== null;
-        if (hasChatSurface) {
-          return false;
-        }
-        const hasLoginOrCheckpointForm =
-          document.querySelector(
-            'input[name="email"], input[name="pass"], input[name="approvals_code"], form[action*="login" i], form[action*="checkpoint" i]'
-          ) !== null;
-        return hasLoginOrCheckpointForm;
-      });
-    } catch {
-      return false;
-    }
-  }
-
-  async refreshBotIdentityFromPage(page: Page): Promise<void> {
-    await this.captureAndPersistBotIdentity(page);
-  }
-
-  private async captureAndPersistBotIdentity(page: Page): Promise<void> {
-    try {
-      const identity = await page.evaluate(() => {
-        const RESERVED_SEGMENTS = new Set([
-          'login',
-          'login.php',
-          'checkpoint',
-          'messages',
-          'settings',
-          'help',
-          'groups',
-          'watch',
-          'marketplace',
-          'gaming',
-          'friends',
-          'notifications',
-          'bookmarks',
-          'reel',
-          'reels',
-          'stories',
-          'home',
-          'home.php',
-          'feed',
-          'pages',
-          'events',
-          'saved',
-          'memories',
-          'ads',
-          'business',
-          'privacy',
-          'policies',
-          'communities',
-          't',
-          'e2ee',
-          'search',
-          'photo',
-          'video',
-          'live',
-          'fundraisers',
-          'climate',
-          'voting',
-          'weather',
-          'me'
-        ]);
-        const GENERIC_LABEL_RE =
-          /^(?:facebook|messenger|trang chủ|home|nhóm|groups|video|marketplace|trò chơi|gaming|thông báo|notifications|menu|đoạn chat|chats?)$/i;
-
-        let botName: string | null = null;
-        let botSenderKey: string | null = null;
-
-        // 1. Explicit semantic / data markers
-        const explicitEl = document.querySelector(
-          '[data-current-user], [data-bot-profile], [data-bot-name], [data-bot-sender-key]'
-        );
-        if (explicitEl) {
-          botName =
-            explicitEl.getAttribute('data-bot-name')?.trim() ||
-            explicitEl.getAttribute('data-user-name')?.trim() ||
-            explicitEl.textContent?.trim() ||
-            null;
-          botSenderKey =
-            explicitEl.getAttribute('data-bot-sender-key')?.trim() ||
-            explicitEl.getAttribute('data-sender-key')?.trim() ||
-            explicitEl.getAttribute('href')?.trim() ||
-            null;
-        }
-
-        const metaName = document
-          .querySelector('meta[name="au-bot-name"]')
-          ?.getAttribute('content')
-          ?.trim();
-        const metaKey = document
-          .querySelector('meta[name="au-bot-sender-key"]')
-          ?.getAttribute('content')
-          ?.trim();
-        if (!botName && metaName) botName = metaName;
-        if (!botSenderKey && metaKey) botSenderKey = metaKey;
-
-        // 2. Messenger / Facebook CurrentUserInitialData bootstrap script payload (authoritative over header chrome)
-        if (!botName || !botSenderKey) {
-          const decodeJsonStr = (raw: string): string => {
-            try {
-              return JSON.parse(`"${raw}"`) as string;
-            } catch {
-              return raw;
-            }
-          };
-
-          const scripts = Array.from(document.querySelectorAll('script'));
-          for (const s of scripts) {
-            const content = s.textContent ?? '';
-            const markerIdx = content.indexOf('CurrentUserInitialData');
-            if (markerIdx === -1) {
-              continue;
-            }
-            const slice = content.slice(markerIdx, markerIdx + 3500);
-            const idMatch =
-              /"USER_ID"\s*:\s*"([1-9]\d*)"/.exec(slice) ??
-              /"ACCOUNT_ID"\s*:\s*"([1-9]\d*)"/.exec(slice);
-            const nameMatch =
-              /"NAME"\s*:\s*"((?:\\.|[^"\\])+)"/.exec(slice) ??
-              /"SHORT_NAME"\s*:\s*"((?:\\.|[^"\\])+)"/.exec(slice);
-            if (!botSenderKey && idMatch?.[1]) {
-              botSenderKey = idMatch[1];
-            }
-            if (!botName && nameMatch?.[1]) {
-              const decoded = decodeJsonStr(nameMatch[1]).trim();
-              if (decoded && !GENERIC_LABEL_RE.test(decoded)) {
-                botName = decoded;
-              }
-            }
-            if (botName && botSenderKey) {
-              break;
-            }
-          }
-        }
-
-        // 3. Profile link fallback in banner / navigation header (strictly rejecting bare home & section links)
-        if (!botName || !botSenderKey) {
-          const chromeAnchors = Array.from(
-            document.querySelectorAll('header a[href], [role="banner"] a[href], [role="navigation"] a[href]')
-          );
-          for (const a of chromeAnchors) {
-            const href = (a.getAttribute('href') ?? '').trim();
-            if (!href || href.startsWith('#') || href.includes('/t/')) {
-              continue;
-            }
-            let parsedHref: URL;
-            try {
-              parsedHref = new URL(href, window.location.href);
-            } catch {
-              continue;
-            }
-            const host = parsedHref.hostname.toLowerCase();
-            const isFbOrMessengerHost =
-              host === 'facebook.com' ||
-              host.endsWith('.facebook.com') ||
-              host === 'messenger.com' ||
-              host.endsWith('.messenger.com') ||
-              host === '127.0.0.1' ||
-              host === 'localhost';
-            if (!isFbOrMessengerHost) {
-              continue;
-            }
-
-            const segments = parsedHref.pathname.split('/').filter(Boolean);
-            if (segments.length === 0) {
-              continue;
-            }
-            const firstSeg = segments[0].toLowerCase();
-            if (RESERVED_SEGMENTS.has(firstSeg)) {
-              continue;
-            }
-            if (firstSeg === 'profile.php') {
-              const profileId = parsedHref.searchParams.get('id')?.trim() ?? '';
-              if (!/^[1-9]\d*$/.test(profileId)) {
-                continue;
-              }
-            } else if (segments.length > 1 && firstSeg !== 'people') {
-              continue;
-            }
-
-            const aria = (a.getAttribute('aria-label') ?? '').trim();
-            const cleanedAria = aria
-              .replace(/^(?:trang cá nhân của|tài khoản của|profile of)\s+/i, '')
-              .trim();
-            const candidateLabel = cleanedAria || (a.textContent ?? '').trim();
-            if (candidateLabel && GENERIC_LABEL_RE.test(candidateLabel)) {
-              continue;
-            }
-
-            if (!botSenderKey) {
-              botSenderKey = href;
-            }
-            if (!botName && candidateLabel) {
-              botName = candidateLabel;
-            }
-            break;
-          }
-        }
-
-        return {
-          botName: botName || null,
-          botSenderKey: botSenderKey || null
-        };
-      });
-
-      const isUsableSenderKey = (raw: string | null): boolean => {
-        if (!raw) return false;
-        const norm = normalizeSenderKey(raw);
-        if (!norm) return false;
-        return !['facebook', 'messenger', 'groups', 'home', 'watch', 'marketplace'].includes(norm);
-      };
-
-      const validNewKey = isUsableSenderKey(identity.botSenderKey) ? identity.botSenderKey : null;
-      const validNewName =
-        identity.botName && !/^(?:facebook|messenger)$/i.test(identity.botName.trim())
-          ? identity.botName.trim()
-          : null;
-
-      if (!validNewKey && !validNewName) {
-        return;
+  private emitClientListeners(client: MessengerApiClient | null): void {
+    for (const listener of this.clientListeners) {
+      try {
+        listener(client);
+      } catch {
+        // Keep client notification resilient against listener errors
       }
-
-      const prevSettings = this.db.getSettings();
-      const prevNormKey = isUsableSenderKey(prevSettings.botSenderKey)
-        ? normalizeSenderKey(prevSettings.botSenderKey!)
-        : '';
-      const nextNormKey = validNewKey ? normalizeSenderKey(validNewKey) : '';
-
-      const switchedAccount = Boolean(prevNormKey && nextNormKey && prevNormKey !== nextNormKey);
-      const healingCorruptKey = Boolean(!prevNormKey && prevSettings.botSenderKey && nextNormKey);
-
-      if (switchedAccount) {
-        // Different Facebook account logged in: replace both identity fields and drop stale groups from old account
-        this.logger?.info('Detected Facebook account switch; clearing previous account groups', {
-          prevBotKey: prevNormKey,
-          nextBotKey: nextNormKey
-        });
-        this.db.updateSettings({
-          botSenderKey: validNewKey,
-          botName: validNewName
-        });
-        this.db.clearGroups();
-        return;
-      }
-
-      if (healingCorruptKey) {
-        this.db.updateSettings({
-          botSenderKey: validNewKey,
-          botName: validNewName
-        });
-        return;
-      }
-
-      this.db.updateSettings({
-        ...(validNewName ? { botName: validNewName } : {}),
-        ...(validNewKey ? { botSenderKey: validNewKey } : {})
-      });
-    } catch {
-      // Ignore transient evaluation errors if page navigated away
-    }
-  }
-
-  private cacheResolvedProfile(normalized: string, uid: string): void {
-    this.resolvedProfileCache.set(normalized, uid);
-    while (this.resolvedProfileCache.size > MAX_RESOLVED_PROFILE_CACHE) {
-      const oldest = this.resolvedProfileCache.keys().next().value;
-      if (oldest === undefined) break;
-      this.resolvedProfileCache.delete(oldest);
-    }
-  }
-
-  private async closeContextOnly(): Promise<void> {
-    const existing = this.context;
-    this.context = null;
-    if (!existing) {
-      return;
-    }
-    this.closingContextIntentionally = true;
-    try {
-      await existing.close();
-    } catch {
-      // Context may already be closed
-    } finally {
-      this.closingContextIntentionally = false;
     }
   }
 

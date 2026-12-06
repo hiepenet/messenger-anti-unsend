@@ -1,0 +1,1019 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppDatabase } from '../../src/storage/database.js';
+import type { AppLogger, RuntimeStatus } from '../../src/shared/types.js';
+import {
+  isFatalFacebookAuthError,
+  normalizeAppStateInput,
+  type FcaCookieEntry,
+  type MessengerApiClient,
+  type MessengerTransport,
+  type MqttIncomingEvent,
+  type MqttThreadSummary
+} from '../../src/messenger/mqtt-types.js';
+import { Ws3FcaTransport } from '../../src/messenger/ws3-transport.js';
+import { SessionManager } from '../../src/messenger/session-manager.js';
+import {
+  GroupDiscoveryService,
+  parseMessengerGroupUrl
+} from '../../src/messenger/group-discovery.js';
+import type { Ws3FcaApi, Ws3FcaLoginFn } from '../../src/types/ws3-fca.js';
+
+function makeValidC3CCookies(cUser = '100001234567890', xs = 'abc%3Adef%3A1'): FcaCookieEntry[] {
+  return [
+    { key: 'c_user', value: cUser, domain: '.facebook.com', path: '/' },
+    { key: 'xs', value: xs, domain: '.facebook.com', path: '/' },
+    { key: 'datr', value: 'datr_val', domain: '.facebook.com', path: '/' }
+  ];
+}
+
+function createMemoryLogger(): AppLogger {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn()
+  };
+}
+
+function createMockClient(overrides: Partial<MessengerApiClient> = {}): MessengerApiClient {
+  return {
+    getCurrentUserId: vi.fn(() => '100001234567890'),
+    getUserInfo: vi.fn(async (ids: string[]) =>
+      Object.fromEntries(ids.map((id) => [id, { name: `User ${id}` }]))
+    ),
+    getThreadList: vi.fn(async (): Promise<MqttThreadSummary[]> => []),
+    sendMessage: vi.fn(async () => ({ messageId: 'mid.sent.1' })),
+    getAppState: vi.fn(() => makeValidC3CCookies()),
+    listen: vi.fn(() => () => {}),
+    disconnect: vi.fn(async () => {}),
+    ...overrides
+  };
+}
+
+describe('normalizeAppStateInput & isFatalFacebookAuthError', () => {
+  it('accepts C3C FbState JSON array with { key, value }', () => {
+    const raw = JSON.stringify([
+      {
+        key: 'c_user',
+        value: '10000999888777',
+        domain: '.facebook.com',
+        path: '/',
+        hostOnly: false,
+        creation: '2026-01-01T00:00:00.000Z',
+        lastAccessed: '2026-01-02T00:00:00.000Z'
+      },
+      {
+        key: 'xs',
+        value: 'token_xs_value',
+        domain: '.facebook.com',
+        path: '/'
+      }
+    ]);
+
+    const res = normalizeAppStateInput(raw);
+    expect(res.cUserId).toBe('10000999888777');
+    expect(res.cookies).toHaveLength(2);
+    expect(res.cookies[0]).toEqual({
+      key: 'c_user',
+      value: '10000999888777',
+      domain: '.facebook.com',
+      path: '/',
+      hostOnly: false,
+      creation: '2026-01-01T00:00:00.000Z',
+      lastAccessed: '2026-01-02T00:00:00.000Z'
+    });
+  });
+
+  it('normalizes Cookie-Editor JSON array { name, value } with default domain and path', () => {
+    const raw = JSON.stringify([
+      { name: 'c_user', value: '10000555666777' },
+      { name: 'xs', value: 'xs_cookie_secret', domain: '.messenger.com', path: '/t' }
+    ]);
+
+    const res = normalizeAppStateInput(raw);
+    expect(res.cUserId).toBe('10000555666777');
+    expect(res.cookies).toEqual([
+      {
+        key: 'c_user',
+        value: '10000555666777',
+        domain: '.facebook.com',
+        path: '/'
+      },
+      {
+        key: 'xs',
+        value: 'xs_cookie_secret',
+        domain: '.messenger.com',
+        path: '/t'
+      }
+    ]);
+  });
+
+  it('accepts wrapper objects { cookies: [...] } and { appState: [...] }', () => {
+    const cookiesPayload = JSON.stringify({
+      cookies: [
+        { name: 'c_user', value: '10000111222333' },
+        { name: 'xs', value: 'xs_val_1' }
+      ]
+    });
+    const appStatePayload = JSON.stringify({
+      appState: makeValidC3CCookies('10000444555666', 'xs_val_2')
+    });
+
+    expect(normalizeAppStateInput(cookiesPayload).cUserId).toBe('10000111222333');
+    expect(normalizeAppStateInput(appStatePayload).cUserId).toBe('10000444555666');
+  });
+
+  it('accepts base64-encoded JSON strings of arrays or wrapper objects', () => {
+    const json = JSON.stringify({
+      cookies: [
+        { name: 'c_user', value: '10000777888999' },
+        { name: 'xs', value: 'xs_b64_ok' }
+      ]
+    });
+    const b64 = Buffer.from(json, 'utf8').toString('base64');
+
+    const res = normalizeAppStateInput(`  ${b64.slice(0, 20)}\n${b64.slice(20)}  `);
+    expect(res.cUserId).toBe('10000777888999');
+    expect(res.cookies.find((c) => c.key === 'xs')?.value).toBe('xs_b64_ok');
+  });
+
+  it('throws clear Vietnamese errors on empty, malformed, missing c_user/xs, or invalid c_user', () => {
+    expect(() => normalizeAppStateInput('')).toThrow(/AppState/i);
+    expect(() => normalizeAppStateInput('   ')).toThrow(/AppState/i);
+    expect(() => normalizeAppStateInput('not-json-or-base64!!!')).toThrow(/AppState|JSON|Base64/i);
+    expect(() => normalizeAppStateInput(JSON.stringify({ foo: 'bar' }))).toThrow(/AppState|cookies/i);
+
+    expect(() =>
+      normalizeAppStateInput(JSON.stringify([{ key: 'xs', value: 'abc' }]))
+    ).toThrow(/c_user/);
+
+    expect(() =>
+      normalizeAppStateInput(
+        JSON.stringify([
+          { key: 'c_user', value: '0' },
+          { key: 'xs', value: 'abc' }
+        ])
+      )
+    ).toThrow(/c_user/);
+
+    expect(() =>
+      normalizeAppStateInput(
+        JSON.stringify([
+          { key: 'c_user', value: 'not-a-uid' },
+          { key: 'xs', value: 'abc' }
+        ])
+      )
+    ).toThrow(/c_user/);
+
+    expect(() =>
+      normalizeAppStateInput(
+        JSON.stringify([
+          { key: 'c_user', value: '10000123456' },
+          { key: 'xs', value: '   ' }
+        ])
+      )
+    ).toThrow(/xs/);
+  });
+
+  it('identifies fatal Facebook auth errors vs transient network errors', () => {
+    expect(isFatalFacebookAuthError(new Error('Not logged in'))).toBe(true);
+    expect(isFatalFacebookAuthError(new Error('Account Checkpoint required'))).toBe(true);
+    expect(isFatalFacebookAuthError(new Error('Facebook blocked the login'))).toBe(true);
+    expect(isFatalFacebookAuthError(new Error('Account locked by security'))).toBe(true);
+    expect(isFatalFacebookAuthError(new Error('Session expired, please re-auth'))).toBe(true);
+    expect(
+      isFatalFacebookAuthError(
+        new Error('Failed to get sequence ID. This is often caused by an invalid appstate.')
+      )
+    ).toBe(true);
+    expect(isFatalFacebookAuthError({ error: 1357001 })).toBe(true);
+    expect(isFatalFacebookAuthError({ code: 1357004 })).toBe(true);
+    expect(
+      isFatalFacebookAuthError(
+        Object.assign(new Error('getSeqID failed'), { originalError: { error: 1357001 } })
+      )
+    ).toBe(true);
+
+    expect(isFatalFacebookAuthError(new Error('ECONNRESET socket hang up'))).toBe(false);
+    expect(isFatalFacebookAuthError(new Error('ETIMEDOUT connecting to edge-chat'))).toBe(false);
+    expect(isFatalFacebookAuthError({ type: 'stop_listen', error: 'Connection refused' })).toBe(
+      false
+    );
+    expect(isFatalFacebookAuthError(null)).toBe(false);
+  });
+});
+
+describe('Ws3FcaTransport', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ws3-transport-test-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('verifies real ws3-fca CJS module exports login via createRequire', () => {
+    const require = createRequire(import.meta.url);
+    const mod = require('ws3-fca') as { login?: unknown };
+    expect(typeof mod.login).toBe('function');
+  });
+
+  it('connects with required safe login options and maps ws3-fca API methods accurately', async () => {
+    const stopEmitter = vi.fn();
+    let capturedListenCb: ((err: unknown, event: unknown) => void) | null = null;
+    const sentPayloads: Array<{ msg: unknown; threadId: string; argCount: number }> = [];
+
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '100001234567890',
+      getAppState: () => [
+        {
+          key: 'c_user',
+          value: '100001234567890',
+          domain: '.facebook.com',
+          path: '/',
+          hostOnly: false
+        },
+        {
+          key: 'xs',
+          value: 'xs_refreshed',
+          domain: '.facebook.com',
+          path: '/'
+        }
+      ],
+      getUserInfo: vi.fn((ids: string | string[], cb?: unknown) => {
+        const list = Array.isArray(ids) ? ids : [ids];
+        const result = list.map((id) => ({ id, name: `Nguyễn ${id}` }));
+        if (typeof cb === 'function') {
+          (cb as (e: null, r: unknown) => void)(null, result);
+        }
+        return Promise.resolve(result);
+      }),
+      getThreadList: vi.fn(async () => [
+        {
+          threadID: '888111',
+          name: 'Nhóm Lớp',
+          isGroup: true,
+          imageSrc: 'https://cdn.fb.test/group.jpg',
+          userInfo: []
+        },
+        {
+          threadID: '888222',
+          name: '',
+          threadName: '',
+          isGroup: true,
+          imageSrc: undefined,
+          userInfo: [
+            { id: '1', name: 'An' },
+            { id: '2', name: 'Bình' }
+          ]
+        },
+        {
+          threadID: '888333',
+          name: '',
+          isGroup: false,
+          userInfo: []
+        }
+      ]),
+      sendMessage: vi.fn(async function (this: unknown, msg: unknown, threadId: string) {
+        sentPayloads.push({ msg, threadId, argCount: arguments.length });
+        return { threadID: threadId, messageID: 'mid.out.42', timestamp: Date.now() };
+      }),
+      listenMqtt: vi.fn(async (cb) => {
+        capturedListenCb = cb;
+        return { stop: stopEmitter };
+      })
+    };
+
+    const loginSpy = vi.fn<Ws3FcaLoginFn>((_creds, _opts, cb) => {
+      cb(null, fakeApi);
+    });
+
+    const transport = new Ws3FcaTransport({ login: loginSpy });
+    const appState = makeValidC3CCookies();
+    const client = await transport.connect(appState);
+
+    expect(loginSpy).toHaveBeenCalledTimes(1);
+    expect(loginSpy).toHaveBeenCalledWith(
+      { appState },
+      {
+        listenEvents: true,
+        selfListen: false,
+        updatePresence: false,
+        autoMarkDelivery: false,
+        autoMarkRead: false,
+        online: false
+      },
+      expect.any(Function)
+    );
+
+    expect(client.getCurrentUserId()).toBe('100001234567890');
+    expect(client.getAppState()).toHaveLength(2);
+
+    const userMap = await client.getUserInfo(['100', '200']);
+    expect(userMap).toEqual({
+      '100': { name: 'Nguyễn 100' },
+      '200': { name: 'Nguyễn 200' }
+    });
+
+    const threads = await client.getThreadList(25);
+    expect(fakeApi.getThreadList).toHaveBeenCalledWith(25, null, ['INBOX'], expect.any(Function));
+    expect(threads).toEqual([
+      {
+        threadId: '888111',
+        name: 'Nhóm Lớp',
+        isGroup: true,
+        avatarUrl: 'https://cdn.fb.test/group.jpg'
+      },
+      {
+        threadId: '888222',
+        name: 'An, Bình',
+        isGroup: true,
+        avatarUrl: null
+      },
+      {
+        threadId: '888333',
+        name: 'Nhóm 888333',
+        isGroup: false,
+        avatarUrl: null
+      }
+    ]);
+
+    const filePath = path.join(tempDir, 'sample.txt');
+    fs.writeFileSync(filePath, 'hello attachment', 'utf8');
+    const sendRes = await client.sendMessage('888111', {
+      body: 'Xin chào',
+      sticker: '369239263222822',
+      attachmentPaths: [filePath]
+    });
+    expect(sendRes).toEqual({ messageId: 'mid.out.42' });
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0].threadId).toBe('888111');
+    expect(sentPayloads[0].argCount).toBe(2);
+    const sentMsg = sentPayloads[0].msg as {
+      body?: string;
+      sticker?: string;
+      attachment?: fs.ReadStream[];
+    };
+    expect(sentMsg.body).toBe('Xin chào');
+    expect(sentMsg.sticker).toBe('369239263222822');
+    expect(sentMsg.attachment).toHaveLength(1);
+    expect(sentMsg.attachment![0]).toBeInstanceOf(fs.ReadStream);
+    for (const s of sentMsg.attachment!) {
+      s.destroy();
+    }
+
+    const receivedEvents: MqttIncomingEvent[] = [];
+    const receivedErrors: Error[] = [];
+    const stopListen = client.listen(
+      (ev) => receivedEvents.push(ev),
+      (err) => receivedErrors.push(err)
+    );
+    await vi.waitFor(() => expect(capturedListenCb).not.toBeNull());
+
+    capturedListenCb!(null, {
+      type: 'typ',
+      isTyping: true,
+      from: '1',
+      threadID: '888111'
+    });
+    capturedListenCb!(null, {
+      type: 'message',
+      threadID: '888111',
+      messageID: 'm1',
+      senderID: '222',
+      body: 'Ảnh đẹp',
+      timestamp: '1730000000123',
+      attachments: [
+        {
+          type: 'photo',
+          ID: 'p1',
+          largePreviewUrl: 'https://cdn.fb.test/large.jpg',
+          filename: 'pic.jpg',
+          fileSize: 4096
+        },
+        {
+          type: 'sticker',
+          stickerID: '369239263222822',
+          url: 'https://cdn.fb.test/sticker.png'
+        },
+        {
+          type: 'share',
+          ID: 'share1',
+          url: 'https://example.com'
+        }
+      ]
+    });
+    capturedListenCb!(null, {
+      type: 'message_reply',
+      threadID: '888111',
+      messageID: 'm2',
+      senderID: '333',
+      body: 'Reply gif',
+      timestamp: 1730000000500,
+      attachments: [
+        {
+          type: 'animated_image',
+          ID: 'g1',
+          previewUrl: 'https://cdn.fb.test/gif.webp',
+          name: 'funny.gif'
+        }
+      ]
+    });
+    capturedListenCb!(null, {
+      type: 'message_unsend',
+      threadID: '888111',
+      messageID: 'm1',
+      senderID: '222',
+      deletionTimestamp: '1730000001000'
+    });
+    capturedListenCb!({ error: 1357001, type: 'auth_fail' }, null);
+
+    expect(receivedEvents).toEqual([
+      {
+        type: 'message',
+        threadId: '888111',
+        messageId: 'm1',
+        senderId: '222',
+        body: 'Ảnh đẹp',
+        timestampMs: 1730000000123,
+        attachments: [
+          {
+            type: 'photo',
+            id: 'p1',
+            url: 'https://cdn.fb.test/large.jpg',
+            filename: 'pic.jpg',
+            fileSize: 4096
+          },
+          {
+            type: 'sticker',
+            id: '369239263222822',
+            url: 'https://cdn.fb.test/sticker.png',
+            filename: null,
+            fileSize: null
+          }
+        ]
+      },
+      {
+        type: 'message',
+        threadId: '888111',
+        messageId: 'm2',
+        senderId: '333',
+        body: 'Reply gif',
+        timestampMs: 1730000000500,
+        attachments: [
+          {
+            type: 'animated_image',
+            id: 'g1',
+            url: 'https://cdn.fb.test/gif.webp',
+            filename: 'funny.gif',
+            fileSize: null
+          }
+        ]
+      },
+      {
+        type: 'message_unsend',
+        threadId: '888111',
+        messageId: 'm1',
+        senderId: '222',
+        deletionTimestampMs: 1730000001000
+      }
+    ]);
+    expect(receivedErrors).toHaveLength(1);
+    expect(receivedErrors[0]).toBeInstanceOf(Error);
+    expect(isFatalFacebookAuthError(receivedErrors[0])).toBe(true);
+
+    stopListen();
+    expect(stopEmitter).toHaveBeenCalledTimes(1);
+    await client.disconnect();
+    expect(stopEmitter).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes attachment ReadStreams cleanly when sendMessage fails', async () => {
+    const filePath = path.join(tempDir, 'broken.bin');
+    fs.writeFileSync(filePath, 'payload', 'utf8');
+    let capturedStreams: fs.ReadStream[] = [];
+
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: async (msg) => {
+        capturedStreams = (msg as { attachment?: fs.ReadStream[] }).attachment ?? [];
+        throw new Error('Upload failed');
+      },
+      listenMqtt: async () => ({ stop: () => {} })
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+
+    await expect(
+      client.sendMessage('888111', { attachmentPaths: [filePath] })
+    ).rejects.toThrow('Upload failed');
+
+    expect(capturedStreams).toHaveLength(1);
+    expect(capturedStreams[0].destroyed).toBe(true);
+  });
+
+  it('disconnect() stops active listenMqtt handle even when called directly', async () => {
+    const stopEmitter = vi.fn();
+    const listenMqtt = vi.fn(async () => ({ stop: stopEmitter }));
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: async () => ({ messageID: 'm1' }),
+      listenMqtt
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+    client.listen(
+      () => {},
+      () => {}
+    );
+    await vi.waitFor(() => expect(listenMqtt).toHaveBeenCalledTimes(1));
+    await client.disconnect();
+    expect(stopEmitter).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops listenMqtt emitter immediately when stop() is called before listenMqtt resolves, and supports Record-shaped getUserInfo', async () => {
+    const stopEmitter = vi.fn();
+    let resolveListen!: (handle: { stop: () => void }) => void;
+
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => ({
+        '100': { name: 'Record User' }
+      }),
+      getThreadList: async () => [],
+      sendMessage: async () => ({ messageID: 'm1' }),
+      listenMqtt: () =>
+        new Promise((resolve) => {
+          resolveListen = resolve;
+        })
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+
+    expect(await client.getUserInfo(['100'])).toEqual({
+      '100': { name: 'Record User' }
+    });
+
+    const stop = client.listen(
+      () => {},
+      () => {}
+    );
+    stop();
+    expect(stopEmitter).not.toHaveBeenCalled();
+
+    resolveListen({ stop: stopEmitter });
+    await vi.waitFor(() => expect(stopEmitter).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe('SessionManager (MQTT)', () => {
+  let db: AppDatabase;
+
+  beforeEach(async () => {
+    db = await AppDatabase.open(':memory:');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    db.close();
+  });
+
+  it('returns AUTH_REQUIRED when no appState is configured in DB or env', async () => {
+    const transport: MessengerTransport = {
+      connect: vi.fn()
+    };
+    const sm = new SessionManager({ db, transport, logger: createMemoryLogger() });
+
+    expect(sm.hasConfiguredAppState()).toBe(false);
+    const ok = await sm.startHeadlessSession();
+    expect(ok).toBe(false);
+    expect(sm.getStatus()).toBe('AUTH_REQUIRED');
+    expect(sm.getClient()).toBeNull();
+    expect(transport.connect).not.toHaveBeenCalled();
+  });
+
+  it('connects via transport, populates botSenderKey + botName, clears groups on account switch, and notifies listeners', async () => {
+    await db.updateSettings({ botSenderKey: '100001111111111', botName: 'Old Bot' });
+    await db.upsertGroups([
+      {
+        threadId: '999001',
+        threadUrl: 'https://www.messenger.com/t/999001',
+        name: 'Old Account Group',
+        avatarUrl: null,
+        isGroup: true
+      }
+    ]);
+
+    const client1 = createMockClient({
+      getCurrentUserId: vi.fn(() => '100002222222222'),
+      getUserInfo: vi.fn(async () => ({ '100002222222222': { name: 'Phạm Minh Bot' } }))
+    });
+    const transport: MessengerTransport = {
+      connect: vi.fn(async () => client1)
+    };
+
+    const statuses: RuntimeStatus[] = [];
+    const clients: Array<MessengerApiClient | null> = [];
+    const sm = new SessionManager({
+      db,
+      transport,
+      onStatusChange: (s) => statuses.push(s),
+      logger: createMemoryLogger()
+    });
+    const unsubClient = sm.addClientListener((c) => clients.push(c));
+
+    const cookieEditorJson = JSON.stringify([
+      { name: 'c_user', value: '100002222222222' },
+      { name: 'xs', value: 'xs_secret_abc' }
+    ]);
+
+    const ok = await sm.connectWithAppState(cookieEditorJson);
+    expect(ok).toBe(true);
+    expect(sm.getStatus()).toBe('MONITORING');
+    expect(sm.getClient()).toBe(client1);
+    expect(sm.hasConfiguredAppState()).toBe(true);
+    expect(db.getSettings().botSenderKey).toBe('100002222222222');
+    expect(db.getSettings().botName).toBe('Phạm Minh Bot');
+    expect(db.listGroups()).toEqual([]);
+    expect(JSON.parse(db.getFbAppStateJson())).toHaveLength(2);
+    expect(statuses).toEqual(['MONITORING']);
+    expect(clients).toEqual([client1]);
+
+    // Invalid cookie passed to connectWithAppState MUST throw BEFORE disconnecting current session
+    await expect(sm.connectWithAppState('{"invalid":true}')).rejects.toThrow();
+    expect(sm.getStatus()).toBe('MONITORING');
+    expect(sm.getClient()).toBe(client1);
+    expect(client1.disconnect).not.toHaveBeenCalled();
+
+    unsubClient();
+    await sm.stop();
+    expect(sm.getStatus()).toBe('STOPPED');
+    expect(sm.getClient()).toBeNull();
+    expect(client1.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('halts reconnects and enters AUTH_REQUIRED on fatal auth errors (both connect and stream)', async () => {
+    vi.useFakeTimers();
+
+    const client = createMockClient({
+      getCurrentUserId: vi.fn(() => '100001234567890')
+    });
+    const connectMock = vi
+      .fn<MessengerTransport['connect']>()
+      .mockResolvedValueOnce(client)
+      .mockRejectedValueOnce(new Error('Checkpoint required (1357004)'));
+
+    const sm = new SessionManager({
+      db,
+      transport: { connect: connectMock },
+      envAppState: JSON.stringify(makeValidC3CCookies()),
+      reconnectDelaysMs: [100, 200, 400],
+      logger: createMemoryLogger()
+    });
+
+    expect(sm.hasConfiguredAppState()).toBe(true);
+    expect(await sm.startHeadlessSession()).toBe(true);
+    expect(sm.getStatus()).toBe('MONITORING');
+
+    // Fatal stream error immediately enters AUTH_REQUIRED and does NOT retry
+    sm.handleStreamError(new Error('Not logged in (1357001)'));
+    expect(sm.getStatus()).toBe('AUTH_REQUIRED');
+    expect(sm.getClient()).toBeNull();
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(connectMock).toHaveBeenCalledTimes(1);
+
+    // Fatal auth error during connect() also enters AUTH_REQUIRED without retry
+    expect(await sm.startHeadlessSession()).toBe(false);
+    expect(sm.getStatus()).toBe('AUTH_REQUIRED');
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(connectMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('reconnects with exponential backoff on transient stream errors and resets backoff on recovery', async () => {
+    vi.useFakeTimers();
+
+    const client1 = createMockClient();
+    const client2 = createMockClient();
+    const connectMock = vi
+      .fn<MessengerTransport['connect']>()
+      .mockResolvedValueOnce(client1)
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      .mockResolvedValueOnce(client2);
+
+    const sm = new SessionManager({
+      db,
+      transport: { connect: connectMock },
+      envAppState: JSON.stringify(makeValidC3CCookies()),
+      reconnectDelaysMs: [100, 250, 500],
+      logger: createMemoryLogger()
+    });
+
+    expect(await sm.startHeadlessSession()).toBe(true);
+    expect(sm.getStatus()).toBe('MONITORING');
+
+    // Transient disconnect -> schedules attempt 1 at 100ms
+    sm.handleStreamError(new Error('Socket closed unexpectedly'));
+    expect(sm.getStatus()).toBe('STOPPED');
+    expect(sm.getClient()).toBeNull();
+    expect(client1.disconnect).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(99);
+    expect(connectMock).toHaveBeenCalledTimes(1);
+
+    // At 100ms -> attempt 1 fails with ECONNRESET -> schedules attempt 2 at 250ms
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connectMock).toHaveBeenCalledTimes(2);
+    expect(sm.getStatus()).toBe('STOPPED');
+
+    await vi.advanceTimersByTimeAsync(249);
+    expect(connectMock).toHaveBeenCalledTimes(2);
+
+    // At +250ms -> attempt 2 fails with ETIMEDOUT -> schedules attempt 3 at 500ms
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connectMock).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(connectMock).toHaveBeenCalledTimes(3);
+
+    // At +500ms -> attempt 3 succeeds with client2
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connectMock).toHaveBeenCalledTimes(4);
+    expect(sm.getStatus()).toBe('MONITORING');
+    expect(sm.getClient()).toBe(client2);
+
+    await sm.stop();
+  });
+
+  it('persists refreshed appState every 30 minutes and supports pause/resume/clearAppStateAndStop', async () => {
+    vi.useFakeTimers();
+
+    const refreshedCookies = makeValidC3CCookies('100001234567890', 'xs_rotated_token');
+    const client = createMockClient({
+      getAppState: vi.fn(() => refreshedCookies)
+    });
+
+    const sm = new SessionManager({
+      db,
+      transport: { connect: vi.fn(async () => client) },
+      logger: createMemoryLogger()
+    });
+
+    await sm.connectWithAppState(JSON.stringify(makeValidC3CCookies()));
+    expect(sm.getStatus()).toBe('MONITORING');
+
+    await sm.pauseMonitoring();
+    expect(sm.getStatus()).toBe('PAUSED');
+    expect(db.getSettings().listeningEnabled).toBe(false);
+
+    await sm.resumeMonitoring();
+    expect(sm.getStatus()).toBe('MONITORING');
+    expect(db.getSettings().listeningEnabled).toBe(true);
+
+    // Advance 30 minutes to verify periodic cookie persistence
+    await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+    expect(client.getAppState).toHaveBeenCalled();
+    expect(db.getFbAppStateJson()).toContain('xs_rotated_token');
+
+    await sm.clearAppStateAndStop();
+    expect(sm.getStatus()).toBe('STOPPED');
+    expect(sm.getClient()).toBeNull();
+    expect(db.getFbAppStateJson()).toBe('');
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts in PAUSED when listeningEnabled is false, tolerates getUserInfo failure, and handles stop() mid-connect', async () => {
+    await db.updateSettings({ listeningEnabled: false });
+
+    const client1 = createMockClient({
+      getCurrentUserId: vi.fn(() => ''),
+      getUserInfo: vi.fn(async () => {
+        throw new Error('GraphQL user info timeout');
+      })
+    });
+
+    let resolveSecondConnect!: (c: MessengerApiClient) => void;
+    const client2 = createMockClient();
+    const connectMock = vi
+      .fn<MessengerTransport['connect']>()
+      .mockResolvedValueOnce(client1)
+      .mockImplementationOnce(
+        () =>
+          new Promise<MessengerApiClient>((resolve) => {
+            resolveSecondConnect = resolve;
+          })
+      );
+
+    const sm = new SessionManager({
+      db,
+      transport: { connect: connectMock },
+      envAppState: JSON.stringify(makeValidC3CCookies('100009876543210')),
+      logger: createMemoryLogger()
+    });
+
+    expect(await sm.startHeadlessSession()).toBe(true);
+    expect(sm.getStatus()).toBe('PAUSED');
+    expect(db.getSettings().botSenderKey).toBe('100009876543210');
+
+    // Start a slow connect, then stop() before it completes
+    const pendingConnect = sm.startHeadlessSession();
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalledTimes(2));
+    const pendingStop = sm.stop();
+    resolveSecondConnect(client2);
+
+    expect(await pendingConnect).toBe(false);
+    await pendingStop;
+    expect(sm.getStatus()).toBe('STOPPED');
+    expect(sm.getClient()).toBeNull();
+    expect(client2.disconnect).toHaveBeenCalled();
+  });
+
+  it('clamps reconnect backoff at last delay and cancels pending reconnect on stop()', async () => {
+    vi.useFakeTimers();
+
+    const client = createMockClient();
+    const connectMock = vi
+      .fn<MessengerTransport['connect']>()
+      .mockResolvedValueOnce(client)
+      .mockRejectedValue(new Error('Network unreachable'));
+
+    const sm = new SessionManager({
+      db,
+      transport: { connect: connectMock },
+      envAppState: JSON.stringify(makeValidC3CCookies()),
+      reconnectDelaysMs: [50, 100],
+      logger: createMemoryLogger()
+    });
+
+    expect(await sm.startHeadlessSession()).toBe(true);
+    sm.handleStreamError(new Error('ECONNRESET'));
+
+    await vi.advanceTimersByTimeAsync(50);
+    expect(connectMock).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(connectMock).toHaveBeenCalledTimes(3);
+
+    // Clamped at 100ms
+    await vi.advanceTimersByTimeAsync(100);
+    expect(connectMock).toHaveBeenCalledTimes(4);
+
+    await sm.stop();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(connectMock).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('GroupDiscoveryService', () => {
+  let db: AppDatabase;
+  let discovery: GroupDiscoveryService;
+
+  beforeEach(async () => {
+    db = await AppDatabase.open(':memory:');
+    discovery = new GroupDiscoveryService(db, createMemoryLogger());
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('parses and normalizes valid Messenger group URLs and rejects invalid ones', () => {
+    expect(parseMessengerGroupUrl('https://www.messenger.com/t/123456789/')).toEqual({
+      threadId: '123456789',
+      threadUrl: 'https://www.messenger.com/t/123456789'
+    });
+    expect(parseMessengerGroupUrl('messenger.com/e2ee/t/987654321')).toEqual({
+      threadId: '987654321',
+      threadUrl: 'https://www.messenger.com/e2ee/t/987654321'
+    });
+    expect(parseMessengerGroupUrl('https://www.facebook.com/messages/t/555666777')).toEqual({
+      threadId: '555666777',
+      threadUrl: 'https://www.messenger.com/t/555666777'
+    });
+    expect(parseMessengerGroupUrl('https://www.messenger.com/t/not-numeric')).toBeNull();
+    expect(parseMessengerGroupUrl('https://evil.com/t/123456')).toBeNull();
+  });
+
+  it('adds manual group URL asynchronously and updates custom name', async () => {
+    const added = await discovery.addManualGroupUrl(
+      'https://www.messenger.com/t/777888999',
+      'Nhóm Thử Nghiệm'
+    );
+    expect(added.threadId).toBe('777888999');
+    expect(added.threadUrl).toBe('https://www.messenger.com/t/777888999');
+    expect(added.name).toBe('Nhóm Thử Nghiệm');
+
+    const updated = await discovery.addManualGroupUrl('https://www.messenger.com/t/777888999');
+    expect(updated.name).toBe('Nhóm Thử Nghiệm');
+  });
+
+  it('scans threads via MessengerApiClient, preserves monitoring & feature flags, and tracks scan summary', async () => {
+    await db.upsertGroups([
+      {
+        threadId: '111222',
+        threadUrl: 'https://www.messenger.com/t/111222',
+        name: 'Old Name',
+        avatarUrl: 'https://cdn.fb.test/old.jpg',
+        isGroup: true
+      }
+    ]);
+    await db.updateGroupSettings('111222', {
+      isMonitored: true,
+      antiUnsendEnabled: false,
+      botCommandsEnabled: true
+    });
+
+    const client = createMockClient({
+      getThreadList: vi.fn(async () => [
+        {
+          threadId: '111222',
+          name: 'Nhóm Công Việc',
+          isGroup: true,
+          avatarUrl: null
+        },
+        {
+          threadId: '333444',
+          name: '   ',
+          isGroup: true,
+          avatarUrl: 'https://cdn.fb.test/333.jpg'
+        },
+        {
+          threadId: '555666',
+          name: 'Bạn Bè 1-1',
+          isGroup: false,
+          avatarUrl: null
+        }
+      ])
+    });
+
+    const groups = await discovery.scanGroups(client);
+    expect(client.getThreadList).toHaveBeenCalledWith(50);
+    expect(discovery.getLastScanSummary()).toEqual({
+      discoveredCount: 3,
+      groupCount: 2
+    });
+
+    const g1 = groups.find((g) => g.threadId === '111222');
+    expect(g1).toMatchObject({
+      threadId: '111222',
+      threadUrl: 'https://www.messenger.com/t/111222',
+      name: 'Nhóm Công Việc',
+      avatarUrl: 'https://cdn.fb.test/old.jpg',
+      isMonitored: true,
+      isGroup: true,
+      antiUnsendEnabled: false,
+      botCommandsEnabled: true
+    });
+
+    const g2 = groups.find((g) => g.threadId === '333444');
+    expect(g2).toMatchObject({
+      threadId: '333444',
+      threadUrl: 'https://www.messenger.com/t/333444',
+      name: 'Nhóm 333444',
+      avatarUrl: 'https://cdn.fb.test/333.jpg',
+      isGroup: true,
+      isMonitored: false
+    });
+
+    const g3 = groups.find((g) => g.threadId === '555666');
+    expect(g3).toMatchObject({
+      threadId: '555666',
+      isGroup: false
+    });
+  });
+
+  it('returns existing groups cleanly when scanGroups finds zero threads', async () => {
+    await discovery.addManualGroupUrl('https://www.messenger.com/t/101010', 'Saved Group');
+    const client = createMockClient({
+      getThreadList: vi.fn(async () => [])
+    });
+
+    const groups = await discovery.scanGroups(client);
+    expect(discovery.getLastScanSummary()).toEqual({ discoveredCount: 0, groupCount: 0 });
+    expect(groups).toHaveLength(1);
+    expect(groups[0].name).toBe('Saved Group');
+  });
+});
