@@ -1,0 +1,784 @@
+import { constants as fsConstants } from 'node:fs';
+import fsp from 'node:fs/promises';
+import type { IncomingBotMessage } from '../bot/types.js';
+import type { EventMessageSender } from '../core/event-scheduler.js';
+import { normalizeSenderKey, shouldIgnoreUnsend } from '../core/ignore-filter.js';
+import { formatResendText } from '../core/message-formatter.js';
+import type { TabActionLock } from '../core/tab-action-lock.js';
+import type { AppLogger, SpecialIconType, WsServerEvent } from '../shared/types.js';
+import type { CacheCleaner } from '../storage/cache-cleaner.js';
+import type { AppDatabase } from '../storage/database.js';
+import type { MediaDownloader } from './media-downloader.js';
+import type { MessengerApiClient, MqttIncomingEvent } from './mqtt-types.js';
+import type { SessionManager } from './session-manager.js';
+
+export type IncomingChatMessageHandler = (msg: IncomingBotMessage) => Promise<void> | void;
+
+export const DEFAULT_LIKE_STICKER_ID = '369239263222822';
+export const LIKE_STICKER_IDS = new Set([
+  '369239263222822',
+  '369239343222814',
+  '369239383222810'
+]);
+
+const MAX_USER_NAME_CACHE_SIZE = 1000;
+const DEFAULT_MIN_SEND_DELAY_MS = 1000;
+const DEFAULT_PENDING_DOWNLOAD_WAIT_MS = 4000;
+
+export interface MqttBotEngineDeps {
+  db: AppDatabase;
+  sessionManager: SessionManager;
+  downloader: MediaDownloader;
+  actionLock: TabActionLock;
+  cacheCleaner?: CacheCleaner;
+  onEvent?: (ev: WsServerEvent) => void;
+  onIncomingChatMessage?: IncomingChatMessageHandler;
+  logger?: AppLogger;
+  minSendDelayMs?: number;
+  pendingDownloadWaitMs?: number;
+}
+
+export class MqttBotEngine implements EventMessageSender {
+  private readonly db: AppDatabase;
+  private readonly sessionManager: SessionManager;
+  private readonly downloader: MediaDownloader;
+  private readonly actionLock: TabActionLock;
+  private readonly cacheCleaner?: CacheCleaner;
+  private readonly onEvent?: (ev: WsServerEvent) => void;
+  private onIncomingChatMessage?: IncomingChatMessageHandler;
+  private readonly logger?: AppLogger;
+  private readonly minSendDelayMs: number;
+  private readonly pendingDownloadWaitMs: number;
+
+  private started = false;
+  private attachedClient: MessengerApiClient | null = null;
+  private unsubClient: (() => void) | null = null;
+  private unsubStatus: (() => void) | null = null;
+  private unsubListen: (() => void) | null = null;
+
+  private readonly userNameCache = new Map<string, string>();
+  private readonly inFlightUserLookups = new Map<string, Promise<string>>();
+  private readonly inFlightDownloads = new Map<string, Promise<void>>();
+  private readonly threadIngestQueues = new Map<string, Promise<void>>();
+  private readonly commandQueues = new Map<string, Promise<void>>();
+  private readonly activeUnsendOps = new Set<Promise<void>>();
+  private readonly activeDbOps = new Set<Promise<unknown>>();
+  private readonly pendingWaitCancelers = new Set<() => void>();
+  private readonly lastSentAtByThread = new Map<string, number>();
+
+  constructor(deps: MqttBotEngineDeps) {
+    this.db = deps.db;
+    this.sessionManager = deps.sessionManager;
+    this.downloader = deps.downloader;
+    this.actionLock = deps.actionLock;
+    this.cacheCleaner = deps.cacheCleaner;
+    this.onEvent = deps.onEvent;
+    this.onIncomingChatMessage = deps.onIncomingChatMessage;
+    this.logger = deps.logger;
+    this.minSendDelayMs = Math.max(0, deps.minSendDelayMs ?? DEFAULT_MIN_SEND_DELAY_MS);
+    this.pendingDownloadWaitMs = Math.max(
+      0,
+      deps.pendingDownloadWaitMs ?? DEFAULT_PENDING_DOWNLOAD_WAIT_MS
+    );
+  }
+
+  start(): void {
+    if (this.started) {
+      return;
+    }
+    this.started = true;
+
+    this.unsubClient = this.sessionManager.addClientListener((client) => {
+      this.attachClient(client);
+    });
+    this.unsubStatus = this.sessionManager.addStatusListener(() => {
+      this.emitStateUpdated();
+    });
+
+    this.attachClient(this.sessionManager.getClient());
+  }
+
+  async stop(): Promise<void> {
+    if (!this.started && !this.unsubClient && !this.unsubStatus && !this.unsubListen) {
+      return;
+    }
+    this.started = false;
+
+    this.unsubListen?.();
+    this.unsubListen = null;
+    this.attachedClient = null;
+
+    this.unsubClient?.();
+    this.unsubClient = null;
+
+    this.unsubStatus?.();
+    this.unsubStatus = null;
+
+    for (const cancelWait of this.pendingWaitCancelers) {
+      cancelWait();
+    }
+    this.pendingWaitCancelers.clear();
+
+    await Promise.allSettled([
+      ...this.threadIngestQueues.values(),
+      ...this.activeUnsendOps,
+      ...this.commandQueues.values(),
+      ...this.activeDbOps
+    ]);
+
+    this.threadIngestQueues.clear();
+    this.commandQueues.clear();
+    this.inFlightDownloads.clear();
+    this.inFlightUserLookups.clear();
+    this.userNameCache.clear();
+    this.lastSentAtByThread.clear();
+  }
+
+  setIncomingChatMessageHandler(handler: IncomingChatMessageHandler | undefined): void {
+    this.onIncomingChatMessage = handler;
+  }
+
+  getTabStatuses(): Record<string, 'listening' | 'loading' | 'error' | 'off'> {
+    const isMonitoring = this.sessionManager.getStatus() === 'MONITORING';
+    const statuses: Record<string, 'listening' | 'loading' | 'error' | 'off'> = {};
+    for (const group of this.db.listGroups()) {
+      statuses[group.threadId] = isMonitoring && group.isMonitored ? 'listening' : 'off';
+    }
+    return statuses;
+  }
+
+  async syncTabs(): Promise<void> {
+    this.emitStateUpdated();
+  }
+
+  async sendMessageToGroup(
+    threadId: string,
+    payload: { text: string; attachmentPaths?: string[]; allowWhenPaused?: boolean }
+  ): Promise<{ sent: boolean; error?: string }> {
+    if (!this.isSessionAllowedToSend(payload.allowWhenPaused)) {
+      return { sent: false, error: 'Phiên Messenger chưa sẵn sàng để gửi tin nhắn' };
+    }
+    if (!this.sessionManager.getClient()) {
+      return { sent: false, error: 'Chưa có kết nối Messenger MQTT đang hoạt động' };
+    }
+
+    return this.actionLock.runExclusive(threadId, async () => {
+      if (!this.isSessionAllowedToSend(payload.allowWhenPaused)) {
+        return { sent: false, error: 'Phiên Messenger chưa sẵn sàng để gửi tin nhắn' };
+      }
+      const client = this.sessionManager.getClient();
+      if (!client) {
+        return { sent: false, error: 'Chưa có kết nối Messenger MQTT đang hoạt động' };
+      }
+
+      await this.waitForSendPacing(threadId);
+
+      const messagePayload: { body?: string; attachmentPaths?: string[] } = {
+        body: payload.text
+      };
+      if (payload.attachmentPaths && payload.attachmentPaths.length > 0) {
+        messagePayload.attachmentPaths = payload.attachmentPaths;
+      }
+
+      try {
+        await client.sendMessage(threadId, messagePayload);
+        return { sent: true };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { sent: false, error: message };
+      } finally {
+        this.lastSentAtByThread.set(threadId, Date.now());
+      }
+    });
+  }
+
+  private attachClient(client: MessengerApiClient | null): void {
+    if (!this.started) {
+      return;
+    }
+    if (client === this.attachedClient && (client === null || this.unsubListen !== null)) {
+      return;
+    }
+
+    this.unsubListen?.();
+    this.unsubListen = null;
+    this.attachedClient = client;
+
+    if (!client) {
+      return;
+    }
+
+    this.unsubListen = client.listen(
+      (event) => {
+        this.dispatchIncomingEvent(event);
+      },
+      (err) => {
+        this.sessionManager.handleStreamError(err);
+      }
+    );
+  }
+
+  private dispatchIncomingEvent(event: MqttIncomingEvent): void {
+    if (!this.started) {
+      return;
+    }
+
+    const group = this.db.getGroup(event.threadId);
+    if (!group || !group.isMonitored) {
+      return;
+    }
+
+    if (event.type === 'message') {
+      if (this.isBotOrSelfSender(event.senderId, this.sessionManager.getClient())) {
+        return;
+      }
+      this.enqueueThreadIngest(event.threadId, () => this.handleIncomingMessage(event));
+      return;
+    }
+
+    if (event.type === 'message_unsend') {
+      const priorIngest = this.threadIngestQueues.get(event.threadId) ?? Promise.resolve();
+      const op = priorIngest
+        .catch(() => {})
+        .then(() => this.handleMessageUnsent(event))
+        .catch((err) => {
+          this.logger?.warn('Error handling MQTT message_unsend event', {
+            threadId: event.threadId,
+            messageId: event.messageId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        })
+        .finally(() => {
+          this.activeUnsendOps.delete(op);
+        });
+      this.activeUnsendOps.add(op);
+    }
+  }
+
+  private enqueueThreadIngest(threadId: string, task: () => Promise<void>): void {
+    const prev = this.threadIngestQueues.get(threadId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        if (!this.started) {
+          return;
+        }
+        await task();
+      })
+      .catch((err) => {
+        this.logger?.warn('Error handling MQTT incoming message', {
+          threadId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      })
+      .finally(() => {
+        if (this.threadIngestQueues.get(threadId) === next) {
+          this.threadIngestQueues.delete(threadId);
+        }
+      });
+    this.threadIngestQueues.set(threadId, next);
+  }
+
+  private enqueueCommand(threadId: string, task: () => Promise<void>): void {
+    const prev = this.commandQueues.get(threadId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        if (!this.started) {
+          return;
+        }
+        await task();
+      })
+      .catch((err) => {
+        this.logger?.warn('Bot command queue task failed', {
+          threadId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      })
+      .finally(() => {
+        if (this.commandQueues.get(threadId) === next) {
+          this.commandQueues.delete(threadId);
+        }
+      });
+    this.commandQueues.set(threadId, next);
+  }
+
+  private async handleIncomingMessage(
+    event: Extract<MqttIncomingEvent, { type: 'message' }>
+  ): Promise<void> {
+    if (!this.started) {
+      return;
+    }
+
+    const client = this.sessionManager.getClient();
+    if (this.isBotOrSelfSender(event.senderId, client)) {
+      return;
+    }
+
+    const group = this.db.getGroup(event.threadId);
+    if (!group || !group.isMonitored) {
+      return;
+    }
+
+    const senderName = await this.resolveSenderName(event.threadId, event.senderId, client);
+    if (!this.started) {
+      return;
+    }
+
+    const stickerAttachment = event.attachments.find((att) => att.type === 'sticker');
+    const stickerId = stickerAttachment?.id?.trim() || null;
+    const stickerUri = stickerAttachment?.url?.trim() || null;
+    const trimmedBody = event.body.trim();
+
+    let specialIcon: SpecialIconType | null = null;
+    if (stickerId && LIKE_STICKER_IDS.has(stickerId)) {
+      specialIcon = 'like';
+    } else if (
+      event.attachments.length === 0 &&
+      (trimmedBody === '👍' || trimmedBody === '👍\uFE0F')
+    ) {
+      specialIcon = 'like';
+    }
+
+    const mediaAttachments = event.attachments.filter(
+      (att) => att.type !== 'sticker' && Boolean(att.url && att.url.trim().length > 0)
+    );
+
+    await this.trackDbOp(
+      this.db.saveCachedMessage(
+        {
+          localMsgId: event.messageId,
+          threadId: event.threadId,
+          senderName,
+          senderKey: event.senderId.trim() || null,
+          isSelf: false,
+          textContent: event.body,
+          specialIcon,
+          stickerId,
+          stickerUri,
+          hasOversizedMedia: false,
+          unsendHandled: false,
+          createdAt: event.timestampMs || Date.now()
+        },
+        []
+      )
+    );
+
+    this.cacheCleaner?.notifyMessageCached();
+
+    if (mediaAttachments.length > 0 && !this.inFlightDownloads.has(event.messageId)) {
+      const downloadPromise = (async () => {
+        try {
+          const result = await this.downloader.downloadAttachments(
+            event.threadId,
+            event.messageId,
+            mediaAttachments
+          );
+          if (!this.started) {
+            return;
+          }
+          if (result.attachments.length > 0 || result.hasOversizedMedia) {
+            const cachedAttachments = result.attachments.map((att) => ({
+              localMsgId: event.messageId,
+              mediaType: att.mediaType,
+              filePath: att.filePath,
+              fileSize: att.fileSize,
+              originalName: att.originalName
+            }));
+            await this.trackDbOp(
+              this.db.addCachedAttachments(
+                event.messageId,
+                cachedAttachments,
+                result.hasOversizedMedia
+              )
+            );
+          }
+        } catch (err) {
+          this.logger?.warn('Background media download failed', {
+            threadId: event.threadId,
+            messageId: event.messageId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        } finally {
+          this.inFlightDownloads.delete(event.messageId);
+        }
+      })();
+      this.inFlightDownloads.set(event.messageId, downloadPromise);
+    }
+
+    const settings = this.db.getSettings();
+    if (
+      this.sessionManager.getStatus() === 'MONITORING' &&
+      settings.listeningEnabled &&
+      group.botCommandsEnabled !== false &&
+      trimmedBody.length > 0 &&
+      this.onIncomingChatMessage
+    ) {
+      const incomingMsg: IncomingBotMessage = {
+        threadId: event.threadId,
+        senderName,
+        senderKey: event.senderId.trim() || null,
+        isSelf: false,
+        textContent: event.body
+      };
+
+      this.enqueueCommand(event.threadId, async () => {
+        const handler = this.onIncomingChatMessage;
+        if (!this.started || !handler) {
+          return;
+        }
+        const currentGroup = this.db.getGroup(event.threadId);
+        const currentSettings = this.db.getSettings();
+        if (
+          this.sessionManager.getStatus() !== 'MONITORING' ||
+          !currentSettings.listeningEnabled ||
+          !currentGroup ||
+          !currentGroup.isMonitored ||
+          currentGroup.botCommandsEnabled === false
+        ) {
+          return;
+        }
+        await handler(incomingMsg);
+      });
+    }
+  }
+
+  private async handleMessageUnsent(
+    event: Extract<MqttIncomingEvent, { type: 'message_unsend' }>
+  ): Promise<void> {
+    if (!this.started) {
+      return;
+    }
+
+    const inFlight = this.inFlightDownloads.get(event.messageId);
+    if (inFlight) {
+      await this.waitForPendingDownload(inFlight);
+    }
+
+    if (!this.started) {
+      return;
+    }
+
+    const status = this.sessionManager.getStatus();
+    const settings = this.db.getSettings();
+    const group = this.db.getGroup(event.threadId);
+    if (
+      status !== 'MONITORING' ||
+      !settings.listeningEnabled ||
+      !group ||
+      !group.isMonitored ||
+      group.antiUnsendEnabled === false
+    ) {
+      return;
+    }
+
+    const cached = await this.trackDbOp(this.db.getCachedMessage(event.messageId));
+    if (!cached || cached.isSelf || cached.unsendHandled) {
+      return;
+    }
+
+    const ignoreDecision = shouldIgnoreUnsend({
+      message: cached,
+      isSystemSelfUnsend: this.isBotOrSelfSender(event.senderId, this.sessionManager.getClient()),
+      botSenderKey: settings.botSenderKey,
+      botName: settings.botName,
+      rules: this.db.listIgnoredUsers()
+    });
+
+    const loggedTextContent =
+      cached.textContent ||
+      (cached.specialIcon === 'like'
+        ? '👍 (Nút Like)'
+        : cached.stickerId
+          ? '🎭 (Nhãn dán)'
+          : '');
+
+    if (ignoreDecision.ignore) {
+      const claimed = await this.trackDbOp(this.db.markUnsendHandled(event.messageId));
+      if (!claimed) {
+        return;
+      }
+      if (ignoreDecision.reason === 'rule') {
+        const logEntry = await this.trackDbOp(
+          this.db.recordUnsendLog({
+            threadId: event.threadId,
+            groupName: group.name ?? event.threadId,
+            senderName: cached.senderName,
+            textContent: loggedTextContent,
+            mediaCount: cached.attachments.length,
+            actionTaken: 'IGNORED',
+            errorMessage: null
+          })
+        );
+        this.onEvent?.({ type: 'unsend_logged', entry: logEntry });
+      }
+      return;
+    }
+
+    const claimed = await this.trackDbOp(this.db.markUnsendHandled(event.messageId));
+    if (!claimed) {
+      return;
+    }
+
+    const existingAttachmentPaths: string[] = [];
+    let missingAttachmentsCount = 0;
+    for (const att of cached.attachments) {
+      try {
+        await fsp.access(att.filePath, fsConstants.R_OK);
+        existingAttachmentPaths.push(att.filePath);
+      } catch {
+        missingAttachmentsCount += 1;
+      }
+    }
+
+    const hasNativeStickerOrLike = Boolean(cached.stickerId || cached.specialIcon === 'like');
+    const formattedText = formatResendText({
+      template: settings.resendTemplate,
+      senderName: cached.senderName,
+      textContent: cached.textContent,
+      hasAttachments: existingAttachmentPaths.length > 0 || hasNativeStickerOrLike,
+      hasOversizedMedia: cached.hasOversizedMedia,
+      missingAttachmentsCount:
+        existingAttachmentPaths.length === 0 && hasNativeStickerOrLike
+          ? 0
+          : missingAttachmentsCount
+    });
+
+    let sent = false;
+    let errorMessage: string | null = null;
+    let sentMediaCount = 0;
+
+    try {
+      await this.actionLock.runExclusive(event.threadId, async () => {
+        const client = this.sessionManager.getClient();
+        if (!client || this.sessionManager.getStatus() !== 'MONITORING') {
+          throw new Error('Phiên Messenger chưa sẵn sàng để gửi lại tin nhắn');
+        }
+
+        await this.waitForSendPacing(event.threadId);
+
+        try {
+          if (existingAttachmentPaths.length > 0) {
+            await client.sendMessage(event.threadId, {
+              body: formattedText,
+              attachmentPaths: existingAttachmentPaths
+            });
+            sentMediaCount = existingAttachmentPaths.length;
+          } else if (hasNativeStickerOrLike) {
+            const stickerId = cached.stickerId || DEFAULT_LIKE_STICKER_ID;
+            await client.sendMessage(event.threadId, {
+              body: formattedText
+            });
+            await client.sendMessage(event.threadId, {
+              sticker: stickerId
+            });
+            sentMediaCount = 1;
+          } else {
+            if (formattedText.trim().length === 0) {
+              throw new Error('Không có nội dung để gửi lại');
+            }
+            await client.sendMessage(event.threadId, {
+              body: formattedText
+            });
+            sentMediaCount = 0;
+          }
+        } finally {
+          this.lastSentAtByThread.set(event.threadId, Date.now());
+        }
+      });
+      sent = true;
+    } catch (err) {
+      sent = false;
+      errorMessage = err instanceof Error ? err.message : String(err);
+      this.logger?.warn('Failed to resend unsent message', {
+        threadId: event.threadId,
+        messageId: event.messageId,
+        senderName: cached.senderName,
+        error: errorMessage
+      });
+    }
+
+    const logEntry = await this.trackDbOp(
+      this.db.recordUnsendLog({
+        threadId: event.threadId,
+        groupName: group.name ?? event.threadId,
+        senderName: cached.senderName,
+        textContent: loggedTextContent,
+        mediaCount: sent
+          ? sentMediaCount
+          : Math.max(cached.attachments.length, hasNativeStickerOrLike ? 1 : 0),
+        actionTaken: sent ? 'RESENT' : 'FAILED',
+        errorMessage
+      })
+    );
+    this.onEvent?.({ type: 'unsend_logged', entry: logEntry });
+  }
+
+  private resolveSenderName(
+    threadId: string,
+    senderId: string,
+    client: MessengerApiClient | null
+  ): Promise<string> {
+    const trimmedId = senderId.trim();
+    if (!trimmedId) {
+      return Promise.resolve('Unknown');
+    }
+
+    const cached = this.getLruUserName(trimmedId);
+    if (cached !== null) {
+      return Promise.resolve(cached);
+    }
+
+    const existingLookup = this.inFlightUserLookups.get(trimmedId);
+    if (existingLookup) {
+      return existingLookup;
+    }
+
+    const lookupPromise = (async () => {
+      const activeClient = client ?? this.sessionManager.getClient();
+      if (activeClient) {
+        try {
+          const info = await activeClient.getUserInfo([trimmedId]);
+          const resolvedName = info?.[trimmedId]?.name?.trim();
+          if (resolvedName && resolvedName !== 'Unknown') {
+            this.setLruUserName(trimmedId, resolvedName);
+            return resolvedName;
+          }
+        } catch {
+          // Best-effort name resolution; fall back to DB / UID
+        }
+      }
+
+      const bestDbName = await this.trackDbOp(
+        this.db.getBestSenderNameForKey(threadId, trimmedId)
+      );
+      if (bestDbName && bestDbName.trim().length > 0) {
+        return bestDbName.trim();
+      }
+      return `Người dùng ${trimmedId}`;
+    })().finally(() => {
+      if (this.inFlightUserLookups.get(trimmedId) === lookupPromise) {
+        this.inFlightUserLookups.delete(trimmedId);
+      }
+    });
+
+    this.inFlightUserLookups.set(trimmedId, lookupPromise);
+    return lookupPromise;
+  }
+
+  private getLruUserName(uid: string): string | null {
+    const existing = this.userNameCache.get(uid);
+    if (existing === undefined) {
+      return null;
+    }
+    this.userNameCache.delete(uid);
+    this.userNameCache.set(uid, existing);
+    return existing;
+  }
+
+  private setLruUserName(uid: string, name: string): void {
+    if (this.userNameCache.has(uid)) {
+      this.userNameCache.delete(uid);
+    } else if (this.userNameCache.size >= MAX_USER_NAME_CACHE_SIZE) {
+      const oldestKey = this.userNameCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.userNameCache.delete(oldestKey);
+      }
+    }
+    this.userNameCache.set(uid, name);
+  }
+
+  private isBotOrSelfSender(senderId: string, client: MessengerApiClient | null): boolean {
+    const trimmed = senderId.trim();
+    if (!trimmed) {
+      return false;
+    }
+    const normSender = normalizeSenderKey(trimmed);
+
+    const clientUid = client?.getCurrentUserId()?.trim() ?? '';
+    if (
+      clientUid &&
+      (trimmed === clientUid || (normSender !== '' && normSender === normalizeSenderKey(clientUid)))
+    ) {
+      return true;
+    }
+
+    const botKey = this.db.getSettings().botSenderKey?.trim() ?? '';
+    if (
+      botKey &&
+      (trimmed === botKey || (normSender !== '' && normSender === normalizeSenderKey(botKey)))
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private isSessionAllowedToSend(allowWhenPaused?: boolean): boolean {
+    const status = this.sessionManager.getStatus();
+    return status === 'MONITORING' || (allowWhenPaused === true && status === 'PAUSED');
+  }
+
+  private async waitForPendingDownload(promise: Promise<void>): Promise<void> {
+    if (this.pendingDownloadWaitMs <= 0) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let forceResolve: (() => void) | null = null;
+
+    const timeoutPromise = new Promise<void>((resolve) => {
+      forceResolve = resolve;
+      timer = setTimeout(resolve, this.pendingDownloadWaitMs);
+      timer.unref?.();
+    });
+
+    const cancelWaiter = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      forceResolve?.();
+    };
+    this.pendingWaitCancelers.add(cancelWaiter);
+
+    try {
+      await Promise.race([promise.catch(() => {}), timeoutPromise]);
+    } finally {
+      this.pendingWaitCancelers.delete(cancelWaiter);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+  }
+
+  private async waitForSendPacing(threadId: string): Promise<void> {
+    if (this.minSendDelayMs <= 0) {
+      return;
+    }
+    const lastAt = this.lastSentAtByThread.get(threadId);
+    if (lastAt === undefined) {
+      return;
+    }
+    const remaining = lastAt + this.minSendDelayMs - Date.now();
+    if (remaining > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        timer.unref?.();
+      });
+    }
+  }
+
+  private trackDbOp<T>(promise: Promise<T>): Promise<T> {
+    this.activeDbOps.add(promise);
+    return promise.finally(() => {
+      this.activeDbOps.delete(promise);
+    });
+  }
+
+  private emitStateUpdated(): void {
+    this.onEvent?.({
+      type: 'state_updated',
+      status: this.sessionManager.getStatus(),
+      tabStatuses: this.getTabStatuses()
+    });
+  }
+}
