@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BotCommandRouter } from './bot/command-router.js';
+import { createEventCommandHandler } from './bot/commands/event-command-handler.js';
 import { EventSchedulerService } from './core/event-scheduler.js';
 import { RotatingFileLogger } from './core/logger.js';
 import { TabActionLock } from './core/tab-action-lock.js';
@@ -62,19 +64,25 @@ export async function startApplication(
   const actionLock = new TabActionLock();
   const harvester = new MediaHarvester(mediaCacheDir, actionLock);
   const composer = new ComposerAutomator(actionLock, 1000);
-  const groupDiscovery = new GroupDiscoveryService(db);
+  const groupDiscovery = new GroupDiscoveryService(db, logger);
 
   let serverHandle: Awaited<ReturnType<typeof createAppServer>> | null = null;
 
-  const sessionManager = new SessionManager(profileDir, db, () => {
-    void serverHandle?.broadcastState();
-  });
+  const sessionManager = new SessionManager(
+    profileDir,
+    db,
+    () => {
+      void serverHandle?.broadcastState();
+    },
+    logger
+  );
 
   const watcherPool = new GroupWatcherPool({
     db,
     sessionManager,
     harvester,
     composer,
+    logger,
     onEvent: (event) => {
       serverHandle?.broadcast(event);
     }
@@ -85,13 +93,20 @@ export async function startApplication(
     getSessionStatus: () => sessionManager.getStatus(),
     sender: watcherPool,
     eventAttachmentsDir,
+    logger,
     onEvent: (event) => {
       serverHandle?.broadcast(event);
     }
   });
 
+  const commandRouter = new BotCommandRouter({
+    db,
+    logger,
+    handlers: [createEventCommandHandler(eventScheduler)]
+  });
+
   watcherPool.setIncomingChatMessageHandler((msg) =>
-    eventScheduler.handleIncomingChatMessage(msg)
+    commandRouter.handleIncomingMessage(msg)
   );
 
   const shell = options.shell ?? new WindowsShell();

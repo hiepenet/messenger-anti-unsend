@@ -216,14 +216,25 @@ export function addManualGroup(
   });
 }
 
+export function updateGroupSettings(
+  threadId: string,
+  patch: {
+    isMonitored?: boolean;
+    antiUnsendEnabled?: boolean;
+    botCommandsEnabled?: boolean;
+  }
+): Promise<{ group: GroupRecord; tabStatuses: Record<string, TabStatus> }> {
+  return apiRequest(`/api/groups/${encodeURIComponent(threadId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch)
+  });
+}
+
 export function setGroupMonitored(
   threadId: string,
   isMonitored: boolean
 ): Promise<{ group: GroupRecord; tabStatuses: Record<string, TabStatus> }> {
-  return apiRequest(`/api/groups/${encodeURIComponent(threadId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ isMonitored })
-  });
+  return updateGroupSettings(threadId, { isMonitored });
 }
 
 export function fetchIgnoreList(): Promise<{ rules: IgnoredUserRule[] }> {

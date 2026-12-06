@@ -4,6 +4,7 @@ import type { AppDatabase } from './database.js';
 
 const DEFAULT_CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 const UNSEND_LOG_RETENTION_MS = 7 * 24 * 3600_000;
+const EVENT_DELIVERY_RETENTION_MS = 30 * 24 * 3600_000;
 const QUOTA_WATERMARK_RATIO = 0.8;
 
 export class CacheCleaner {
@@ -18,7 +19,12 @@ export class CacheCleaner {
 
   async runCleanupNow(
     nowMs = Date.now()
-  ): Promise<{ deletedMessages: number; freedBytes: number; prunedLogs: number }> {
+  ): Promise<{
+    deletedMessages: number;
+    freedBytes: number;
+    prunedLogs: number;
+    prunedEventDeliveries: number;
+  }> {
     const settings = this.db.getSettings();
     const ttlMs = Math.max(0, settings.cacheTtlHours) * 3600_000;
     const ttlCutoffMs = nowMs - ttlMs;
@@ -50,16 +56,27 @@ export class CacheCleaner {
     const logCutoffMs = nowMs - UNSEND_LOG_RETENTION_MS;
     const prunedLogs = this.db.pruneUnsendLogsOlderThan(logCutoffMs);
 
+    const deliveryCutoffMs = nowMs - EVENT_DELIVERY_RETENTION_MS;
+    const prunedEventDeliveries = this.db.pruneEventDeliveriesOlderThan(deliveryCutoffMs);
+
+    this.db.checkpointWal();
+
     return {
       deletedMessages: allDeletedIds.length,
       freedBytes,
-      prunedLogs
+      prunedLogs,
+      prunedEventDeliveries
     };
   }
 
   async clearAllNow(
     nowMs = Date.now()
-  ): Promise<{ deletedMessages: number; freedBytes: number; prunedLogs: number }> {
+  ): Promise<{
+    deletedMessages: number;
+    freedBytes: number;
+    prunedLogs: number;
+    prunedEventDeliveries: number;
+  }> {
     const remaining = this.db.listCachedMessagesOldestFirst();
     const allIds = remaining.map((item) => item.localMsgId);
     const allFilePaths = this.db.deleteCachedMessages(allIds);
@@ -70,10 +87,16 @@ export class CacheCleaner {
     const logCutoffMs = nowMs - UNSEND_LOG_RETENTION_MS;
     const prunedLogs = this.db.pruneUnsendLogsOlderThan(logCutoffMs);
 
+    const deliveryCutoffMs = nowMs - EVENT_DELIVERY_RETENTION_MS;
+    const prunedEventDeliveries = this.db.pruneEventDeliveriesOlderThan(deliveryCutoffMs);
+
+    this.db.checkpointWal();
+
     return {
       deletedMessages: allIds.length,
       freedBytes,
-      prunedLogs
+      prunedLogs,
+      prunedEventDeliveries
     };
   }
 

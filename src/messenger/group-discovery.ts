@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from 'playwright';
-import type { GroupRecord } from '../shared/types.js';
+import type { AppLogger, GroupRecord } from '../shared/types.js';
 import type { AppDatabase } from '../storage/database.js';
 import { isAuthOrCheckpointUrl } from './session-manager.js';
 
@@ -137,7 +137,10 @@ export class GroupDiscoveryService {
     pageUrl: ''
   };
 
-  constructor(private readonly db: AppDatabase) {}
+  constructor(
+    private readonly db: AppDatabase,
+    private readonly logger?: AppLogger
+  ) {}
 
   getLastScanSummary(): GroupScanSummary {
     return { ...this.lastScanSummary };
@@ -262,6 +265,7 @@ export class GroupDiscoveryService {
       groupCount: discoveredValues.filter((g) => g.isGroup !== false).length,
       pageUrl: initialUrl || page.url()
     };
+    this.logger?.info('Completed Messenger group scan', this.lastScanSummary);
 
     if (byThreadId.size === 0) {
       return this.db.listGroups();

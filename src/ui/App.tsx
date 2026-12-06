@@ -35,6 +35,7 @@ import {
   togglePauseSession,
   UnauthorizedError,
   updateEvent,
+  updateGroupSettings,
   verifyAdminPassword,
   type OverviewData,
   type TabStatus
@@ -382,6 +383,13 @@ export const App: React.FC = () => {
               );
               setTabStatuses(res.tabStatuses);
               await loadAllData();
+            }}
+            onUpdateGroupFeatures={async (threadId, patch) => {
+              const res = await updateGroupSettings(threadId, patch);
+              setGroups((prev) =>
+                prev.map((g) => (g.threadId === threadId ? res.group : g))
+              );
+              setTabStatuses(res.tabStatuses);
             }}
           />
         )}

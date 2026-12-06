@@ -699,29 +699,46 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     }
   );
 
-  fastify.patch<{ Params: { threadId: string }; Body?: { isMonitored?: boolean } }>(
-    '/api/groups/:threadId',
-    async (request, reply) => {
-      if (typeof request.body?.isMonitored !== 'boolean') {
-        return reply.code(400).send({ error: 'Trường isMonitored (boolean) là bắt buộc' });
-      }
+  fastify.patch<{
+    Params: { threadId: string };
+    Body?: {
+      isMonitored?: boolean;
+      antiUnsendEnabled?: boolean;
+      botCommandsEnabled?: boolean;
+    };
+  }>('/api/groups/:threadId', async (request, reply) => {
+    const body = request.body ?? {};
+    const hasMonitored = typeof body.isMonitored === 'boolean';
+    const hasAntiUnsend = typeof body.antiUnsendEnabled === 'boolean';
+    const hasBotCommands = typeof body.botCommandsEnabled === 'boolean';
 
-      const updated = deps.db.setGroupMonitored(request.params.threadId, request.body.isMonitored);
-      if (!updated) {
-        return reply.code(404).send({ error: 'Không tìm thấy nhóm cần cập nhật' });
-      }
-
-      await deps.watcherPool.syncTabs();
-      const groups = deps.db.listGroups();
-      broadcast({ type: 'groups_updated', groups });
-      await broadcastState();
-
-      return {
-        group: updated,
-        tabStatuses: deps.watcherPool.getTabStatuses()
-      };
+    if (!hasMonitored && !hasAntiUnsend && !hasBotCommands) {
+      return reply.code(400).send({
+        error: 'Cần cung cấp ít nhất một trường boolean hợp lệ (isMonitored, antiUnsendEnabled, botCommandsEnabled)'
+      });
     }
-  );
+
+    const updated = deps.db.updateGroupSettings(request.params.threadId, {
+      ...(hasMonitored ? { isMonitored: body.isMonitored } : {}),
+      ...(hasAntiUnsend ? { antiUnsendEnabled: body.antiUnsendEnabled } : {}),
+      ...(hasBotCommands ? { botCommandsEnabled: body.botCommandsEnabled } : {})
+    });
+    if (!updated) {
+      return reply.code(404).send({ error: 'Không tìm thấy nhóm cần cập nhật' });
+    }
+
+    if (hasMonitored) {
+      await deps.watcherPool.syncTabs();
+    }
+    const groups = deps.db.listGroups();
+    broadcast({ type: 'groups_updated', groups });
+    await broadcastState();
+
+    return {
+      group: updated,
+      tabStatuses: deps.watcherPool.getTabStatuses()
+    };
+  });
 
   // --- Ignore List & Recent Senders ---
   fastify.get('/api/ignore-list', async () => {

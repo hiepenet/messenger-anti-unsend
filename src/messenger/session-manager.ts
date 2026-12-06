@@ -1,10 +1,17 @@
 import fs from 'node:fs';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { normalizeSenderKey, parseProfileUidFromFacebookHtml } from '../core/ignore-filter.js';
-import type { RuntimeStatus } from '../shared/types.js';
+import type { AppLogger, RuntimeStatus } from '../shared/types.js';
 import type { AppDatabase } from '../storage/database.js';
 
 const AUTH_OR_CHECKPOINT_PATH_RE = /(?:^|\/)(?:login(?:\.php)?|checkpoint)(?:\/|$)/i;
+const MAX_RESOLVED_PROFILE_CACHE = 500;
+const HEADLESS_BLOCKED_URL_PATTERNS: ReadonlyArray<string | RegExp> = [
+  /\.woff2?(?:\?|$)/i,
+  /\/ajax\/bz(?:\?|$)/i,
+  /\/logging_client_events/i,
+  /^https?:\/\/pixel\.facebook\.com\//i
+];
 
 export function isAuthOrCheckpointUrl(rawUrl: string): boolean {
   if (!rawUrl) {
@@ -29,7 +36,8 @@ export class SessionManager {
   constructor(
     private readonly profileDir: string,
     private readonly db: AppDatabase,
-    onStatusChange?: (status: RuntimeStatus) => void
+    onStatusChange?: (status: RuntimeStatus) => void,
+    private readonly logger?: AppLogger
   ) {
     if (onStatusChange) {
       this.statusListeners.add(onStatusChange);
@@ -65,6 +73,7 @@ export class SessionManager {
 
       this.context = context;
       this.setStatus('LOGIN_OPEN');
+      this.logger?.info('Opened Chromium login window', { targetUrl });
 
       context.on('close', () => {
         if (!this.closingContextIntentionally && this.context === context) {
@@ -97,6 +106,7 @@ export class SessionManager {
       const context = await chromium.launchPersistentContext(this.profileDir, {
         headless: true,
         locale: 'vi-VN',
+        viewport: { width: 900, height: 640 },
         acceptDownloads: true,
         args: [
           '--mute-audio',
@@ -105,25 +115,16 @@ export class SessionManager {
           '--disable-dev-shm-usage',
           '--disable-extensions',
           '--disable-background-networking',
-          '--disable-component-update'
+          '--disable-component-update',
+          '--disable-features=Translate',
+          '--js-flags=--max-old-space-size=256'
         ]
       });
 
-      await context
-        .route('**/*', (route) => {
-          const req = route.request();
-          const rType = req.resourceType();
-          const url = req.url();
-          if (
-            rType === 'font' ||
-            /\.woff2?(?:\?|$)/i.test(url) ||
-            /\/ajax\/bz(?:\?|$)|\/logging_client_events|pixel\.facebook\.com/i.test(url)
-          ) {
-            return route.abort();
-          }
-          return route.continue();
-        })
-        .catch(() => {});
+      // Narrow URL-pattern route interception so normal HTML/JS/CSS/media never pay Node<->Chromium IPC cost
+      for (const pattern of HEADLESS_BLOCKED_URL_PATTERNS) {
+        await context.route(pattern, (route) => route.abort()).catch(() => {});
+      }
 
       this.context = context;
 
@@ -131,6 +132,7 @@ export class SessionManager {
         if (!this.closingContextIntentionally && this.context === context) {
           this.context = null;
           if (this.status === 'MONITORING' || this.status === 'PAUSED') {
+            this.logger?.warn('Headless Chromium context closed unexpectedly');
             this.setStatus('STOPPED');
           }
         }
@@ -144,6 +146,7 @@ export class SessionManager {
         isAuthOrCheckpointUrl(landedUrl) || (await this.hasUnauthenticatedGateOnPage(page));
 
       if (requiresAuth) {
+        this.logger?.warn('Headless session requires re-authentication', { landedUrl });
         await this.closeContextOnly();
         this.setStatus('AUTH_REQUIRED');
         return false;
@@ -152,7 +155,9 @@ export class SessionManager {
       await this.captureAndPersistBotIdentity(page);
       this.attachHeadlessAuthWatchers(context);
       const { listeningEnabled } = this.db.getSettings();
-      this.setStatus(listeningEnabled ? 'MONITORING' : 'PAUSED');
+      const nextStatus: RuntimeStatus = listeningEnabled ? 'MONITORING' : 'PAUSED';
+      this.setStatus(nextStatus);
+      this.logger?.info('Headless session active', { status: nextStatus, landedUrl });
       return true;
     });
   }
@@ -223,7 +228,7 @@ export class SessionManager {
         const html = await resp.text();
         const uid = parseProfileUidFromFacebookHtml(html, normalized);
         if (uid) {
-          this.resolvedProfileCache.set(normalized, uid);
+          this.cacheResolvedProfile(normalized, uid);
           return uid;
         }
       }
@@ -245,7 +250,7 @@ export class SessionManager {
           .catch(() => '');
         const uid = parseProfileUidFromFacebookHtml(html, normalized);
         if (uid) {
-          this.resolvedProfileCache.set(normalized, uid);
+          this.cacheResolvedProfile(normalized, uid);
           return uid;
         }
       }
@@ -540,6 +545,10 @@ export class SessionManager {
 
       if (switchedAccount) {
         // Different Facebook account logged in: replace both identity fields and drop stale groups from old account
+        this.logger?.info('Detected Facebook account switch; clearing previous account groups', {
+          prevBotKey: prevNormKey,
+          nextBotKey: nextNormKey
+        });
         this.db.updateSettings({
           botSenderKey: validNewKey,
           botName: validNewName
@@ -562,6 +571,15 @@ export class SessionManager {
       });
     } catch {
       // Ignore transient evaluation errors if page navigated away
+    }
+  }
+
+  private cacheResolvedProfile(normalized: string, uid: string): void {
+    this.resolvedProfileCache.set(normalized, uid);
+    while (this.resolvedProfileCache.size > MAX_RESOLVED_PROFILE_CACHE) {
+      const oldest = this.resolvedProfileCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.resolvedProfileCache.delete(oldest);
     }
   }
 

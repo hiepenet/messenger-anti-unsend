@@ -75,7 +75,8 @@ describe('CacheCleaner', () => {
     expect(result).toEqual({
       deletedMessages: 1,
       freedBytes: 3072,
-      prunedLogs: 0
+      prunedLogs: 0,
+      prunedEventDeliveries: 0
     });
 
     expect(db.getCachedMessage('msg_expired')).toBeNull();
@@ -314,5 +315,45 @@ describe('CacheCleaner', () => {
     expect(fs.existsSync(nestedDir)).toBe(false);
     expect(fs.existsSync(path.join(mediaCacheDir, 'thread-999'))).toBe(false);
     expect(fs.existsSync(mediaCacheDir)).toBe(true);
+  });
+
+  it('prunes event_deliveries older than 30 days and checkpoints WAL during runCleanupNow()', async () => {
+    const ev = db.createScheduledEvent({
+      title: 'Nhắc lịch',
+      content: 'Họp tuần',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'weekly',
+      eventAt: BASE_NOW
+    });
+    const nowSpy = vi.spyOn(Date, 'now');
+    nowSpy.mockReturnValueOnce(BASE_NOW - 31 * 24 * 3600_000);
+    db.recordEventDelivery({
+      eventId: ev.id,
+      occurrenceKey: 'main:expired',
+      kind: 'main',
+      threadId: 't1',
+      groupName: 'Nhóm 1',
+      status: 'SENT',
+      errorMessage: null
+    });
+    nowSpy.mockReturnValueOnce(BASE_NOW - 5 * 24 * 3600_000);
+    db.recordEventDelivery({
+      eventId: ev.id,
+      occurrenceKey: 'main:recent',
+      kind: 'main',
+      threadId: 't1',
+      groupName: 'Nhóm 1',
+      status: 'SENT',
+      errorMessage: null
+    });
+    nowSpy.mockRestore();
+
+    const walSpy = vi.spyOn(db, 'checkpointWal');
+    const result = await cleaner.runCleanupNow(BASE_NOW);
+    expect(result.prunedEventDeliveries).toBe(1);
+    expect(walSpy).toHaveBeenCalledTimes(1);
+    expect(db.listEventDeliveries().map((d) => d.occurrenceKey)).toEqual(['main:recent']);
   });
 });

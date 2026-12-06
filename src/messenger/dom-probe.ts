@@ -113,6 +113,8 @@ export function attachDomProbe(
   const maxTrackedRows = Math.max(1, options?.maxTrackedRows ?? 400);
   const trackedRows = new Map<string, TrackedRow>();
   const knownFullNames = new Map<string, string>();
+  const fiberSenderKeyCache = new WeakMap<Element, string>();
+  const seededAvatarRows = new WeakSet<Element>();
   const MAX_KNOWN_NAMES = 500;
   const instancePrefix = `au-${Date.now().toString(36)}`;
   let seq = 0;
@@ -442,7 +444,15 @@ export function attachDomProbe(
     },
 
     extractFiberSenderKey(row: Element): string | null {
-      return ops.extractFiberMessageMeta(row).senderKey;
+      const cached = fiberSenderKeyCache.get(row);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const resolved = ops.extractFiberMessageMeta(row).senderKey;
+      if (resolved) {
+        fiberSenderKeyCache.set(row, resolved);
+      }
+      return resolved;
     },
 
     isMoreCompleteName(candidate: string, existing: string | null): boolean {
@@ -1408,6 +1418,9 @@ export function attachDomProbe(
 
       // Pre-seed full Facebook display names from sender avatars across ALL rows (including tombstones & bottom-of-cluster bubbles)
       for (const seedRow of rows) {
+        if (seededAvatarRows.has(seedRow)) {
+          continue;
+        }
         const seedKey =
           seedRow.getAttribute('data-sender-key')?.trim() ||
           seedRow.querySelector('[data-sender-key]')?.getAttribute('data-sender-key')?.trim() ||
@@ -1418,6 +1431,7 @@ export function attachDomProbe(
         const avatarName = ops.extractAvatarFullName(seedRow, null);
         if (avatarName) {
           ops.recordKnownFullName(seedKey, avatarName);
+          seededAvatarRows.add(seedRow);
         }
       }
 

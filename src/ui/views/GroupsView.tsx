@@ -9,6 +9,10 @@ interface GroupsViewProps {
   onClearUnmonitored?: () => Promise<{ removedCount: number }>;
   onAddManualGroup: (url: string, name?: string) => Promise<void>;
   onToggleGroup: (threadId: string, isMonitored: boolean) => Promise<void>;
+  onUpdateGroupFeatures?: (
+    threadId: string,
+    patch: { antiUnsendEnabled?: boolean; botCommandsEnabled?: boolean }
+  ) => Promise<void>;
 }
 
 const RECOMMENDED_MAX_MONITORED = 15;
@@ -53,7 +57,8 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   onScanGroups,
   onClearUnmonitored,
   onAddManualGroup,
-  onToggleGroup
+  onToggleGroup,
+  onUpdateGroupFeatures
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'groups_only' | 'monitored' | 'unmonitored'>('all');
@@ -173,6 +178,26 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       setNotice({
         type: 'error',
         text: err instanceof Error ? err.message : 'Không thể cập nhật trạng thái theo dõi nhóm'
+      });
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleToggleFeature = async (
+    group: GroupRecord,
+    feature: 'antiUnsendEnabled' | 'botCommandsEnabled'
+  ) => {
+    if (!onUpdateGroupFeatures) return;
+    setTogglingId(group.threadId);
+    setNotice(null);
+    try {
+      const current = group[feature] !== false;
+      await onUpdateGroupFeatures(group.threadId, { [feature]: !current });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể cập nhật cấu hình tính năng của nhóm'
       });
     } finally {
       setTogglingId(null);
@@ -336,6 +361,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                 <tr>
                   <th className="w-24 px-4 py-3">Theo dõi</th>
                   <th className="px-4 py-3">Tên nhóm chat</th>
+                  <th className="px-4 py-3">Tính năng Bot</th>
                   <th className="px-4 py-3">Thread ID</th>
                   <th className="px-4 py-3">Trạng thái Tab nền</th>
                 </tr>
@@ -392,6 +418,36 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                               {group.threadUrl}
                             </a>
                           </div>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusy || !onUpdateGroupFeatures}
+                            onClick={() => handleToggleFeature(group, 'antiUnsendEnabled')}
+                            title="Bật/tắt chống thu hồi tin nhắn cho nhóm này"
+                            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                              group.antiUnsendEnabled !== false
+                                ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-600/20 hover:bg-emerald-100'
+                                : 'bg-slate-100 text-slate-500 ring-1 ring-slate-300 hover:bg-slate-200'
+                            }`}
+                          >
+                            {group.antiUnsendEnabled !== false ? '✓ Chống thu hồi' : '✕ Chống thu hồi'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy || !onUpdateGroupFeatures}
+                            onClick={() => handleToggleFeature(group, 'botCommandsEnabled')}
+                            title="Bật/tắt nhận lệnh @bot trong nhóm này"
+                            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                              group.botCommandsEnabled !== false
+                                ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-600/20 hover:bg-blue-100'
+                                : 'bg-slate-100 text-slate-500 ring-1 ring-slate-300 hover:bg-slate-200'
+                            }`}
+                          >
+                            {group.botCommandsEnabled !== false ? '✓ Lệnh Bot' : '✕ Lệnh Bot'}
+                          </button>
                         </div>
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums">

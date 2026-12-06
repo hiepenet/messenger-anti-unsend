@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  AppLogger,
   EventDeliveryKind,
   EventDeliveryStatus,
   EventRecurrence,
@@ -31,6 +32,7 @@ export interface EventSchedulerServiceDeps {
   sender: EventMessageSender;
   eventAttachmentsDir: string;
   onEvent?: (event: WsServerEvent) => void;
+  logger?: AppLogger;
   pollIntervalMs?: number;
   graceWindowMs?: number;
   commandCooldownMs?: number;
@@ -76,6 +78,7 @@ export class EventSchedulerService {
   private readonly sender: EventMessageSender;
   private readonly eventAttachmentsDir: string;
   private readonly onEvent?: (event: WsServerEvent) => void;
+  private readonly logger?: AppLogger;
   private readonly pollIntervalMs: number;
   private readonly graceWindowMs: number;
   private readonly commandCooldownMs: number;
@@ -92,6 +95,7 @@ export class EventSchedulerService {
     this.sender = deps.sender;
     this.eventAttachmentsDir = path.resolve(deps.eventAttachmentsDir);
     this.onEvent = deps.onEvent;
+    this.logger = deps.logger;
     this.pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.graceWindowMs = deps.graceWindowMs ?? DEFAULT_GRACE_WINDOW_MS;
     this.commandCooldownMs = deps.commandCooldownMs ?? DEFAULT_COMMAND_COOLDOWN_MS;
@@ -105,8 +109,8 @@ export class EventSchedulerService {
       return;
     }
     this.timer = setInterval(() => {
-      void this.runTickNow().catch(() => {
-        // Prevent unhandled interval rejections
+      void this.runTickNow().catch((err) => {
+        this.logger?.error('Event scheduler tick failed', err);
       });
     }, this.pollIntervalMs);
     this.timer.unref?.();

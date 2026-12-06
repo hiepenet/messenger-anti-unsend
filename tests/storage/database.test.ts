@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { AppDatabase } from '../../src/storage/database.js';
 
 describe('AppDatabase', () => {
@@ -399,5 +399,87 @@ describe('AppDatabase', () => {
     expect(list).toHaveLength(2);
     expect(list.map((d) => d.id)).toEqual([second!.id, first!.id]);
     expect(db.listEventDeliveries(1)).toHaveLength(1);
+  });
+
+  it('caches settings in RAM without leaking mutations, supports per-group feature flags, prunes old event deliveries, and checkpoints WAL safely', () => {
+    // 1. Settings RAM cache returns fresh clones and refreshes on updateSettings
+    const s1 = db.getSettings();
+    s1.resendTemplate = 'MUTATED_EXTERNALLY';
+    const s2 = db.getSettings();
+    expect(s2.resendTemplate).not.toBe('MUTATED_EXTERNALLY');
+    db.updateSettings({ cacheTtlHours: 48 });
+    expect(db.getSettings().cacheTtlHours).toBe(48);
+
+    // 2. Per-group feature toggles default to true and persist independently of upsertGroups
+    db.upsertGroups([
+      { threadId: 'g-feat', threadUrl: 'https://www.messenger.com/t/g-feat', name: 'Nhóm Tính Năng', avatarUrl: null }
+    ]);
+    const initial = db.getGroup('g-feat');
+    expect(initial).toMatchObject({
+      threadId: 'g-feat',
+      isMonitored: false,
+      antiUnsendEnabled: true,
+      botCommandsEnabled: true
+    });
+
+    const updated = db.updateGroupSettings('g-feat', {
+      isMonitored: true,
+      antiUnsendEnabled: false,
+      botCommandsEnabled: true
+    });
+    expect(updated).toMatchObject({
+      isMonitored: true,
+      antiUnsendEnabled: false,
+      botCommandsEnabled: true
+    });
+
+    // Re-upserting from a group scan must preserve custom per-group feature flags
+    db.upsertGroups([
+      { threadId: 'g-feat', threadUrl: 'https://www.messenger.com/t/g-feat', name: 'Nhóm Tính Năng Đổi Tên', avatarUrl: null }
+    ]);
+    expect(db.getGroup('g-feat')).toMatchObject({
+      name: 'Nhóm Tính Năng Đổi Tên',
+      isMonitored: true,
+      antiUnsendEnabled: false,
+      botCommandsEnabled: true
+    });
+
+    // 3. pruneEventDeliveriesOlderThan removes only old deliveries and checkpointWal does not throw on :memory:
+    const ev = db.createScheduledEvent({
+      title: 'Lịch hằng ngày',
+      content: 'Điểm danh',
+      creatorName: 'Admin',
+      createdSource: 'dashboard',
+      targetScope: 'all_monitored',
+      recurrence: 'daily',
+      eventAt: 1_800_000_000_000
+    });
+    const nowSpy = vi.spyOn(Date, 'now');
+    nowSpy.mockReturnValueOnce(1_800_000_000_000 - 35 * 24 * 3600_000);
+    db.recordEventDelivery({
+      eventId: ev.id,
+      occurrenceKey: 'main:old',
+      kind: 'main',
+      threadId: 'g-feat',
+      groupName: 'Nhóm',
+      status: 'SENT',
+      errorMessage: null
+    });
+    nowSpy.mockReturnValueOnce(1_800_000_000_000 - 2 * 24 * 3600_000);
+    db.recordEventDelivery({
+      eventId: ev.id,
+      occurrenceKey: 'main:new',
+      kind: 'main',
+      threadId: 'g-feat',
+      groupName: 'Nhóm',
+      status: 'SENT',
+      errorMessage: null
+    });
+    nowSpy.mockRestore();
+
+    const pruned = db.pruneEventDeliveriesOlderThan(1_800_000_000_000 - 30 * 24 * 3600_000);
+    expect(pruned).toBe(1);
+    expect(db.listEventDeliveries().map((d) => d.occurrenceKey)).toEqual(['main:new']);
+    expect(() => db.checkpointWal()).not.toThrow();
   });
 });

@@ -1,7 +1,7 @@
 import type { BrowserContext, Page } from 'playwright';
 import type { EventMessageSender } from '../core/event-scheduler.js';
 import { normalizeSenderKey, shouldIgnoreUnsend } from '../core/ignore-filter.js';
-import type { GroupRecord, RuntimeStatus, WsServerEvent } from '../shared/types.js';
+import type { AppLogger, GroupRecord, RuntimeStatus, WsServerEvent } from '../shared/types.js';
 import type { AppDatabase } from '../storage/database.js';
 import type { ComposerAutomator } from './composer-automator.js';
 import {
@@ -23,6 +23,8 @@ interface WatchedTabEntry {
   status: TabStatus;
   crashed: boolean;
   closed: boolean;
+  openedAt: number;
+  lastActivityAt: number;
   eventQueue: Promise<void>;
   commandQueue: Promise<void>;
   inFlightHarvests: Map<string, Promise<void>>;
@@ -34,6 +36,9 @@ type ObservedNewDomMessage = ObservedDomMessage & { isInitialScan?: boolean };
 
 const MAX_CONCURRENT_HARVESTS_PER_TAB = 2;
 const UNSEND_HARVEST_WAIT_CAP_MS = 6000;
+const DEFAULT_TAB_RECYCLE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_TAB_IDLE_BEFORE_RECYCLE_MS = 5 * 60 * 1000;
+const MAX_ATTEMPTED_RULE_RESOLUTIONS = 500;
 
 function buildDomProbeBootstrapScript(): string {
   const serializedProbe = attachDomProbe.toString();
@@ -133,7 +138,10 @@ export class GroupWatcherPool implements EventMessageSender {
   private readonly composer: ComposerAutomator;
   private readonly onEvent?: (event: WsServerEvent) => void;
   private onIncomingChatMessage?: IncomingChatMessageHandler;
+  private readonly logger?: AppLogger;
   private readonly watchdogIntervalMs: number;
+  private readonly tabRecycleMaxAgeMs: number;
+  private readonly tabIdleBeforeRecycleMs: number;
   private readonly probeBootstrapScript: string;
 
   private readonly tabs = new Map<string, WatchedTabEntry>();
@@ -141,6 +149,7 @@ export class GroupWatcherPool implements EventMessageSender {
   private readonly attemptedRuleResolutions = new Set<number>();
   private syncChain: Promise<void> = Promise.resolve();
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private watchdogRunning = false;
   private unsubscribeSessionStatus: (() => void) | null = null;
 
   constructor(deps: {
@@ -150,7 +159,10 @@ export class GroupWatcherPool implements EventMessageSender {
     composer: ComposerAutomator;
     onEvent?: (event: WsServerEvent) => void;
     onIncomingChatMessage?: IncomingChatMessageHandler;
+    logger?: AppLogger;
     watchdogIntervalMs?: number;
+    tabRecycleMaxAgeMs?: number;
+    tabIdleBeforeRecycleMs?: number;
   }) {
     this.db = deps.db;
     this.sessionManager = deps.sessionManager;
@@ -158,7 +170,11 @@ export class GroupWatcherPool implements EventMessageSender {
     this.composer = deps.composer;
     this.onEvent = deps.onEvent;
     this.onIncomingChatMessage = deps.onIncomingChatMessage;
+    this.logger = deps.logger;
     this.watchdogIntervalMs = deps.watchdogIntervalMs ?? 60_000;
+    this.tabRecycleMaxAgeMs = deps.tabRecycleMaxAgeMs ?? DEFAULT_TAB_RECYCLE_MAX_AGE_MS;
+    this.tabIdleBeforeRecycleMs =
+      deps.tabIdleBeforeRecycleMs ?? DEFAULT_TAB_IDLE_BEFORE_RECYCLE_MS;
     this.probeBootstrapScript = buildDomProbeBootstrapScript();
 
     if (
@@ -350,6 +366,7 @@ export class GroupWatcherPool implements EventMessageSender {
       return;
     }
 
+    const now = Date.now();
     const entry: WatchedTabEntry = {
       threadId: group.threadId,
       threadUrl: group.threadUrl,
@@ -357,6 +374,8 @@ export class GroupWatcherPool implements EventMessageSender {
       status: 'loading',
       crashed: false,
       closed: false,
+      openedAt: now,
+      lastActivityAt: now,
       eventQueue: Promise.resolve(),
       commandQueue: Promise.resolve(),
       inFlightHarvests: new Map(),
@@ -371,6 +390,7 @@ export class GroupWatcherPool implements EventMessageSender {
       if (!entry.closed) {
         entry.crashed = true;
         entry.status = 'error';
+        this.logger?.warn('Monitored group tab crashed', { threadId: group.threadId });
         this.emitStateUpdated();
       }
     });
@@ -422,12 +442,18 @@ export class GroupWatcherPool implements EventMessageSender {
       await this.scrollChatToBottom(page);
 
       if (!entry.closed) {
+        entry.openedAt = Date.now();
+        entry.lastActivityAt = entry.openedAt;
         entry.status = 'listening';
         this.emitStateUpdated();
       }
-    } catch {
+    } catch (err) {
       if (!entry.closed) {
         entry.status = 'error';
+        this.logger?.warn('Failed to initialize monitored group tab', {
+          threadId: group.threadId,
+          error: err instanceof Error ? err.message : String(err)
+        });
         this.emitStateUpdated();
       }
     }
@@ -468,6 +494,7 @@ export class GroupWatcherPool implements EventMessageSender {
     if (entry.closed || entry.page.isClosed()) {
       return;
     }
+    entry.lastActivityAt = Date.now();
 
     // 1. Save message text & metadata immediately so fast unsends are NEVER blocked behind slow media downloads
     this.db.saveCachedMessage(
@@ -628,6 +655,7 @@ export class GroupWatcherPool implements EventMessageSender {
     if (entry.closed || entry.page.isClosed()) {
       return;
     }
+    entry.lastActivityAt = Date.now();
 
     // Native stickers with stickerId + stickerUri can be resent immediately without waiting for fallback GIF transcoding
     const preCached = this.db.getCachedMessage(unsend.localMsgId);
@@ -649,7 +677,12 @@ export class GroupWatcherPool implements EventMessageSender {
 
     const runtimeStatus = this.sessionManager.getStatus();
     const settings = this.db.getSettings();
-    if (runtimeStatus !== 'MONITORING' || !settings.listeningEnabled) {
+    const groupRecord = this.db.getGroup(entry.threadId);
+    if (
+      runtimeStatus !== 'MONITORING' ||
+      !settings.listeningEnabled ||
+      groupRecord?.antiUnsendEnabled === false
+    ) {
       this.db.markUnsendHandled(unsend.localMsgId);
       return;
     }
@@ -659,8 +692,7 @@ export class GroupWatcherPool implements EventMessageSender {
       return;
     }
 
-    const groupName =
-      this.db.listGroups().find((g) => g.threadId === entry.threadId)?.name ?? entry.threadId;
+    const groupName = groupRecord?.name ?? entry.threadId;
 
     await this.reconcileUnresolvedIgnoreRules();
 
@@ -726,6 +758,13 @@ export class GroupWatcherPool implements EventMessageSender {
       actionTaken: resendResult.sent ? 'RESENT' : 'FAILED',
       errorMessage: resendResult.sent ? null : (resendResult.error ?? 'Failed to resend message')
     });
+    if (!resendResult.sent) {
+      this.logger?.warn('Failed to resend unsent message', {
+        threadId: entry.threadId,
+        senderName: effectiveSenderName,
+        error: resendResult.error ?? 'Unknown error'
+      });
+    }
     this.onEvent?.({ type: 'unsend_logged', entry: logEntry });
   }
 
@@ -751,6 +790,9 @@ export class GroupWatcherPool implements EventMessageSender {
       }
       if (!norm || this.attemptedRuleResolutions.has(rule.id)) {
         continue;
+      }
+      if (this.attemptedRuleResolutions.size >= MAX_ATTEMPTED_RULE_RESOLUTIONS) {
+        this.attemptedRuleResolutions.clear();
       }
       this.attemptedRuleResolutions.add(rule.id);
       try {
@@ -822,13 +864,29 @@ export class GroupWatcherPool implements EventMessageSender {
     }
     await page
       .evaluate(() => {
+        const w = window as unknown as { __auScrollEl?: Element | null };
+        const cached = w.__auScrollEl;
+        if (cached && cached.isConnected && cached.scrollHeight > cached.clientHeight) {
+          if (cached.scrollTop + cached.clientHeight < cached.scrollHeight - 4) {
+            cached.scrollTop = cached.scrollHeight;
+          }
+          return;
+        }
         const main = document.querySelector('[role="main"]') ?? document.querySelector('main');
         if (!main) return;
         const candidates = [main, ...Array.from(main.querySelectorAll('div'))];
+        let best: Element | null = null;
+        let bestOverflow = 0;
         for (const el of candidates) {
-          if (el.scrollHeight > el.clientHeight) {
-            el.scrollTop = el.scrollHeight;
+          const overflow = el.scrollHeight - el.clientHeight;
+          if (overflow > bestOverflow) {
+            bestOverflow = overflow;
+            best = el;
           }
+        }
+        if (best) {
+          w.__auScrollEl = best;
+          best.scrollTop = best.scrollHeight;
         }
       })
       .catch(() => {});
@@ -853,52 +911,108 @@ export class GroupWatcherPool implements EventMessageSender {
   }
 
   private async runWatchdogTick(): Promise<void> {
+    if (this.watchdogRunning) {
+      return;
+    }
     const status = this.sessionManager.getStatus();
     if (status !== 'MONITORING' && status !== 'PAUSED') {
       return;
     }
 
-    let needsSync = false;
-    for (const entry of this.tabs.values()) {
-      if (entry.closed) {
-        continue;
-      }
-      if (entry.page.isClosed()) {
-        needsSync = true;
-        continue;
-      }
-      if (entry.crashed || entry.status === 'error') {
-        try {
-          await this.harvester.installPageHooks(entry.page);
-          await entry.page.goto(entry.threadUrl, { waitUntil: 'domcontentloaded' });
-          if (isAuthOrCheckpointUrl(entry.page.url())) {
-            entry.status = 'error';
-            this.emitStateUpdated();
-            continue;
-          }
-          await entry.page.evaluate(this.probeBootstrapScript).catch(() => {});
-          await this.scrollChatToBottom(entry.page);
-          entry.crashed = false;
-          entry.status = 'listening';
-          this.emitStateUpdated();
-        } catch {
-          entry.status = 'error';
-          this.emitStateUpdated();
+    this.watchdogRunning = true;
+    try {
+      const now = Date.now();
+      let needsSync = false;
+      let recycledOneThisTick = false;
+
+      for (const entry of this.tabs.values()) {
+        if (entry.closed) {
+          continue;
         }
-        continue;
+        if (entry.page.isClosed()) {
+          needsSync = true;
+          continue;
+        }
+        if (entry.crashed || entry.status === 'error') {
+          try {
+            await this.harvester.installPageHooks(entry.page);
+            await entry.page.goto(entry.threadUrl, { waitUntil: 'domcontentloaded' });
+            if (isAuthOrCheckpointUrl(entry.page.url())) {
+              entry.status = 'error';
+              this.emitStateUpdated();
+              continue;
+            }
+            await this.dismissOverlayDialogs(entry.page);
+            await entry.page.evaluate(this.probeBootstrapScript).catch(() => {});
+            await this.scrollChatToBottom(entry.page);
+            entry.crashed = false;
+            entry.openedAt = Date.now();
+            entry.lastActivityAt = entry.openedAt;
+            entry.status = 'listening';
+            this.logger?.info('Recovered errored group tab', { threadId: entry.threadId });
+            this.emitStateUpdated();
+          } catch (err) {
+            entry.status = 'error';
+            this.logger?.warn('Group tab recovery failed', {
+              threadId: entry.threadId,
+              error: err instanceof Error ? err.message : String(err)
+            });
+            this.emitStateUpdated();
+          }
+          continue;
+        }
+
+        // Safe rolling tab recycle: refresh at most 1 long-lived idle tab per watchdog tick to bound Chromium RAM
+        if (
+          !recycledOneThisTick &&
+          entry.status === 'listening' &&
+          this.tabRecycleMaxAgeMs > 0 &&
+          now - entry.openedAt >= this.tabRecycleMaxAgeMs &&
+          now - entry.lastActivityAt >= this.tabIdleBeforeRecycleMs &&
+          entry.activeHarvestCount === 0
+        ) {
+          recycledOneThisTick = true;
+          try {
+            await this.harvester.installPageHooks(entry.page);
+            await entry.page.goto(entry.threadUrl, { waitUntil: 'domcontentloaded' });
+            if (isAuthOrCheckpointUrl(entry.page.url())) {
+              entry.status = 'error';
+              this.emitStateUpdated();
+              continue;
+            }
+            await this.dismissOverlayDialogs(entry.page);
+            await entry.page.evaluate(this.probeBootstrapScript).catch(() => {});
+            await this.scrollChatToBottom(entry.page);
+            entry.openedAt = Date.now();
+            entry.lastActivityAt = entry.openedAt;
+            this.logger?.info('Recycled idle group tab to keep Chromium memory bounded', {
+              threadId: entry.threadId
+            });
+          } catch (err) {
+            entry.status = 'error';
+            this.logger?.warn('Rolling tab recycle failed', {
+              threadId: entry.threadId,
+              error: err instanceof Error ? err.message : String(err)
+            });
+            this.emitStateUpdated();
+          }
+          continue;
+        }
+
+        await entry.page
+          .evaluate(() => {
+            const w = window as unknown as { __auEnsureProbe?: () => boolean };
+            w.__auEnsureProbe?.();
+          })
+          .catch(() => {});
+        await this.scrollChatToBottom(entry.page);
       }
 
-      await entry.page
-        .evaluate(() => {
-          const w = window as unknown as { __auEnsureProbe?: () => boolean };
-          w.__auEnsureProbe?.();
-        })
-        .catch(() => {});
-      await this.scrollChatToBottom(entry.page);
-    }
-
-    if (needsSync) {
-      await this.syncTabs();
+      if (needsSync) {
+        await this.syncTabs();
+      }
+    } finally {
+      this.watchdogRunning = false;
     }
   }
 

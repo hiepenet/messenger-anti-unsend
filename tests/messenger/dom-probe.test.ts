@@ -950,4 +950,50 @@ describe('Messenger Semantic DOM Probe (attachDomProbe)', () => {
     expect(newMessages[0].media[0].mediaType).toBe('sticker');
     probe.disconnect();
   });
+
+  it('caches React Fiber senderKey per row element so repeated scans do not re-walk Fiber on already-resolved rows', () => {
+    const { document, probe, newMessages } = createHarness(`
+      <div role="log" id="chat-log">
+        <div id="cached-fiber-row" role="row" data-message-id="mid.$cf1">
+          <div role="button"><img src="https://scontent.xx.fbcdn.net/av.jpg" alt="Nguyễn Văn A" width="28" height="28" /></div>
+          <h4 dir="auto"><span>A</span></h4>
+          <div dir="auto" data-message-bubble="true">Tin nhắn 1</div>
+        </div>
+      </div>
+    `);
+
+    const row = document.getElementById('cached-fiber-row')!;
+    let fiberReads = 0;
+    Object.defineProperty(row, '__reactFiber$perf', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        fiberReads += 1;
+        return {
+          memoizedProps: {
+            message: {
+              messageId: 'mid.$cf1',
+              senderId: [23290, 863684873]
+            }
+          },
+          return: null
+        };
+      }
+    });
+
+    probe.scanExisting();
+    expect(newMessages).toHaveLength(1);
+    expect(newMessages[0].senderKey).toBe('100030652008713');
+    expect(newMessages[0].senderName).toBe('Nguyễn Văn A');
+    const readsAfterInitial = fiberReads;
+
+    // Trigger 3 additional full scans (simulating rapid mutations in a busy group)
+    probe.scanExisting();
+    probe.scanExisting();
+    probe.scanExisting();
+
+    // Fiber must NOT be re-walked for an already-cached row element
+    expect(fiberReads).toBe(readsAfterInitial);
+    probe.disconnect();
+  });
 });

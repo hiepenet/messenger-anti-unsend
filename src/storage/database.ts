@@ -64,9 +64,12 @@ const DEFAULT_SETTINGS: AppSettings = {
 
 export class AppDatabase {
   private readonly db: Database.Database;
+  private readonly isInMemory: boolean;
+  private settingsCache: AppSettings | null = null;
 
   constructor(dbPath: string) {
-    if (dbPath !== ':memory:') {
+    this.isInMemory = dbPath === ':memory:';
+    if (!this.isInMemory) {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new Database(dbPath);
@@ -89,6 +92,8 @@ export class AppDatabase {
         avatar_url TEXT,
         is_monitored INTEGER NOT NULL DEFAULT 0,
         is_group INTEGER NOT NULL DEFAULT 1,
+        anti_unsend_enabled INTEGER NOT NULL DEFAULT 1,
+        bot_commands_enabled INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL
       );
 
@@ -200,6 +205,12 @@ export class AppDatabase {
     if (!groupCols.some((c) => c.name === 'is_group')) {
       this.db.exec('ALTER TABLE groups ADD COLUMN is_group INTEGER NOT NULL DEFAULT 1');
     }
+    if (!groupCols.some((c) => c.name === 'anti_unsend_enabled')) {
+      this.db.exec('ALTER TABLE groups ADD COLUMN anti_unsend_enabled INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!groupCols.some((c) => c.name === 'bot_commands_enabled')) {
+      this.db.exec('ALTER TABLE groups ADD COLUMN bot_commands_enabled INTEGER NOT NULL DEFAULT 1');
+    }
 
     const cachedCols = this.db
       .prepare('PRAGMA table_info(cached_messages)')
@@ -216,6 +227,9 @@ export class AppDatabase {
   }
 
   getSettings(): AppSettings {
+    if (this.settingsCache !== null) {
+      return { ...this.settingsCache };
+    }
     const rows = this.db.prepare('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
     const merged: AppSettings = { ...DEFAULT_SETTINGS };
     const record = merged as unknown as Record<string, unknown>;
@@ -228,7 +242,8 @@ export class AppDatabase {
         }
       }
     }
-    return merged;
+    this.settingsCache = merged;
+    return { ...merged };
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
@@ -244,6 +259,7 @@ export class AppDatabase {
       }
     });
     tx(Object.entries(patch));
+    this.settingsCache = null;
     return this.getSettings();
   }
 
@@ -278,14 +294,54 @@ export class AppDatabase {
     return this.listGroups();
   }
 
-  setGroupMonitored(threadId: string, isMonitored: boolean): GroupRecord | null {
-    const now = Date.now();
-    const info = this.db
-      .prepare('UPDATE groups SET is_monitored = ?, updated_at = ? WHERE thread_id = ?')
-      .run(isMonitored ? 1 : 0, now, threadId);
-    if (info.changes === 0) return null;
-    const row = this.db.prepare('SELECT * FROM groups WHERE thread_id = ?').get(threadId) as Record<string, unknown> | undefined;
+  getGroup(threadId: string): GroupRecord | null {
+    const row = this.db.prepare('SELECT * FROM groups WHERE thread_id = ?').get(threadId) as
+      | Record<string, unknown>
+      | undefined;
     return row ? this.mapGroupRow(row) : null;
+  }
+
+  setGroupMonitored(threadId: string, isMonitored: boolean): GroupRecord | null {
+    return this.updateGroupSettings(threadId, { isMonitored });
+  }
+
+  updateGroupSettings(
+    threadId: string,
+    patch: {
+      isMonitored?: boolean;
+      antiUnsendEnabled?: boolean;
+      botCommandsEnabled?: boolean;
+    }
+  ): GroupRecord | null {
+    const existing = this.getGroup(threadId);
+    if (!existing) return null;
+
+    const now = Date.now();
+    const nextMonitored =
+      typeof patch.isMonitored === 'boolean' ? patch.isMonitored : existing.isMonitored;
+    const nextAntiUnsend =
+      typeof patch.antiUnsendEnabled === 'boolean'
+        ? patch.antiUnsendEnabled
+        : (existing.antiUnsendEnabled ?? true);
+    const nextBotCommands =
+      typeof patch.botCommandsEnabled === 'boolean'
+        ? patch.botCommandsEnabled
+        : (existing.botCommandsEnabled ?? true);
+
+    this.db
+      .prepare(
+        `UPDATE groups
+         SET is_monitored = ?, anti_unsend_enabled = ?, bot_commands_enabled = ?, updated_at = ?
+         WHERE thread_id = ?`
+      )
+      .run(
+        nextMonitored ? 1 : 0,
+        nextAntiUnsend ? 1 : 0,
+        nextBotCommands ? 1 : 0,
+        now,
+        threadId
+      );
+    return this.getGroup(threadId);
   }
 
   listGroups(): GroupRecord[] {
@@ -313,6 +369,10 @@ export class AppDatabase {
       avatarUrl: row.avatar_url != null ? String(row.avatar_url) : null,
       isMonitored: Number(row.is_monitored) === 1,
       isGroup: row.is_group === undefined ? true : Number(row.is_group) === 1,
+      antiUnsendEnabled:
+        row.anti_unsend_enabled === undefined ? true : Number(row.anti_unsend_enabled) === 1,
+      botCommandsEnabled:
+        row.bot_commands_enabled === undefined ? true : Number(row.bot_commands_enabled) === 1,
       updatedAt: Number(row.updated_at)
     };
   }
@@ -922,6 +982,25 @@ export class AppDatabase {
       return Array.isArray(parsed) ? (parsed as T[]) : [];
     } catch {
       return [];
+    }
+  }
+
+  pruneEventDeliveriesOlderThan(cutoffMs: number): number {
+    const info = this.db
+      .prepare('DELETE FROM event_deliveries WHERE delivered_at < ?')
+      .run(cutoffMs);
+    return Number(info.changes);
+  }
+
+  checkpointWal(): void {
+    if (this.isInMemory) {
+      return;
+    }
+    try {
+      this.db.pragma('wal_checkpoint(TRUNCATE)');
+      this.db.pragma('optimize');
+    } catch {
+      // Best-effort WAL maintenance; never fail callers on busy lock
     }
   }
 

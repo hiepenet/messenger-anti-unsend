@@ -2386,4 +2386,172 @@ describe('Task 7: GroupDiscoveryService, SessionManager & GroupWatcherPool', () 
       }
     });
   });
+
+  describe('Phase 1 Optimizations: per-group antiUnsendEnabled, scroll cache, rolling tab recycle & headless viewport', () => {
+    it('skips resending unsent messages when antiUnsendEnabled=false for a group while still caching messages and forwarding commands', async () => {
+      const profileDir = path.join(tempRoot, 'profile-per-group-toggle');
+      const mediaCacheDir = path.join(tempRoot, 'media-per-group-toggle');
+      const actionLock = new TabActionLock();
+      const harvester = new MediaHarvester(mediaCacheDir, actionLock);
+      const composer = new ComposerAutomator(actionLock, 20);
+      const logs: string[] = [];
+      const logger = {
+        info: (m: string) => logs.push(`INFO:${m}`),
+        warn: (m: string) => logs.push(`WARN:${m}`),
+        error: (m: string) => logs.push(`ERROR:${m}`)
+      };
+      const sessionManager = new SessionManager(profileDir, db, undefined, logger);
+
+      db.upsertGroups([
+        { threadId: 'g-off', threadUrl: `${baseUrl}/group/g-off`, name: 'Nhóm Tắt Chống Thu Hồi', avatarUrl: null },
+        { threadId: 'g-on', threadUrl: `${baseUrl}/group/g-on`, name: 'Nhóm Bật Chống Thu Hồi', avatarUrl: null }
+      ]);
+      db.updateGroupSettings('g-off', { isMonitored: true, antiUnsendEnabled: false, botCommandsEnabled: true });
+      db.updateGroupSettings('g-on', { isMonitored: true, antiUnsendEnabled: true, botCommandsEnabled: true });
+
+      const forwardedCmds: Array<{ threadId: string; textContent: string }> = [];
+      const pool = new GroupWatcherPool({
+        db,
+        sessionManager,
+        harvester,
+        composer,
+        logger,
+        onIncomingChatMessage: async (msg) => {
+          forwardedCmds.push({ threadId: msg.threadId, textContent: msg.textContent });
+          return true;
+        }
+      });
+
+      try {
+        await sessionManager.startHeadlessSession(`${baseUrl}/auth-home`);
+        const homePage = sessionManager.getContext()!.pages()[0];
+        expect(homePage.viewportSize()).toEqual({ width: 900, height: 640 });
+        expect(logs.some((l) => l.includes('Headless session active'))).toBe(true);
+
+        await pool.syncTabs();
+
+        const offPage = sessionManager.getContext()!.pages().find((p) => p.url().includes('/group/g-off'))!;
+        const onPage = sessionManager.getContext()!.pages().find((p) => p.url().includes('/group/g-on'))!;
+
+        // Inject message + unsend in group with antiUnsendEnabled=false
+        await offPage.evaluate(() => {
+          (window as unknown as { __injectIncomingMessage: (o: unknown) => void }).__injectIncomingMessage({
+            domId: 'off-msg-1',
+            senderName: 'Minh Anh',
+            senderKey: 'https://www.facebook.com/minh.anh',
+            text: '@bot /event help'
+          });
+        });
+
+        await vi.waitFor(() => {
+          expect(forwardedCmds.some((c) => c.threadId === 'g-off')).toBe(true);
+        });
+
+        await offPage.evaluate(() => {
+          (window as unknown as { __unsendRow: (id: string, name: string) => void }).__unsendRow('off-msg-1', 'Minh Anh');
+        });
+        await new Promise((r) => setTimeout(r, 250));
+
+        const offSubmissions = await offPage.evaluate(
+          () => (window as unknown as { __submissions: ComposerSubmission[] }).__submissions
+        );
+        expect(offSubmissions).toHaveLength(0);
+        expect(db.listUnsendLogs().filter((l) => l.threadId === 'g-off')).toHaveLength(0);
+
+        // Inject message + unsend in group with antiUnsendEnabled=true -> MUST resend
+        await onPage.evaluate(() => {
+          (window as unknown as { __injectIncomingMessage: (o: unknown) => void }).__injectIncomingMessage({
+            domId: 'on-msg-1',
+            senderName: 'Trần Bình',
+            senderKey: 'https://www.facebook.com/tran.binh',
+            text: 'Tin mật cần chống thu hồi'
+          });
+        });
+        await vi.waitFor(() => {
+          expect(db.listRecentSenders().some((s) => s.senderName === 'Trần Bình')).toBe(true);
+        });
+        await onPage.evaluate(() => {
+          (window as unknown as { __unsendRow: (id: string, name: string) => void }).__unsendRow('on-msg-1', 'Trần Bình');
+        });
+        await vi.waitFor(() => {
+          expect(db.listUnsendLogs().some((l) => l.threadId === 'g-on' && l.actionTaken === 'RESENT')).toBe(true);
+        }, { timeout: 4000 });
+      } finally {
+        await pool.stopAll();
+        await sessionManager.stop();
+      }
+    });
+
+    it('caches chat scroll container and performs safe rolling tab recycle when an idle tab exceeds tabRecycleMaxAgeMs', async () => {
+      let groupLoadCount = 0;
+      const recycleServer = http.createServer((req, res) => {
+        if ((req.url ?? '').startsWith('/group/rec-1')) {
+          groupLoadCount += 1;
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html><html><body>
+            <div role="main" id="chat-main" style="height: 150px; overflow-y: auto;">
+              <div style="height: 400px;">Spacer</div>
+              <div id="message-list"></div>
+            </div>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      await new Promise<void>((resolve) => recycleServer.listen(0, '127.0.0.1', () => resolve()));
+      const recycleUrl = `http://127.0.0.1:${(recycleServer.address() as AddressInfo).port}`;
+
+      const profileDir = path.join(tempRoot, 'profile-recycle');
+      const mediaCacheDir = path.join(tempRoot, 'media-recycle');
+      const actionLock = new TabActionLock();
+      const harvester = new MediaHarvester(mediaCacheDir, actionLock);
+      const composer = new ComposerAutomator(actionLock, 20);
+      const infoLogs: string[] = [];
+      const logger = {
+        info: (m: string) => infoLogs.push(m),
+        warn: () => {},
+        error: () => {}
+      };
+      const sessionManager = new SessionManager(profileDir, db, undefined, logger);
+
+      db.upsertGroups([
+        { threadId: 'rec-1', threadUrl: `${recycleUrl}/group/rec-1`, name: 'Nhóm Recycle', avatarUrl: null }
+      ]);
+      db.setGroupMonitored('rec-1', true);
+
+      const pool = new GroupWatcherPool({
+        db,
+        sessionManager,
+        harvester,
+        composer,
+        logger,
+        watchdogIntervalMs: 80,
+        tabRecycleMaxAgeMs: 180,
+        tabIdleBeforeRecycleMs: 60
+      });
+
+      try {
+        await sessionManager.startHeadlessSession(`${baseUrl}/auth-home`);
+        await pool.syncTabs();
+        expect(groupLoadCount).toBe(1);
+
+        const tabPage = sessionManager.getContext()!.pages().find((p) => p.url().includes('/group/rec-1'))!;
+        const hasCachedScrollEl = await tabPage.evaluate(
+          () => Boolean((window as unknown as { __auScrollEl?: Element }).__auScrollEl)
+        );
+        expect(hasCachedScrollEl).toBe(true);
+
+        // Wait for rolling recycle to complete reloading the idle aged tab once
+        await vi.waitFor(() => {
+          expect(groupLoadCount).toBeGreaterThanOrEqual(2);
+          expect(pool.getTabStatuses()['rec-1']).toBe('listening');
+          expect(infoLogs.some((m) => /recycl/i.test(m))).toBe(true);
+        }, { timeout: 3000 });
+      } finally {
+        await pool.stopAll();
+        await sessionManager.stop();
+        await new Promise<void>((resolve) => recycleServer.close(() => resolve()));
+      }
+    });
+  });
 });

@@ -1354,4 +1354,39 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(delRes.json().removedCount).toBe(1);
     expect(delRes.json().groups.map((g: { threadId: string }) => g.threadId)).toEqual(['g-100']);
   });
+
+  it('updates per-group antiUnsendEnabled and botCommandsEnabled via PATCH /api/groups/:threadId without needless tab resync', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    await server.fastify.inject({ method: 'POST', url: '/api/groups/scan' });
+    vi.mocked(watcherPool.syncTabs).mockClear();
+
+    const featRes = await server.fastify.inject({
+      method: 'PATCH',
+      url: '/api/groups/g-100',
+      payload: { antiUnsendEnabled: false, botCommandsEnabled: true }
+    });
+    expect(featRes.statusCode).toBe(200);
+    expect(featRes.json().group).toMatchObject({
+      threadId: 'g-100',
+      isMonitored: false,
+      antiUnsendEnabled: false,
+      botCommandsEnabled: true
+    });
+    // Feature-only patch should not trigger expensive syncTabs
+    expect(watcherPool.syncTabs).not.toHaveBeenCalled();
+
+    const emptyPatch = await server.fastify.inject({
+      method: 'PATCH',
+      url: '/api/groups/g-100',
+      payload: {}
+    });
+    expect(emptyPatch.statusCode).toBe(400);
+  });
 });
