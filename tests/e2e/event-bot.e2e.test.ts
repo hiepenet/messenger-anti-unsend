@@ -1,8 +1,8 @@
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,10 +10,15 @@ import WebSocket from 'ws';
 import { EventSchedulerService } from '../../src/core/event-scheduler.js';
 import { TabActionLock } from '../../src/core/tab-action-lock.js';
 import { startApplication } from '../../src/index.js';
-import { ComposerAutomator } from '../../src/messenger/composer-automator.js';
-import { GroupDiscoveryService } from '../../src/messenger/group-discovery.js';
-import { GroupWatcherPool } from '../../src/messenger/group-watcher-pool.js';
-import { MediaHarvester } from '../../src/messenger/media-harvester.js';
+import { MediaDownloader } from '../../src/messenger/media-downloader.js';
+import { MqttBotEngine } from '../../src/messenger/mqtt-bot-engine.js';
+import type {
+  FcaCookieEntry,
+  MessengerApiClient,
+  MessengerTransport,
+  MqttIncomingEvent,
+  MqttThreadSummary
+} from '../../src/messenger/mqtt-types.js';
 import { SessionManager } from '../../src/messenger/session-manager.js';
 import { createAppServer } from '../../src/server/app-server.js';
 import type {
@@ -37,222 +42,110 @@ const MOCK_PNG = Buffer.from(
   'hex'
 );
 
-interface MockSubmission {
+const BOT_UID = '100099001122';
+
+function createValidAppStateJson(uid = BOT_UID): string {
+  return JSON.stringify([
+    { key: 'c_user', value: uid, domain: '.facebook.com', path: '/' },
+    { key: 'xs', value: 'xs_event_e2e_token', domain: '.facebook.com', path: '/' }
+  ]);
+}
+
+interface CapturedSentMessage {
   threadId: string;
-  submittedText: string;
-  attachedFiles: string[];
+  body?: string;
+  sticker?: string;
+  attachmentPaths?: string[];
+  attachmentFiles: Array<{ name: string; bytes: Buffer }>;
   timestamp: number;
 }
 
-function createMockMessengerServer() {
-  const submissions: MockSubmission[] = [];
-  const visitedThreads: string[] = [];
+function createFakeMqttHarness() {
+  const sentMessages: CapturedSentMessage[] = [];
+  let onEventCb: ((ev: MqttIncomingEvent) => void) | null = null;
+  let onErrorCb: ((err: Error) => void) | null = null;
 
-  const server = http.createServer((req, res) => {
-    const rawUrl = req.url ?? '/';
-    const urlObj = new URL(rawUrl, 'http://127.0.0.1');
-    const pathname = urlObj.pathname;
+  const userNames: Record<string, string> = {
+    [BOT_UID]: 'Nick Phụ Bot',
+    '1000111222': 'Nguyễn Hoàng Hiệp',
+    '1000222333': 'Trần Minh Quân',
+    '1000333444': 'Lê Văn Hùng'
+  };
 
-    if (pathname === '/__mock/submit' && req.method === 'POST') {
-      const chunks: Buffer[] = [];
-      req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-      req.on('end', () => {
-        try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as MockSubmission;
-          submissions.push(parsed);
-        } catch {
-          // Ignore malformed test callback
-        }
-        res.writeHead(204).end();
+  const threads: MqttThreadSummary[] = [
+    { threadId: '5001', name: 'Nhóm Test 1', isGroup: true, avatarUrl: null },
+    { threadId: '5002', name: 'Nhóm Test 2', isGroup: true, avatarUrl: null },
+    { threadId: '5003', name: 'Nhóm Ngoài 3', isGroup: true, avatarUrl: null }
+  ];
+
+  const client: MessengerApiClient = {
+    getCurrentUserId: () => BOT_UID,
+    getUserInfo: async (ids) => {
+      const out: Record<string, { name: string }> = {};
+      for (const id of ids) {
+        out[id] = { name: userNames[id] ?? `User ${id}` };
+      }
+      return out;
+    },
+    getThreadList: async () => [...threads],
+    sendMessage: async (threadId, payload) => {
+      const attachmentFiles = (payload.attachmentPaths ?? []).map((filePath) => ({
+        name: path.basename(filePath),
+        bytes: fs.readFileSync(filePath)
+      }));
+      sentMessages.push({
+        threadId,
+        body: payload.body,
+        sticker: payload.sticker,
+        attachmentPaths: payload.attachmentPaths ? [...payload.attachmentPaths] : undefined,
+        attachmentFiles,
+        timestamp: Date.now()
       });
-      return;
+      return { messageId: `mid.$bot_${sentMessages.length}` };
+    },
+    getAppState: () => JSON.parse(createValidAppStateJson()) as FcaCookieEntry[],
+    listen: (onEvent, onError) => {
+      onEventCb = onEvent;
+      onErrorCb = onError;
+      return () => {
+        if (onEventCb === onEvent) onEventCb = null;
+        if (onErrorCb === onError) onErrorCb = null;
+      };
+    },
+    disconnect: async () => {
+      onEventCb = null;
+      onErrorCb = null;
     }
+  };
 
-    if (pathname === '/__mock/page-visit' && req.method === 'POST') {
-      const chunks: Buffer[] = [];
-      req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-      req.on('end', () => {
-        try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { threadId?: string };
-          if (parsed.threadId) {
-            visitedThreads.push(parsed.threadId);
-          }
-        } catch {
-          // Ignore
-        }
-        res.writeHead(204).end();
-      });
-      return;
-    }
-
-    if (pathname === '/assets/avatar-small.png' || pathname.startsWith('/assets/photo')) {
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(MOCK_PNG.length) });
-      res.end(MOCK_PNG);
-      return;
-    }
-
-    if (pathname === '/messenger-home') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<!doctype html><html><body>
-        <header>
-          <a href="https://www.facebook.com/profile.php?id=100099001122" data-bot-profile="true">Nick Phụ Bot</a>
-        </header>
-        <div role="navigation" aria-label="Danh sách cuộc trò chuyện">
-          <a href="/t/5001/" aria-label="Nhóm chat: Nhóm Test 1"><span dir="auto">Nhóm Test 1</span></a>
-          <a href="/t/5002/" aria-label="Nhóm chat: Nhóm Test 2"><span dir="auto">Nhóm Test 2</span></a>
-          <a href="/t/5003/" aria-label="Nhóm chat: Nhóm Ngoài 3"><span dir="auto">Nhóm Ngoài 3</span></a>
-        </div>
-        <div role="main"></div>
-      </body></html>`);
-      return;
-    }
-
-    const threadMatch = pathname.match(/^\/t\/(\d+)\/?$/);
-    if (threadMatch) {
-      const threadId = threadMatch[1];
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<!doctype html><html><body>
-        <div role="main" style="height:400px;overflow-y:auto;">
-          <div role="log" id="chat-log" aria-label="Tin nhắn trong cuộc trò chuyện">
-            <div data-scope="messages_table" tabindex="0"><h3 dir="auto">Nhóm ${threadId}</h3></div>
-          </div>
-          <input type="file" multiple style="display:none;" />
-          <div role="textbox" contenteditable="true" aria-label="Tin nhắn" style="min-height:36px;border:1px solid #ccc;white-space:pre-wrap;"></div>
-        </div>
-        <script>
-          const THREAD_ID = ${JSON.stringify(threadId)};
-          window.__submissions = [];
-          window.__pendingFiles = [];
-          window.__mentionPopupOpen = false;
-
-          fetch('/__mock/page-visit', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ threadId: THREAD_ID })
-          }).catch(() => {});
-
-          const chatLog = document.getElementById('chat-log');
-          const fileInput = document.querySelector('input[type="file"]');
-          const textbox = document.querySelector('[role="textbox"][contenteditable="true"]');
-
-          fileInput.addEventListener('change', () => {
-            window.__pendingFiles = Array.from(fileInput.files || []).map((f) => f.name);
-          });
-
-          textbox.addEventListener('keydown', (e) => {
-            if (e.key === '@') {
-              window.__mentionPopupOpen = true;
-            }
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              if (window.__mentionPopupOpen) {
-                window.__mentionPopupOpen = false;
-                return;
-              }
-              const text = textbox.innerText.replace(/\\r\\n/g, '\\n').replace(/\\n$/, '');
-              const files = [...window.__pendingFiles];
-              const entry = {
-                threadId: THREAD_ID,
-                submittedText: text,
-                attachedFiles: files,
-                timestamp: Date.now()
-              };
-              window.__submissions.push(entry);
-              fetch('/__mock/submit', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(entry)
-              }).catch(() => {});
-
-              textbox.innerHTML = '';
-              window.__pendingFiles = [];
-              fileInput.value = '';
-
-              const botMid = 'mid.$bot_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-              const row = document.createElement('div');
-              row.id = 'row-' + botMid;
-              row.setAttribute('data-scope', 'messages_table');
-              row.setAttribute('data-message-id', botMid);
-              row.setAttribute('aria-roledescription', 'tin nhắn');
-              row.setAttribute('aria-label', 'Lúc 15:00, Bạn: ' + text);
-              row.innerHTML = '<h4 dir="auto"><span>Bạn đã gửi</span></h4>' +
-                (text ? '<span dir="auto"><div dir="auto"></div></span>' : '') +
-                (files.length > 0 ? '<div aria-label="Mở ảnh"><img src="/assets/photo-1.png" style="width:180px;height:120px;" /></div>' : '');
-              if (text) {
-                row.querySelector('span[dir="auto"] > div[dir="auto"]').innerText = text;
-              }
-              chatLog.appendChild(row);
-            }
-          });
-
-          window.__simSend = (opts) => {
-            const row = document.createElement('div');
-            row.id = opts.domId;
-            row.setAttribute('data-scope', 'messages_table');
-            row.setAttribute('data-message-id', opts.mid);
-            row.setAttribute('aria-roledescription', 'tin nhắn');
-            row.setAttribute('aria-label', 'Lúc 15:10, ' + (opts.isSelf ? 'Bạn' : opts.senderShort) + ': ' + (opts.text || 'Đính kèm'));
-
-            let html = '';
-            if (!opts.isSelf) {
-              html += '<img src="/assets/avatar-small.png" alt="' + (opts.senderFull || opts.senderShort) + '" style="width:28px;height:28px;display:inline-block;" />';
-              if (opts.senderHref) {
-                html += '<a href="' + opts.senderHref + '" aria-label="' + (opts.senderFull || opts.senderShort) + '"></a>';
-              }
-              html += '<h4 dir="auto"><span>' + opts.senderShort + '</span></h4>';
-            } else {
-              html += '<h4 dir="auto"><span>Bạn đã gửi</span></h4>';
-            }
-            if (opts.text) {
-              html += '<span dir="auto"><div dir="auto" class="msg-bubble"></div></span>';
-            }
-            row.innerHTML = html;
-            if (opts.text) {
-              row.querySelector('.msg-bubble').textContent = opts.text;
-            }
-            chatLog.appendChild(row);
-          };
-
-          window.__simUnsend = (domId, senderShort, isSelf, replaceWholeNode) => {
-            const oldRow = document.getElementById(domId);
-            if (!oldRow) return;
-            const mid = oldRow.getAttribute('data-message-id');
-            const aria = 'Lúc 15:12, ' + (isSelf ? 'Bạn' : senderShort) + ': Tin nhắn đã xóa';
-            const notice = isSelf ? 'Bạn đã xóa một tin nhắn' : (senderShort + ' đã xóa một tin nhắn');
-            const inner =
-              (!isSelf ? '<img src="/assets/avatar-small.png" alt="' + senderShort + '" style="width:28px;height:28px;" /><h4 dir="auto"><span>' + senderShort + '</span></h4>' : '<h4 dir="auto"><span>Bạn đã gửi</span></h4>') +
-              '<span dir="auto"><div dir="auto">' + notice + '</div></span>';
-            if (replaceWholeNode) {
-              const nextRow = document.createElement('div');
-              nextRow.id = domId;
-              nextRow.setAttribute('data-scope', 'messages_table');
-              nextRow.setAttribute('data-message-id', mid);
-              nextRow.setAttribute('aria-roledescription', 'tin nhắn');
-              nextRow.setAttribute('aria-label', aria);
-              nextRow.innerHTML = inner;
-              oldRow.replaceWith(nextRow);
-            } else {
-              oldRow.setAttribute('aria-label', aria);
-              oldRow.innerHTML = inner;
-            }
-          };
-        </script>
-      </body></html>`);
-      return;
-    }
-
-    res.writeHead(404).end();
-  });
+  const transport: MessengerTransport = {
+    connect: vi.fn(async () => client)
+  };
 
   return {
-    server,
-    getSubmissions: (threadId?: string) =>
-      threadId ? submissions.filter((s) => s.threadId === threadId) : [...submissions],
-    getVisitedThreads: () => [...visitedThreads]
+    transport,
+    client,
+    emitMessage: (msg: Omit<Extract<MqttIncomingEvent, { type: 'message' }>, 'type' | 'timestampMs'> & { timestampMs?: number }) => {
+      onEventCb?.({
+        type: 'message',
+        timestampMs: msg.timestampMs ?? Date.now(),
+        ...msg
+      });
+    },
+    emitUnsend: (ev: Omit<Extract<MqttIncomingEvent, { type: 'message_unsend' }>, 'type' | 'deletionTimestampMs'> & { deletionTimestampMs?: number }) => {
+      onEventCb?.({
+        type: 'message_unsend',
+        deletionTimestampMs: ev.deletionTimestampMs ?? Date.now(),
+        ...ev
+      });
+    },
+    emitError: (err: Error) => onErrorCb?.(err),
+    getSentMessages: (threadId?: string) =>
+      threadId ? sentMessages.filter((m) => m.threadId === threadId) : [...sentMessages]
   };
 }
 
-describe('Event Bot E2E Integration', () => {
+describe('Event Bot E2E Integration (MQTT + libSQL)', () => {
   const tempRoots: string[] = [];
 
   function createTempRoot(prefix: string): string {
@@ -261,29 +154,47 @@ describe('Event Bot E2E Integration', () => {
     return dir;
   }
 
-  afterEach(() => {
+  afterEach(async () => {
     while (tempRoots.length > 0) {
       const dir = tempRoots.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        v8.setFlagsFromString('--expose_gc');
+        const gc = vm.runInNewContext('gc') as () => void;
+        gc();
+        await new Promise((r) => setTimeout(r, 40));
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
     }
   });
 
-  it('wires EventSchedulerService and eventAttachmentsDir cleanly in startApplication (src/index.ts)', async () => {
+  it('boots via startApplication, persists Turso event blobs, recovers after simulated Render /tmp wipe on send-now, and cleans up on DELETE', async () => {
     const tempRoot = createTempRoot('au-event-boot-');
     const dataDir = path.join(tempRoot, 'app-data');
+    const mqtt = createFakeMqttHarness();
 
     const app = await startApplication({
       dataDir,
       port: 0,
       headlessOnly: true,
-      autoResumeSession: false
+      autoResumeSession: false,
+      transport: mqtt.transport,
+      minSendDelayMs: 0
+    });
+
+    const wsClient = new WebSocket(`${app.dashboardUrl.replace(/^http/, 'ws')}/ws`);
+    const wsEvents: WsServerEvent[] = [];
+    wsClient.on('message', (data) => {
+      wsEvents.push(JSON.parse(data.toString()) as WsServerEvent);
     });
 
     try {
       const eventAttachmentsDir = path.join(dataDir, 'event-attachments');
       expect(fs.existsSync(eventAttachmentsDir)).toBe(true);
 
-      const createRes = await fetch(`${app.dashboardUrl}/api/events`, {
+      // 1. Before session login, send-now reports session not ready (scheduler is wired, not 503)
+      const preCreateRes = await fetch(`${app.dashboardUrl}/api/events`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -301,279 +212,53 @@ describe('Event Bot E2E Integration', () => {
           ]
         })
       });
-      expect(createRes.status).toBe(201);
-      const createdJson = (await createRes.json()) as {
+      expect(preCreateRes.status).toBe(201);
+      const preCreated = (await preCreateRes.json()) as {
         event: { id: number; attachments: Array<{ filePath: string }> };
       };
-      const savedPath = path.resolve(createdJson.event.attachments[0].filePath);
+      const savedPath = path.resolve(preCreated.event.attachments[0].filePath);
       expect(savedPath.startsWith(path.resolve(eventAttachmentsDir) + path.sep)).toBe(true);
       expect(fs.existsSync(savedPath)).toBe(true);
 
-      // Must NOT return 503 ("Bộ lập lịch sự kiện chưa sẵn sàng"); scheduler is wired and responds 200
-      const sendNowRes = await fetch(
-        `${app.dashboardUrl}/api/events/${createdJson.event.id}/send-now`,
+      const preSendNowRes = await fetch(
+        `${app.dashboardUrl}/api/events/${preCreated.event.id}/send-now`,
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: '{}'
         }
       );
-      expect(sendNowRes.status).toBe(200);
-      const sendNowJson = (await sendNowRes.json()) as {
+      expect(preSendNowRes.status).toBe(200);
+      const preSendNowJson = (await preSendNowRes.json()) as {
         ok: boolean;
         result: { ok: boolean; error?: string };
       };
-      expect(sendNowJson.ok).toBe(false);
-      expect(sendNowJson.result.error).toContain('Phiên Messenger chưa sẵn sàng');
+      expect(preSendNowJson.ok).toBe(false);
+      expect(preSendNowJson.result.error).toContain('Phiên Messenger chưa sẵn sàng');
 
-      const delRes = await fetch(`${app.dashboardUrl}/api/events/${createdJson.event.id}`, {
+      const delPreRes = await fetch(`${app.dashboardUrl}/api/events/${preCreated.event.id}`, {
         method: 'DELETE'
       });
-      expect(delRes.status).toBe(200);
-      expect(fs.existsSync(path.join(eventAttachmentsDir, String(createdJson.event.id)))).toBe(false);
-    } finally {
-      await app.shutdown();
-    }
-  });
+      expect(delPreRes.status).toBe(200);
+      expect(fs.existsSync(path.join(eventAttachmentsDir, String(preCreated.event.id)))).toBe(false);
 
-  it('executes all 4 Event Bot E2E scenarios end-to-end across simulated Messenger groups', async () => {
-    const tempRoot = createTempRoot('au-event-e2e-');
-    const sim = createMockMessengerServer();
-    await new Promise<void>((resolve) => sim.server.listen(0, '127.0.0.1', () => resolve()));
-    const simBaseUrl = `http://127.0.0.1:${(sim.server.address() as AddressInfo).port}`;
-
-    const db = new AppDatabase(':memory:');
-    const mediaCacheDir = path.join(tempRoot, 'media-cache');
-    const profileDir = path.join(tempRoot, 'browser-profile');
-    const eventAttachmentsDir = path.join(tempRoot, 'event-attachments');
-    fs.mkdirSync(mediaCacheDir, { recursive: true });
-    fs.mkdirSync(eventAttachmentsDir, { recursive: true });
-
-    const cacheCleaner = new CacheCleaner(db, mediaCacheDir);
-    const actionLock = new TabActionLock();
-    const harvester = new MediaHarvester(mediaCacheDir, actionLock);
-    const composer = new ComposerAutomator(actionLock, 120, 5000);
-    const groupDiscovery = new GroupDiscoveryService(db);
-
-    let appServer: Awaited<ReturnType<typeof createAppServer>> | null = null;
-    const sessionManager = new SessionManager(profileDir, db, () => {
-      void appServer?.broadcastState();
-    });
-    const watcherPool = new GroupWatcherPool({
-      db,
-      sessionManager,
-      harvester,
-      composer,
-      onEvent: (evt) => appServer?.broadcast(evt),
-      watchdogIntervalMs: 30_000
-    });
-    const eventScheduler = new EventSchedulerService({
-      db,
-      getSessionStatus: () => sessionManager.getStatus(),
-      sender: watcherPool,
-      eventAttachmentsDir,
-      onEvent: (evt) => appServer?.broadcast(evt),
-      commandCooldownMs: 50
-    });
-    watcherPool.setIncomingChatMessageHandler((msg) =>
-      eventScheduler.handleIncomingChatMessage(msg)
-    );
-
-    appServer = await createAppServer({
-      db,
-      cacheCleaner,
-      sessionManager: {
-        getStatus: () => sessionManager.getStatus(),
-        getContext: () => sessionManager.getContext(),
-        openLoginWindow: () => sessionManager.openLoginWindow(`${simBaseUrl}/messenger-home`),
-        startHeadlessSession: () =>
-          sessionManager.startHeadlessSession(`${simBaseUrl}/messenger-home`),
-        pauseMonitoring: () => sessionManager.pauseMonitoring(),
-        resumeMonitoring: () => sessionManager.resumeMonitoring()
-      },
-      groupDiscovery: {
-        scanGroups: (ctx) => groupDiscovery.scanGroups(ctx, `${simBaseUrl}/messenger-home`),
-        addManualGroupUrl: (url, name) => groupDiscovery.addManualGroupUrl(url, name)
-      },
-      watcherPool,
-      eventScheduler,
-      eventAttachmentsDir
-    });
-
-    await appServer.listen(0, '127.0.0.1');
-    const apiPort = (appServer.fastify.server.address() as AddressInfo).port;
-    const wsClient = new WebSocket(`ws://127.0.0.1:${apiPort}/ws`);
-    const wsEvents: WsServerEvent[] = [];
-    wsClient.on('message', (data) => {
-      wsEvents.push(JSON.parse(data.toString()) as WsServerEvent);
-    });
-
-    try {
-      const startRes = await appServer.fastify.inject({
+      // 2. Connect MQTT via AppState, scan groups, create event for unmonitored 5003 with PNG
+      const loginRes = await fetch(`${app.dashboardUrl}/api/session/appstate`, {
         method: 'POST',
-        url: '/api/session/start-headless'
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ appStateJson: createValidAppStateJson() })
       });
-      expect(startRes.statusCode).toBe(200);
-      expect(startRes.json()).toEqual({ ok: true, status: 'MONITORING' });
-      expect(db.getSettings().botName).toBe('Nick Phụ Bot');
+      expect(loginRes.status).toBe(200);
+      expect((await loginRes.json()).status).toBe('MONITORING');
 
-      await appServer.fastify.inject({ method: 'POST', url: '/api/groups/scan' });
-      db.upsertGroups([
-        { threadId: '5001', threadUrl: `${simBaseUrl}/t/5001`, name: 'Nhóm Test 1', avatarUrl: null },
-        { threadId: '5002', threadUrl: `${simBaseUrl}/t/5002`, name: 'Nhóm Test 2', avatarUrl: null },
-        { threadId: '5003', threadUrl: `${simBaseUrl}/t/5003`, name: 'Nhóm Ngoài 3', avatarUrl: null }
-      ]);
+      const scanRes = await fetch(`${app.dashboardUrl}/api/groups/scan`, { method: 'POST' });
+      expect(scanRes.status).toBe(200);
+      expect((await scanRes.json()).groups).toHaveLength(3);
 
-      await appServer.fastify.inject({
-        method: 'PATCH',
-        url: '/api/groups/5001',
-        payload: { isMonitored: true }
-      });
-      await appServer.fastify.inject({
-        method: 'PATCH',
-        url: '/api/groups/5002',
-        payload: { isMonitored: true }
-      });
-      // Keep 5003 explicitly unmonitored
-      expect(db.listGroups().find((g) => g.threadId === '5003')?.isMonitored).toBe(false);
-
-      await appServer.fastify.inject({
-        method: 'PUT',
-        url: '/api/settings',
-        payload: { eventInterGroupDelayMs: 1000 }
-      });
-
-      const getTabPage = (tid: string) =>
-        sessionManager
-          .getContext()!
-          .pages()
-          .find((p) => p.url().endsWith(`/t/${tid}`));
-
-      const page5001 = getTabPage('5001')!;
-      const page5002 = getTabPage('5002')!;
-      expect(page5001).toBeDefined();
-      expect(page5002).toBeDefined();
-      expect(getTabPage('5003')).toBeUndefined();
-
-      // --- Scenario 1: @Nick Phụ Bot /event --all now | Họp gấp 18h -> BOTH 5001 & 5002, zero self-trigger loop ---
-      await page5001.evaluate(() => {
-        (window as unknown as { __simSend: (o: unknown) => void }).__simSend({
-          domId: 'dom-ev-s1',
-          mid: 'mid.$ev_s1',
-          senderShort: 'Hiệp',
-          senderFull: 'Nguyễn Hoàng Hiệp',
-          senderHref: 'https://www.facebook.com/nguyen.hoang.hiep',
-          text: '@Nick Phụ Bot /event --all now | Họp gấp 18h'
-        });
-      });
-
-      await vi.waitFor(
-        () => {
-          const subs5001 = sim.getSubmissions('5001');
-          const subs5002 = sim.getSubmissions('5002');
-          expect(subs5001.length).toBeGreaterThanOrEqual(1);
-          expect(subs5002.length).toBeGreaterThanOrEqual(1);
-          expect(subs5001[0].submittedText).toContain('Nguyễn Hoàng Hiệp');
-          expect(subs5001[0].submittedText).toContain('Họp gấp 18h');
-          expect(subs5002[0].submittedText).toContain('Nguyễn Hoàng Hiệp');
-          expect(subs5002[0].submittedText).toContain('Họp gấp 18h');
-        },
-        { timeout: 10_000 }
-      );
-
-      // Confirm zero self-trigger loop after broadcast completes (even if bot message contains /event syntax)
-      await page5001.evaluate(() => {
-        (window as unknown as { __simSend: (o: unknown) => void }).__simSend({
-          domId: 'dom-ev-self-loop-guard',
-          mid: 'mid.$ev_self_loop_guard',
-          senderShort: 'Bạn',
-          isSelf: true,
-          text: '@Nick Phụ Bot /event --all now | Tin tự gửi không được kích hoạt lại'
-        });
-      });
-      await new Promise((r) => setTimeout(r, 400));
-      expect(sim.getSubmissions('5001')).toHaveLength(1);
-      expect(sim.getSubmissions('5002')).toHaveLength(1);
-      expect(db.listScheduledEvents()).toHaveLength(1);
-
-      // --- Scenario 2: @Nick Phụ Bot /event 20:00 10/12/2027 | Tổng kết dự án -> reply #ID, GET /api/events, list, cancel ---
-      await page5001.evaluate(() => {
-        (window as unknown as { __simSend: (o: unknown) => void }).__simSend({
-          domId: 'dom-ev-s2-create',
-          mid: 'mid.$ev_s2_create',
-          senderShort: 'Hiệp',
-          senderFull: 'Nguyễn Hoàng Hiệp',
-          senderHref: 'https://www.facebook.com/nguyen.hoang.hiep',
-          text: '@Nick Phụ Bot /event 20:00 10/12/2027 | Tổng kết dự án'
-        });
-      });
-
-      await vi.waitFor(() => {
-        const subs5001 = sim.getSubmissions('5001');
-        expect(subs5001).toHaveLength(2);
-        expect(subs5001[1].submittedText).toMatch(/#\d+/);
-        expect(subs5001[1].submittedText).toContain('Nguyễn Hoàng Hiệp');
-        expect(subs5001[1].submittedText).toContain('Tổng kết dự án');
-      });
-
-      const listAfterCreate = await appServer.fastify.inject({ method: 'GET', url: '/api/events' });
-      expect(listAfterCreate.statusCode).toBe(200);
-      const scheduledEvent = listAfterCreate
-        .json()
-        .events.find((e: { content: string }) => e.content === 'Tổng kết dự án');
-      expect(scheduledEvent).toBeDefined();
-      expect(scheduledEvent.status).toBe('scheduled');
-
-      // List command
-      await page5001.evaluate(() => {
-        (window as unknown as { __simSend: (o: unknown) => void }).__simSend({
-          domId: 'dom-ev-s2-list',
-          mid: 'mid.$ev_s2_list',
-          senderShort: 'Hiệp',
-          senderFull: 'Nguyễn Hoàng Hiệp',
-          senderHref: 'https://www.facebook.com/nguyen.hoang.hiep',
-          text: '@Nick Phụ Bot /event list'
-        });
-      });
-
-      await vi.waitFor(() => {
-        const subs5001 = sim.getSubmissions('5001');
-        expect(subs5001).toHaveLength(3);
-        expect(subs5001[2].submittedText).toContain(`#${scheduledEvent.id}`);
-        expect(subs5001[2].submittedText).toContain('Tổng kết dự án');
-      });
-
-      // Cancel command
-      await page5001.evaluate((evId: number) => {
-        (window as unknown as { __simSend: (o: unknown) => void }).__simSend({
-          domId: 'dom-ev-s2-cancel',
-          mid: 'mid.$ev_s2_cancel',
-          senderShort: 'Hiệp',
-          senderFull: 'Nguyễn Hoàng Hiệp',
-          senderHref: 'https://www.facebook.com/nguyen.hoang.hiep',
-          text: `@Nick Phụ Bot /event cancel ${evId}`
-        });
-      }, scheduledEvent.id);
-
-      await vi.waitFor(() => {
-        const subs5001 = sim.getSubmissions('5001');
-        expect(subs5001).toHaveLength(4);
-        expect(subs5001[3].submittedText).toContain(`#${scheduledEvent.id}`);
-        expect(subs5001[3].submittedText).toContain('Đã hủy sự kiện');
-      });
-
-      const listAfterCancel = await appServer.fastify.inject({ method: 'GET', url: '/api/events' });
-      expect(
-        listAfterCancel
-          .json()
-          .events.some((e: { id: number }) => e.id === scheduledEvent.id)
-      ).toBe(false);
-
-      // --- Scenario 3: Dashboard POST /api/events with PNG targeting unmonitored 5003 + send-now ---
-      const createUnmonitoredRes = await appServer.fastify.inject({
+      const createRes = await fetch(`${app.dashboardUrl}/api/events`, {
         method: 'POST',
-        url: '/api/events',
-        payload: {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
           title: 'Thông báo nhóm ngoài',
           content: 'Mời tham gia buổi họp riêng nhóm 5003',
           creatorName: 'Trần Quản Lý',
@@ -587,53 +272,238 @@ describe('Event Bot E2E Integration', () => {
               base64Data: `data:image/png;base64,${MOCK_PNG.toString('base64')}`
             }
           ]
+        })
+      });
+      expect(createRes.status).toBe(201);
+      const createdEvent = (await createRes.json()).event as {
+        id: number;
+        attachments: Array<{ filePath: string }>;
+      };
+      expect(fs.existsSync(createdEvent.attachments[0].filePath)).toBe(true);
+
+      // 3. Simulate Render /tmp wipe -> disk attachment is completely gone
+      fs.rmSync(eventAttachmentsDir, { recursive: true, force: true });
+      expect(fs.existsSync(createdEvent.attachments[0].filePath)).toBe(false);
+
+      // 4. send-now re-materializes blob from SQLite/Turso and delivers via MQTT cleanly
+      const sendNowRes = await fetch(
+        `${app.dashboardUrl}/api/events/${createdEvent.id}/send-now`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}'
         }
-      });
-      expect(createUnmonitoredRes.statusCode).toBe(201);
-      const unmonitoredEvent = createUnmonitoredRes.json().event as { id: number };
+      );
+      expect(sendNowRes.status).toBe(200);
+      const sendNowJson = (await sendNowRes.json()) as {
+        ok: boolean;
+        result: { ok: boolean; sentCount: number; failedCount: number };
+      };
+      expect(sendNowJson.ok).toBe(true);
+      expect(sendNowJson.result).toMatchObject({ ok: true, sentCount: 1, failedCount: 0 });
 
-      const sendNowUnmonitoredRes = await appServer.fastify.inject({
-        method: 'POST',
-        url: `/api/events/${unmonitoredEvent.id}/send-now`
-      });
-      expect(sendNowUnmonitoredRes.statusCode).toBe(200);
-      expect(sendNowUnmonitoredRes.json().ok).toBe(true);
-      expect(sendNowUnmonitoredRes.json().result).toMatchObject({
-        ok: true,
-        sentCount: 1,
-        failedCount: 0
-      });
+      const sent5003 = mqtt.getSentMessages('5003');
+      expect(sent5003).toHaveLength(1);
+      expect(sent5003[0].body).toContain('Trần Quản Lý');
+      expect(sent5003[0].body).toContain('Mời tham gia buổi họp riêng nhóm 5003');
+      expect(sent5003[0].attachmentFiles).toHaveLength(1);
+      expect(sent5003[0].attachmentFiles[0].name).toBe('poster-5003.png');
+      expect(sent5003[0].attachmentFiles[0].bytes.equals(MOCK_PNG)).toBe(true);
+      expect(fs.existsSync(createdEvent.attachments[0].filePath)).toBe(true);
 
-      expect(sim.getVisitedThreads()).toContain('5003');
-      const subs5003 = sim.getSubmissions('5003');
-      expect(subs5003).toHaveLength(1);
-      expect(subs5003[0].submittedText).toContain('Trần Quản Lý');
-      expect(subs5003[0].submittedText).toContain('Mời tham gia buổi họp riêng nhóm 5003');
-      expect(subs5003[0].attachedFiles).toEqual(['poster-5003.png']);
-
-      // Temp tab for 5003 must be closed cleanly afterwards
-      expect(
-        sessionManager
-          .getContext()!
-          .pages()
-          .filter((p) => p.url().includes('/t/5003'))
-      ).toHaveLength(0);
-
-      const eventsAfter5003 = await appServer.fastify.inject({ method: 'GET', url: '/api/events' });
-      expect(
-        eventsAfter5003
-          .json()
-          .deliveries.some(
-            (d: { eventId: number; threadId: string; status: string }) =>
-              d.eventId === unmonitoredEvent.id && d.threadId === '5003' && d.status === 'SENT'
+      await vi.waitFor(() => {
+        expect(wsEvents.some((ev) => ev.type === 'events_updated')).toBe(true);
+        expect(
+          wsEvents.some(
+            (ev) =>
+              ev.type === 'event_delivery_logged' &&
+              ev.entry.eventId === createdEvent.id &&
+              ev.entry.threadId === '5003' &&
+              ev.entry.status === 'SENT'
           )
-      ).toBe(true);
+        ).toBe(true);
+      });
+
+      const delRes = await fetch(`${app.dashboardUrl}/api/events/${createdEvent.id}`, {
+        method: 'DELETE'
+      });
+      expect(delRes.status).toBe(200);
+      expect(fs.existsSync(path.join(eventAttachmentsDir, String(createdEvent.id)))).toBe(false);
+    } finally {
+      wsClient.terminate();
+      await app.shutdown();
+    }
+  });
+
+  it('executes @bot /event chat commands, botCommandsEnabled toggle, self-loop guard, and concurrent anti-unsend + event dispatch end-to-end via startApplication', async () => {
+    const tempRoot = createTempRoot('au-event-mqtt-e2e-');
+    const dataDir = path.join(tempRoot, 'app-data');
+    const mqtt = createFakeMqttHarness();
+
+    const app = await startApplication({
+      dataDir,
+      port: 0,
+      headlessOnly: true,
+      transport: mqtt.transport,
+      fbAppStateJson: createValidAppStateJson(),
+      minSendDelayMs: 0
+    });
+
+    const wsClient = new WebSocket(`${app.dashboardUrl.replace(/^http/, 'ws')}/ws`);
+    const wsEvents: WsServerEvent[] = [];
+    wsClient.on('message', (data) => {
+      wsEvents.push(JSON.parse(data.toString()) as WsServerEvent);
+    });
+
+    try {
+      await vi.waitFor(async () => {
+        const health = await (await fetch(`${app.dashboardUrl}/health`)).json();
+        expect(health.status).toBe('MONITORING');
+      });
+
+      await fetch(`${app.dashboardUrl}/api/groups/scan`, { method: 'POST' });
+      await fetch(`${app.dashboardUrl}/api/groups/5001`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ isMonitored: true })
+      });
+      await fetch(`${app.dashboardUrl}/api/groups/5002`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ isMonitored: true })
+      });
+      await fetch(`${app.dashboardUrl}/api/settings`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ eventInterGroupDelayMs: 1000 })
+      });
+
+      // --- Scenario 1: @Nick Phụ Bot /event --all now | Họp gấp 18h -> BOTH 5001 & 5002, NOT 5003 ---
+      mqtt.emitMessage({
+        threadId: '5001',
+        messageId: 'mid.$ev_s1',
+        senderId: '1000111222',
+        body: '@Nick Phụ Bot /event --all now | Họp gấp 18h',
+        attachments: []
+      });
+
+      await vi.waitFor(
+        () => {
+          const sent5001 = mqtt.getSentMessages('5001');
+          const sent5002 = mqtt.getSentMessages('5002');
+          expect(sent5001.length).toBeGreaterThanOrEqual(1);
+          expect(sent5002.length).toBeGreaterThanOrEqual(1);
+          expect(sent5001[0].body).toContain('Nguyễn Hoàng Hiệp');
+          expect(sent5001[0].body).toContain('Họp gấp 18h');
+          expect(sent5002[0].body).toContain('Nguyễn Hoàng Hiệp');
+          expect(sent5002[0].body).toContain('Họp gấp 18h');
+        },
+        { timeout: 10_000 }
+      );
+      expect(mqtt.getSentMessages('5003')).toHaveLength(0);
+
+      // Confirm zero self-trigger loop when bot's own UID emits /event syntax
+      mqtt.emitMessage({
+        threadId: '5001',
+        messageId: 'mid.$ev_self_loop_guard',
+        senderId: BOT_UID,
+        body: '@Nick Phụ Bot /event --all now | Tin tự gửi không được kích hoạt lại',
+        attachments: []
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(mqtt.getSentMessages('5001')).toHaveLength(1);
+      expect(mqtt.getSentMessages('5002')).toHaveLength(1);
+      const eventsAfterS1 = await (await fetch(`${app.dashboardUrl}/api/events`)).json();
+      expect(eventsAfterS1.events).toHaveLength(1);
+
+      // --- Per-group botCommandsEnabled toggle ---
+      await fetch(`${app.dashboardUrl}/api/groups/5002`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ botCommandsEnabled: false })
+      });
+      mqtt.emitMessage({
+        threadId: '5002',
+        messageId: 'mid.$ev_disabled_cmd',
+        senderId: '1000111222',
+        body: '@Nick Phụ Bot /event list',
+        attachments: []
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(mqtt.getSentMessages('5002')).toHaveLength(1);
+
+      await fetch(`${app.dashboardUrl}/api/groups/5002`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ botCommandsEnabled: true })
+      });
+
+      // --- Scenario 2: @Nick Phụ Bot /event 20:00 10/12/2027 | Tổng kết dự án -> reply #ID, list, cancel ---
+      mqtt.emitMessage({
+        threadId: '5001',
+        messageId: 'mid.$ev_s2_create',
+        senderId: '1000222333',
+        body: '@Nick Phụ Bot /event 20:00 10/12/2027 | Tổng kết dự án',
+        attachments: []
+      });
+
+      await vi.waitFor(() => {
+        const sent5001 = mqtt.getSentMessages('5001');
+        expect(sent5001).toHaveLength(2);
+        expect(sent5001[1].body).toMatch(/#\d+/);
+        expect(sent5001[1].body).toContain('Trần Minh Quân');
+        expect(sent5001[1].body).toContain('Tổng kết dự án');
+      });
+
+      const listAfterCreate = await (await fetch(`${app.dashboardUrl}/api/events`)).json();
+      const scheduledEvent = listAfterCreate.events.find(
+        (e: { content: string }) => e.content === 'Tổng kết dự án'
+      );
+      expect(scheduledEvent).toBeDefined();
+      expect(scheduledEvent.status).toBe('scheduled');
+
+      // Wait briefly beyond command cooldown (3s default -> or send from different sender / wait; wait: cooldown is per sender+thread 3000ms!)
+      // Use a second sender UID in 5001 for immediate list, then another sender or wait 3.1s for cancel, OR test cooldown with second user '1000333444'
+      mqtt.emitMessage({
+        threadId: '5001',
+        messageId: 'mid.$ev_s2_list',
+        senderId: '1000333444',
+        body: '@Nick Phụ Bot /event list',
+        attachments: []
+      });
+
+      await vi.waitFor(() => {
+        const sent5001 = mqtt.getSentMessages('5001');
+        expect(sent5001).toHaveLength(3);
+        expect(sent5001[2].body).toContain(`#${scheduledEvent.id}`);
+        expect(sent5001[2].body).toContain('Tổng kết dự án');
+      });
+
+      mqtt.emitMessage({
+        threadId: '5001',
+        messageId: 'mid.$ev_s2_cancel',
+        senderId: '1000555666',
+        body: `@Nick Phụ Bot /event cancel ${scheduledEvent.id}`,
+        attachments: []
+      });
+
+      await vi.waitFor(() => {
+        const sent5001 = mqtt.getSentMessages('5001');
+        expect(sent5001).toHaveLength(4);
+        expect(sent5001[3].body).toContain(`#${scheduledEvent.id}`);
+        expect(sent5001[3].body).toContain('Đã hủy sự kiện');
+      });
+
+      const listAfterCancel = await (await fetch(`${app.dashboardUrl}/api/events`)).json();
+      expect(
+        listAfterCancel.events.some((e: { id: number }) => e.id === scheduledEvent.id)
+      ).toBe(false);
 
       // --- Scenario 4: Concurrent Anti-Unsend + Event Broadcast on 5001 ---
-      const concurrentEventRes = await appServer.fastify.inject({
+      const concurrentEventRes = await fetch(`${app.dashboardUrl}/api/events`, {
         method: 'POST',
-        url: '/api/events',
-        payload: {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
           title: 'Lịch đồng thời',
           content: 'Phát thông báo giữa lúc thu hồi',
           creatorName: 'Nguyễn Hoàng Hiệp',
@@ -641,53 +511,53 @@ describe('Event Bot E2E Integration', () => {
           targetThreadIds: ['5001'],
           recurrence: 'once',
           eventAt: Date.now() + 86_400_000
-        }
+        })
       });
-      expect(concurrentEventRes.statusCode).toBe(201);
-      const concurrentEventId = concurrentEventRes.json().event.id as number;
+      expect(concurrentEventRes.status).toBe(201);
+      const concurrentEventId = (await concurrentEventRes.json()).event.id as number;
 
-      await page5001.evaluate(() => {
-        (window as unknown as { __simSend: (o: unknown) => void }).__simSend({
-          domId: 'dom-concurrent-unsend',
-          mid: 'mid.$concurrent_unsend',
-          senderShort: 'Hùng',
-          senderFull: 'Lê Văn Hùng',
-          text: 'Tin nhắn quan trọng cần giữ'
-        });
+      mqtt.emitMessage({
+        threadId: '5001',
+        messageId: 'mid.$concurrent_unsend',
+        senderId: '1000333444',
+        body: 'Tin nhắn quan trọng cần giữ',
+        attachments: []
       });
-      await vi.waitFor(() =>
-        expect(db.getCachedMessage('mid.$concurrent_unsend')?.textContent).toBe(
-          'Tin nhắn quan trọng cần giữ'
-        )
-      );
 
-      const subsBeforeConcurrent = sim.getSubmissions('5001').length;
+      await vi.waitFor(async () => {
+        const sendersRes = await (await fetch(`${app.dashboardUrl}/api/recent-senders`)).json();
+        expect(
+          sendersRes.senders.some((s: { senderName: string }) => s.senderName === 'Lê Văn Hùng')
+        ).toBe(true);
+      });
+
+      const countBefore = mqtt.getSentMessages('5001').length;
 
       const [concurrentSendRes] = await Promise.all([
-        appServer.fastify.inject({
+        fetch(`${app.dashboardUrl}/api/events/${concurrentEventId}/send-now`, {
           method: 'POST',
-          url: `/api/events/${concurrentEventId}/send-now`
+          headers: { 'content-type': 'application/json' },
+          body: '{}'
         }),
-        page5001.evaluate(() => {
-          (window as unknown as { __simUnsend: (...a: unknown[]) => void }).__simUnsend(
-            'dom-concurrent-unsend',
-            'Hùng',
-            false,
-            true
-          );
+        Promise.resolve().then(() => {
+          mqtt.emitUnsend({
+            threadId: '5001',
+            messageId: 'mid.$concurrent_unsend',
+            senderId: '1000333444'
+          });
         })
       ]);
-      expect(concurrentSendRes.statusCode).toBe(200);
-      expect(concurrentSendRes.json().ok).toBe(true);
+      expect(concurrentSendRes.status).toBe(200);
+      expect((await concurrentSendRes.json()).ok).toBe(true);
 
       await vi.waitFor(() => {
-        expect(sim.getSubmissions('5001')).toHaveLength(subsBeforeConcurrent + 2);
+        expect(mqtt.getSentMessages('5001')).toHaveLength(countBefore + 2);
       });
 
-      const twoNewTexts = sim
-        .getSubmissions('5001')
-        .slice(subsBeforeConcurrent)
-        .map((s) => s.submittedText);
+      const twoNewTexts = mqtt
+        .getSentMessages('5001')
+        .slice(countBefore)
+        .map((m) => m.body ?? '');
 
       const announcementMsg = twoNewTexts.find((t) => t.includes('Phát thông báo giữa lúc thu hồi'));
       const unsendMsg = twoNewTexts.find((t) =>
@@ -697,7 +567,6 @@ describe('Event Bot E2E Integration', () => {
       expect(announcementMsg).toBeDefined();
       expect(announcementMsg).toContain('Nguyễn Hoàng Hiệp');
       expect(announcementMsg).not.toContain('vừa thu hồi');
-
       expect(unsendMsg).toBe('[Lê Văn Hùng] vừa thu hồi: Tin nhắn quan trọng cần giữ');
 
       await vi.waitFor(() => {
@@ -708,14 +577,146 @@ describe('Event Bot E2E Integration', () => {
       });
     } finally {
       wsClient.terminate();
+      await app.shutdown();
+    }
+  }, 30_000);
+
+  it('delivers advance reminders and recurring daily events with Turso blob restoration after /tmp wipe', async () => {
+    const tempRoot = createTempRoot('au-event-recurring-');
+    const mediaCacheDir = path.join(tempRoot, 'media-cache');
+    const eventAttachmentsDir = path.join(tempRoot, 'event-attachments');
+    fs.mkdirSync(mediaCacheDir, { recursive: true });
+    fs.mkdirSync(eventAttachmentsDir, { recursive: true });
+
+    const db = await AppDatabase.open(':memory:');
+    const mqtt = createFakeMqttHarness();
+    const cacheCleaner = new CacheCleaner(db, mediaCacheDir);
+    const actionLock = new TabActionLock();
+    const downloader = new MediaDownloader({ mediaCacheDir });
+
+    let nowMs = Date.UTC(2027, 11, 10, 12, 40, 0, 0); // 19:40 UTC+7
+    const eventAt = Date.UTC(2027, 11, 10, 13, 0, 0, 0); // 20:00 UTC+7 (20m ahead)
+
+    let appServer: Awaited<ReturnType<typeof createAppServer>> | null = null;
+    const sessionManager = new SessionManager({
+      db,
+      transport: mqtt.transport,
+      onStatusChange: () => void appServer?.broadcastState()
+    });
+    const botEngine = new MqttBotEngine({
+      db,
+      sessionManager,
+      downloader,
+      actionLock,
+      cacheCleaner,
+      minSendDelayMs: 0,
+      onEvent: (ev) => appServer?.broadcast(ev)
+    });
+    botEngine.start();
+
+    const eventScheduler = new EventSchedulerService({
+      db,
+      getSessionStatus: () => sessionManager.getStatus(),
+      sender: botEngine,
+      eventAttachmentsDir,
+      nowFn: () => nowMs,
+      sleepFn: async () => undefined,
+      onEvent: (ev) => appServer?.broadcast(ev)
+    });
+
+    appServer = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery: {
+        scanGroups: async () => [],
+        addManualGroupUrl: async () => {
+          throw new Error('unused');
+        }
+      },
+      watcherPool: botEngine,
+      eventScheduler,
+      eventAttachmentsDir
+    });
+
+    try {
+      await sessionManager.connectWithAppState(createValidAppStateJson());
+      await db.upsertGroups([
+        {
+          threadId: '5001',
+          threadUrl: 'https://www.messenger.com/t/5001',
+          name: 'Nhóm Test 1',
+          avatarUrl: null,
+          isGroup: true
+        }
+      ]);
+      await db.setGroupMonitored('5001', true);
+
+      const createRes = await appServer.fastify.inject({
+        method: 'POST',
+        url: '/api/events',
+        payload: {
+          title: 'Báo cáo hằng ngày',
+          content: 'Gửi KPI cuối ngày',
+          creatorName: 'Nguyễn Hoàng Hiệp',
+          targetScope: 'all_monitored',
+          recurrence: 'daily',
+          eventAt,
+          remindBeforeMinutes: 15,
+          uploads: [
+            {
+              fileName: 'agenda.png',
+              base64Data: MOCK_PNG.toString('base64')
+            }
+          ]
+        }
+      });
+      expect(createRes.statusCode).toBe(201);
+      const created = createRes.json().event as ScheduledEvent;
+      expect(await db.getEventAttachmentBlobs(created.id)).toHaveLength(1);
+
+      // Wipe ephemeral attachment directory before scheduled tick runs
+      fs.rmSync(eventAttachmentsDir, { recursive: true, force: true });
+      expect(fs.existsSync(created.attachments[0].filePath)).toBe(false);
+
+      // 1. Advance reminder at T - 15m (19:45 UTC+7)
+      nowMs = eventAt - 15 * 60_000;
+      await eventScheduler.runTickNow();
+
+      expect(mqtt.getSentMessages('5001')).toHaveLength(1);
+      expect(mqtt.getSentMessages('5001')[0].body).toContain('NHẮC SỰ KIỆN TRƯỚC 15 PHÚT');
+      expect(mqtt.getSentMessages('5001')[0].body).toContain('Gửi KPI cuối ngày');
+
+      // 2. Main occurrence at T (20:00 UTC+7): restores blob to disk, sends with image, advances +1 day
+      nowMs = eventAt;
+      await eventScheduler.runTickNow();
+
+      const sent5001 = mqtt.getSentMessages('5001');
+      expect(sent5001).toHaveLength(2);
+      expect(sent5001[1].body).toContain('Gửi KPI cuối ngày');
+      expect(sent5001[1].attachmentFiles).toHaveLength(1);
+      expect(sent5001[1].attachmentFiles[0].name).toBe('agenda.png');
+      expect(sent5001[1].attachmentFiles[0].bytes.equals(MOCK_PNG)).toBe(true);
+      expect(fs.existsSync(created.attachments[0].filePath)).toBe(true);
+
+      const updated = (await db.getScheduledEvent(created.id))!;
+      expect(updated.enabled).toBe(true);
+      expect(updated.status).toBe('scheduled');
+      expect(updated.nextRunAt).toBe(eventAt + 24 * 60 * 60_000);
+      expect(updated.lastReminderForRunAt).toBeNull();
+
+      const deliveries = await db.listEventDeliveries();
+      expect(deliveries.some((d) => d.eventId === created.id && d.kind === 'reminder' && d.status === 'SENT')).toBe(true);
+      expect(deliveries.some((d) => d.eventId === created.id && d.kind === 'main' && d.status === 'SENT')).toBe(true);
+    } finally {
       eventScheduler.stop();
-      await watcherPool.stopAll();
+      cacheCleaner.stop();
+      await botEngine.stop();
       await sessionManager.stop();
       await appServer.close();
       db.close();
-      await new Promise<void>((resolve) => sim.server.close(() => resolve()));
     }
-  }, 60_000);
+  });
 
   it('converts UTC+7 datetime-local strings cleanly and renders EventsView & LogsSettingsView controls', () => {
     const targetUtcMs = Date.UTC(2027, 11, 10, 13, 0, 0, 0); // 20:00 10/12/2027 UTC+7
@@ -807,6 +808,8 @@ describe('Event Bot E2E Integration', () => {
     expect(eventsMarkup).toContain('Lặp định kỳ');
     expect(eventsMarkup).toContain('Gửi thông báo ngay lập tức');
     expect(eventsMarkup).toContain('@Nick Phụ Bot /event 20:00 10/12 | Nội dung');
+    expect(eventsMarkup).toContain('Tối đa 3 tệp');
+    expect(eventsMarkup).toContain('SQLite Cloud');
     expect(eventsMarkup).toContain('Tổng kết tuần');
     expect(eventsMarkup).toContain('Nguyễn Hoàng Hiệp');
     expect(eventsMarkup).toContain('Chờ gửi');
@@ -818,7 +821,7 @@ describe('Event Bot E2E Integration', () => {
       listeningEnabled: true,
       resendTemplate: '[{{sender}}] vừa thu hồi: {{content}}',
       cacheTtlHours: 24,
-      maxCacheSizeMb: 2048,
+      maxCacheSizeMb: 80,
       botName: 'Nick Phụ Bot',
       botSenderKey: '100099001122',
       adminPassword: '',

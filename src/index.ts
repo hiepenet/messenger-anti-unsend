@@ -7,11 +7,12 @@ import { EventSchedulerService } from './core/event-scheduler.js';
 import { RotatingFileLogger } from './core/logger.js';
 import { TabActionLock } from './core/tab-action-lock.js';
 import { WindowsShell } from './desktop/windows-shell.js';
-import { ComposerAutomator } from './messenger/composer-automator.js';
 import { GroupDiscoveryService } from './messenger/group-discovery.js';
-import { GroupWatcherPool } from './messenger/group-watcher-pool.js';
-import { MediaHarvester } from './messenger/media-harvester.js';
+import { MediaDownloader } from './messenger/media-downloader.js';
+import { MqttBotEngine } from './messenger/mqtt-bot-engine.js';
+import type { MessengerTransport } from './messenger/mqtt-types.js';
 import { SessionManager } from './messenger/session-manager.js';
+import { Ws3FcaTransport } from './messenger/ws3-transport.js';
 import { createAppServer } from './server/app-server.js';
 import { CacheCleaner } from './storage/cache-cleaner.js';
 import { AppDatabase } from './storage/database.js';
@@ -19,10 +20,17 @@ import { AppDatabase } from './storage/database.js';
 export interface StartApplicationOptions {
   projectRoot?: string;
   dataDir?: string;
+  databaseUrl?: string;
+  databaseAuthToken?: string;
+  adminPassword?: string;
+  fbAppStateJson?: string;
   port?: number;
   host?: string;
   headlessOnly?: boolean;
   autoResumeSession?: boolean;
+  transport?: MessengerTransport;
+  minSendDelayMs?: number;
+  env?: NodeJS.ProcessEnv;
   shell?: Pick<WindowsShell, 'openDashboardWindow' | 'startSystemTray' | 'setRunOnWindowsStartup'>;
 }
 
@@ -33,6 +41,19 @@ export interface RunningApplication {
   shutdown(): Promise<void>;
 }
 
+function parseValidEnvPort(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
+    return parsed;
+  }
+  return undefined;
+}
+
 export async function startApplication(
   options: StartApplicationOptions = {}
 ): Promise<RunningApplication> {
@@ -41,173 +62,222 @@ export async function startApplication(
     ? path.resolve(currentDir, '..')
     : path.resolve(currentDir, '../..');
 
+  const env = options.env ?? process.env;
+  const isRender = (env.RENDER ?? '').trim().toLowerCase() === 'true';
   const projectRoot = options.projectRoot ?? defaultProjectRoot;
-  const dataDir = options.dataDir ?? path.join(projectRoot, 'data');
-  const dbPath = path.join(dataDir, 'app.db');
-  const profileDir = path.join(dataDir, 'browser-profile');
+  const dataDir =
+    options.dataDir ??
+    (env.DATA_DIR?.trim() ||
+      (isRender ? '/tmp/messenger-anti-unsend' : path.join(projectRoot, 'data')));
+  const dbTarget =
+    options.databaseUrl ?? (env.TURSO_DATABASE_URL?.trim() || path.join(dataDir, 'app.db'));
+  const dbAuthToken =
+    options.databaseAuthToken?.trim() || env.TURSO_AUTH_TOKEN?.trim() || undefined;
+
   const mediaCacheDir = path.join(dataDir, 'media-cache');
   const eventAttachmentsDir = path.join(dataDir, 'event-attachments');
   const launcherPath = path.join(projectRoot, 'scripts', 'start-windows.bat');
   const staticUiDir = path.join(projectRoot, 'dist', 'ui');
+  const headlessOnly = options.headlessOnly ?? (isRender || process.platform !== 'win32');
 
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(mediaCacheDir, { recursive: true });
   fs.mkdirSync(eventAttachmentsDir, { recursive: true });
 
   const logger = new RotatingFileLogger(path.join(dataDir, 'logs', 'app.log'));
-  logger.info('Starting Messenger Anti-Unsend', { dataDir, headlessOnly: Boolean(options.headlessOnly) });
+  logger.info('Starting Messenger Anti-Unsend', { dataDir, headlessOnly, isRender });
 
-  const db = new AppDatabase(dbPath);
-  const cacheCleaner = new CacheCleaner(db, mediaCacheDir);
-  cacheCleaner.start();
+  const db = await AppDatabase.open(
+    dbAuthToken ? { url: dbTarget, authToken: dbAuthToken } : dbTarget
+  );
 
-  const actionLock = new TabActionLock();
-  const harvester = new MediaHarvester(mediaCacheDir, actionLock);
-  const composer = new ComposerAutomator(actionLock, 1000);
-  const groupDiscovery = new GroupDiscoveryService(db, logger);
-
+  const cacheCleaner = new CacheCleaner(db, mediaCacheDir, { logger });
+  let botEngine: MqttBotEngine | null = null;
+  let sessionManager: SessionManager | null = null;
   let serverHandle: Awaited<ReturnType<typeof createAppServer>> | null = null;
 
-  const sessionManager = new SessionManager(
-    profileDir,
-    db,
-    () => {
-      void serverHandle?.broadcastState();
-    },
-    logger
-  );
-
-  const watcherPool = new GroupWatcherPool({
-    db,
-    sessionManager,
-    harvester,
-    composer,
-    logger,
-    onEvent: (event) => {
-      serverHandle?.broadcast(event);
+  try {
+    const envAdminPassword = (options.adminPassword ?? env.ADMIN_PASSWORD ?? '').trim();
+    if (envAdminPassword.length > 0 && db.getSettings().adminPassword.trim().length === 0) {
+      await db.updateSettings({ adminPassword: envAdminPassword });
     }
-  });
 
-  const eventScheduler = new EventSchedulerService({
-    db,
-    getSessionStatus: () => sessionManager.getStatus(),
-    sender: watcherPool,
-    eventAttachmentsDir,
-    logger,
-    onEvent: (event) => {
-      serverHandle?.broadcast(event);
-    }
-  });
+    const envAppState = (options.fbAppStateJson ?? env.FB_APPSTATE_JSON ?? '').trim() || undefined;
+    const settings = db.getSettings();
+    const port = options.port ?? parseValidEnvPort(env.PORT) ?? settings.port;
+    const host =
+      options.host ??
+      (isRender || Boolean(env.PORT?.trim()) || settings.adminPassword.trim().length > 0
+        ? '0.0.0.0'
+        : '127.0.0.1');
 
-  const commandRouter = new BotCommandRouter({
-    db,
-    logger,
-    handlers: [createEventCommandHandler(eventScheduler)]
-  });
+    cacheCleaner.start();
 
-  watcherPool.setIncomingChatMessageHandler((msg) =>
-    commandRouter.handleIncomingMessage(msg)
-  );
+    const actionLock = new TabActionLock();
+    const transport = options.transport ?? new Ws3FcaTransport();
+    const downloader = new MediaDownloader({ mediaCacheDir, logger });
+    const groupDiscovery = new GroupDiscoveryService(db, logger);
 
-  const shell = options.shell ?? new WindowsShell();
-
-  serverHandle = await createAppServer({
-    db,
-    cacheCleaner,
-    sessionManager,
-    groupDiscovery,
-    watcherPool,
-    eventScheduler,
-    eventAttachmentsDir,
-    staticDir: fs.existsSync(path.join(staticUiDir, 'index.html')) ? staticUiDir : undefined,
-    onRunOnStartupChange: async (enabled) => {
-      await shell.setRunOnWindowsStartup(enabled, launcherPath);
-    }
-  });
-
-  const settings = db.getSettings();
-  const port = options.port ?? settings.port;
-  const host =
-    options.host ?? (settings.adminPassword.trim().length > 0 ? '0.0.0.0' : '127.0.0.1');
-
-  const listenAddress = await serverHandle.listen(port, host);
-  logger.info('Dashboard server listening', { listenAddress, host });
-  eventScheduler.start();
-  const boundAddress = serverHandle.fastify.server.address();
-  const actualPort =
-    typeof boundAddress === 'object' && boundAddress !== null ? boundAddress.port : port;
-  const dashboardUrl = `http://127.0.0.1:${actualPort}`;
-
-  const shouldAutoResume =
-    options.autoResumeSession ??
-    (fs.existsSync(profileDir) && fs.readdirSync(profileDir).length > 0);
-
-  if (shouldAutoResume) {
-    void (async () => {
-      try {
-        const ok = await sessionManager.startHeadlessSession();
-        if (ok) {
-          await watcherPool.syncTabs();
-          await serverHandle?.broadcastState();
-          void eventScheduler.runTickNow().catch(() => {});
-        }
-      } catch (err) {
-        logger.error('Auto-resume headless session failed', err);
-        await serverHandle?.broadcastState();
-      }
-    })();
-  }
-
-  let trayHandle: { stop(): void } | null = null;
-  let shuttingDown = false;
-
-  const shutdown = async (): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-
-    trayHandle?.stop();
-    eventScheduler.stop();
-    cacheCleaner.stop();
-    await watcherPool.stopAll();
-    await sessionManager.stop();
-    await serverHandle?.close();
-    db.close();
-    logger.info('Messenger Anti-Unsend shut down cleanly');
-  };
-
-  if (!options.headlessOnly) {
-    trayHandle = shell.startSystemTray({
-      onOpenDashboard: () => {
-        shell.openDashboardWindow(dashboardUrl);
-      },
-      onTogglePause: () => {
-        const current = db.getSettings().listeningEnabled;
-        const next = !current;
-        db.updateSettings({ listeningEnabled: next });
-        if (next) {
-          sessionManager.resumeMonitoring();
-          void watcherPool.syncTabs();
-        } else {
-          sessionManager.pauseMonitoring();
-        }
+    sessionManager = new SessionManager({
+      db,
+      transport,
+      envAppState,
+      onStatusChange: () => {
         void serverHandle?.broadcastState();
       },
-      onQuit: () => {
-        void shutdown().finally(() => {
-          process.exit(0);
-        });
+      logger
+    });
+
+    botEngine = new MqttBotEngine({
+      db,
+      sessionManager,
+      downloader,
+      actionLock,
+      cacheCleaner,
+      logger,
+      minSendDelayMs: options.minSendDelayMs,
+      onEvent: (event) => {
+        serverHandle?.broadcast(event);
+      }
+    });
+    botEngine.start();
+
+    const eventScheduler = new EventSchedulerService({
+      db,
+      getSessionStatus: () => sessionManager!.getStatus(),
+      sender: botEngine,
+      eventAttachmentsDir,
+      logger,
+      onEvent: (event) => {
+        serverHandle?.broadcast(event);
       }
     });
 
-    shell.openDashboardWindow(dashboardUrl);
-  }
+    const commandRouter = new BotCommandRouter({
+      db,
+      logger,
+      handlers: [createEventCommandHandler(eventScheduler)]
+    });
 
-  return {
-    dashboardUrl,
-    listenAddress,
-    boundHost: host,
-    shutdown
-  };
+    botEngine.setIncomingChatMessageHandler(async (msg) => {
+      await commandRouter.handleIncomingMessage(msg);
+    });
+
+    const shell = options.shell ?? new WindowsShell();
+
+    serverHandle = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool: botEngine,
+      eventScheduler,
+      eventAttachmentsDir,
+      staticDir: fs.existsSync(path.join(staticUiDir, 'index.html')) ? staticUiDir : undefined,
+      onRunOnStartupChange: async (enabled) => {
+        await shell.setRunOnWindowsStartup(enabled, launcherPath);
+      }
+    });
+
+    const listenAddress = await serverHandle.listen(port, host);
+    logger.info('Dashboard server listening', {
+      listenAddress,
+      host,
+      storageMode: db.getStorageMode()
+    });
+    eventScheduler.start();
+    const boundAddress = serverHandle.fastify.server.address();
+    const actualPort =
+      typeof boundAddress === 'object' && boundAddress !== null ? boundAddress.port : port;
+    const dashboardUrl = `http://127.0.0.1:${actualPort}`;
+
+    let trayHandle: { stop(): void } | null = null;
+    let shuttingDown = false;
+    let autoResumePromise: Promise<void> | null = null;
+
+    const shouldAutoResume =
+      options.autoResumeSession ?? sessionManager.hasConfiguredAppState();
+
+    if (shouldAutoResume) {
+      autoResumePromise = (async () => {
+        try {
+          const ok = await sessionManager!.startHeadlessSession();
+          if (ok && !shuttingDown) {
+            await botEngine!.syncTabs();
+            await serverHandle?.broadcastState();
+            void eventScheduler.runTickNow().catch(() => {});
+          }
+        } catch (err) {
+          logger.error('Auto-resume headless session failed', err);
+          if (!shuttingDown) {
+            await serverHandle?.broadcastState().catch(() => {});
+          }
+        }
+      })();
+    }
+
+    const shutdown = async (): Promise<void> => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+
+      trayHandle?.stop();
+      eventScheduler.stop();
+      cacheCleaner.stop();
+      await botEngine!.stop();
+      await sessionManager!.stop();
+      if (autoResumePromise) {
+        await autoResumePromise.catch(() => {});
+      }
+      await serverHandle?.close();
+      db.close();
+      logger.info('Messenger Anti-Unsend shut down cleanly');
+    };
+
+    if (!headlessOnly) {
+      trayHandle = shell.startSystemTray({
+        onOpenDashboard: () => {
+          shell.openDashboardWindow(dashboardUrl);
+        },
+        onTogglePause: () => {
+          void (async () => {
+            const current = db.getSettings().listeningEnabled;
+            const next = !current;
+            await db.updateSettings({ listeningEnabled: next });
+            if (next) {
+              await sessionManager!.resumeMonitoring();
+            } else {
+              await sessionManager!.pauseMonitoring();
+            }
+            await botEngine!.syncTabs();
+            await serverHandle?.broadcastState();
+          })().catch((err) => {
+            logger.error('Failed to toggle monitoring from system tray', err);
+          });
+        },
+        onQuit: () => {
+          void shutdown().finally(() => {
+            process.exit(0);
+          });
+        }
+      });
+
+      shell.openDashboardWindow(dashboardUrl);
+    }
+
+    return {
+      dashboardUrl,
+      listenAddress,
+      boundHost: host,
+      shutdown
+    };
+  } catch (err) {
+    cacheCleaner.stop();
+    await botEngine?.stop().catch(() => {});
+    await sessionManager?.stop().catch(() => {});
+    await serverHandle?.close().catch(() => {});
+    db.close();
+    throw err;
+  }
 }
 
 function parseCliArgs(argv: string[]): { headlessOnly: boolean; port?: number } {

@@ -2,12 +2,26 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
   WindowsShell,
   buildStartupRegistryArgs,
   findAppBrowserExecutable,
 } from '../../src/desktop/windows-shell.js';
+
+async function removeDirSafe(dirPath: string): Promise<void> {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    v8.setFlagsFromString('--expose_gc');
+    const gc = vm.runInNewContext('gc') as () => void;
+    gc();
+    await new Promise((r) => setTimeout(r, 40));
+    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
 
 describe('findAppBrowserExecutable', () => {
   it('selects the first existing executable from standard Windows Edge/Chrome paths', () => {
@@ -245,8 +259,34 @@ describe('scripts/start-windows.bat', () => {
   });
 });
 
+describe('render.yaml', () => {
+  it('defines a free Node 22 Render web blueprint with /health and required envVars', () => {
+    const blueprintPath = path.resolve(process.cwd(), 'render.yaml');
+    expect(fs.existsSync(blueprintPath)).toBe(true);
+
+    const content = fs.readFileSync(blueprintPath, 'utf8');
+    expect(content).toContain('type: web');
+    expect(content).toContain('name: messenger-anti-unsend');
+    expect(content).toContain('runtime: node');
+    expect(content).toContain('plan: free');
+    expect(content).toContain('buildCommand: npm ci && npm run build');
+    expect(content).toContain('startCommand: npm start');
+    expect(content).toContain('healthCheckPath: /health');
+    for (const key of [
+      'NODE_ENV',
+      'NODE_VERSION',
+      'TURSO_DATABASE_URL',
+      'TURSO_AUTH_TOKEN',
+      'ADMIN_PASSWORD',
+      'FB_APPSTATE_JSON'
+    ]) {
+      expect(content).toContain(`key: ${key}`);
+    }
+  });
+});
+
 describe('startApplication bootstrapper (src/index.ts)', () => {
-  it('wires database, server, tray, and shutdown cleanly in headless-only and desktop modes', async () => {
+  it('wires database, server, tray, /health, async tray toggle, and shutdown cleanly in desktop mode', async () => {
     const os = await import('node:os');
     const { startApplication } = await import('../../src/index.js');
 
@@ -286,12 +326,34 @@ describe('startApplication bootstrapper (src/index.ts)', () => {
       trayCallbacks!.onOpenDashboard();
       expect(openedUrls).toHaveLength(2);
 
+      const healthRes = await fetch(`${app.dashboardUrl}/health`);
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toMatchObject({
+        ok: true,
+        status: 'STOPPED',
+        storageMode: 'local',
+        uptimeSec: expect.any(Number)
+      });
+
       const res = await fetch(`${app.dashboardUrl}/api/overview`);
       expect(res.status).toBe(200);
+      expect((await res.json()).storageMode).toBe('local');
+
+      trayCallbacks!.onTogglePause();
+      await vi.waitFor(async () => {
+        const ov = await (await fetch(`${app.dashboardUrl}/api/overview`)).json();
+        expect(ov.listeningEnabled).toBe(false);
+      });
+
+      trayCallbacks!.onTogglePause();
+      await vi.waitFor(async () => {
+        const ov = await (await fetch(`${app.dashboardUrl}/api/overview`)).json();
+        expect(ov.listeningEnabled).toBe(true);
+      });
     } finally {
       await app.shutdown();
       expect(trayStopped).toBe(true);
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      await removeDirSafe(tmpRoot);
     }
   });
 
@@ -308,10 +370,190 @@ describe('startApplication bootstrapper (src/index.ts)', () => {
     });
 
     try {
-      expect((app as unknown as { boundHost?: string }).boundHost).toBe('127.0.0.1');
+      expect(app.boundHost).toBe('127.0.0.1');
     } finally {
       await app.shutdown();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      await removeDirSafe(tmpRoot);
+    }
+  });
+
+  it('respects Render env precedence (RENDER=true, ADMIN_PASSWORD, PORT=0, DATA_DIR), skips desktop shell, and preserves existing DB password', async () => {
+    const os = await import('node:os');
+    const { startApplication } = await import('../../src/index.js');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'au-render-env-'));
+    const renderDataDir = path.join(tmpRoot, 'render-data');
+    const customDbPath = path.join(tmpRoot, 'custom-turso-local.db');
+    const openWindowSpy = vi.fn();
+    const startTraySpy = vi.fn();
+    const fakeShell = {
+      openDashboardWindow: openWindowSpy,
+      startSystemTray: startTraySpy,
+      setRunOnWindowsStartup: vi.fn().mockResolvedValue(undefined)
+    };
+
+    const app1 = await startApplication({
+      env: {
+        RENDER: 'true',
+        DATA_DIR: renderDataDir,
+        TURSO_DATABASE_URL: `file:${customDbPath}`,
+        ADMIN_PASSWORD: 'render-secret-password',
+        PORT: '0'
+      },
+      autoResumeSession: false,
+      shell: fakeShell as never
+    });
+
+    try {
+      expect(app1.boundHost).toBe('0.0.0.0');
+      expect(openWindowSpy).not.toHaveBeenCalled();
+      expect(startTraySpy).not.toHaveBeenCalled();
+      expect(fs.existsSync(renderDataDir)).toBe(true);
+      expect(fs.existsSync(customDbPath)).toBe(true);
+
+      const healthRes = await fetch(`${app1.dashboardUrl}/health`, {
+        headers: { origin: 'https://cron-job.org' }
+      });
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toMatchObject({
+        ok: true,
+        status: 'STOPPED',
+        storageMode: 'local'
+      });
+
+      const settingsRes = await fetch(`${app1.dashboardUrl}/api/settings`);
+      expect(settingsRes.status).toBe(200);
+      const settingsJson = await settingsRes.json();
+      expect(settingsJson.hasAdminPassword).toBe(true);
+      expect(settingsJson.settings.adminPassword).toBe('');
+
+      const badAuth = await fetch(`${app1.dashboardUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://my-app.onrender.com'
+        },
+        body: JSON.stringify({ password: 'wrong-password' })
+      });
+      expect(badAuth.status).toBe(401);
+
+      const unauthRemoteOverview = await fetch(`${app1.dashboardUrl}/api/overview`, {
+        headers: { origin: 'https://my-app.onrender.com' }
+      });
+      expect(unauthRemoteOverview.status).toBe(401);
+
+      const goodAuth = await fetch(`${app1.dashboardUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://my-app.onrender.com'
+        },
+        body: JSON.stringify({ password: 'render-secret-password' })
+      });
+      expect(goodAuth.status).toBe(200);
+    } finally {
+      await app1.shutdown();
+    }
+
+    // Second boot with a different ADMIN_PASSWORD must NOT overwrite the persisted DB password
+    const app2 = await startApplication({
+      env: {
+        RENDER: 'true',
+        DATA_DIR: renderDataDir,
+        TURSO_DATABASE_URL: `file:${customDbPath}`,
+        ADMIN_PASSWORD: 'different-env-password',
+        PORT: '0'
+      },
+      autoResumeSession: false,
+      shell: fakeShell as never
+    });
+
+    try {
+      const verifyOld = await fetch(`${app2.dashboardUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://my-app.onrender.com'
+        },
+        body: JSON.stringify({ password: 'render-secret-password' })
+      });
+      expect(verifyOld.status).toBe(200);
+
+      const verifyNew = await fetch(`${app2.dashboardUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://my-app.onrender.com'
+        },
+        body: JSON.stringify({ password: 'different-env-password' })
+      });
+      expect(verifyNew.status).toBe(401);
+    } finally {
+      await app2.shutdown();
+      await removeDirSafe(tmpRoot);
+    }
+  });
+
+  it('auto-resumes MQTT cleanly from base64 FB_APPSTATE_JSON with injected MessengerTransport', async () => {
+    const os = await import('node:os');
+    const { startApplication } = await import('../../src/index.js');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'au-env-mqtt-'));
+    const secretXs = 'xs_render_env_secret_12345';
+    const rawCookieEditor = JSON.stringify([
+      { name: 'c_user', value: '1000888777666' },
+      { name: 'xs', value: secretXs }
+    ]);
+    const b64AppState = Buffer.from(rawCookieEditor, 'utf8').toString('base64');
+
+    const disconnectSpy = vi.fn(async () => undefined);
+    const fakeClient = {
+      getCurrentUserId: () => '1000888777666',
+      getUserInfo: async (ids: string[]) =>
+        Object.fromEntries(ids.map((id) => [id, { name: id === '1000888777666' ? 'Render Bot MQTT' : `User ${id}` }])),
+      getThreadList: async () => [],
+      sendMessage: async () => ({ messageId: 'mid.1' }),
+      getAppState: () => [
+        { key: 'c_user', value: '1000888777666', domain: '.facebook.com', path: '/' },
+        { key: 'xs', value: secretXs, domain: '.facebook.com', path: '/' }
+      ],
+      listen: () => () => undefined,
+      disconnect: disconnectSpy
+    };
+    const connectSpy = vi.fn(async () => fakeClient);
+
+    const app = await startApplication({
+      dataDir: path.join(tmpRoot, 'data'),
+      env: {
+        RENDER: 'true',
+        PORT: '0',
+        FB_APPSTATE_JSON: b64AppState
+      },
+      transport: { connect: connectSpy },
+      minSendDelayMs: 0
+    });
+
+    try {
+      await vi.waitFor(async () => {
+        const health = await (await fetch(`${app.dashboardUrl}/health`)).json();
+        expect(health.status).toBe('MONITORING');
+      });
+
+      expect(connectSpy).toHaveBeenCalledTimes(1);
+
+      const overviewRes = await fetch(`${app.dashboardUrl}/api/overview`);
+      const overview = await overviewRes.json();
+      expect(overview).toMatchObject({
+        status: 'MONITORING',
+        botName: 'Render Bot MQTT',
+        botSenderKey: '1000888777666',
+        hasAppState: true
+      });
+      expect(JSON.stringify(overview)).not.toContain(secretXs);
+    } finally {
+      await app.shutdown();
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      await removeDirSafe(tmpRoot);
     }
   });
 });
