@@ -20,23 +20,25 @@ import type { CacheCleaner } from '../storage/cache-cleaner.js';
 import type { AppDatabase } from '../storage/database.js';
 import { computeNextRunAtUtc7 } from '../core/event-formatter.js';
 import { isLikelyProfileUrlOrUid, normalizeSenderKey } from '../core/ignore-filter.js';
-import { MAX_ATTACHMENT_BYTES } from '../messenger/media-harvester.js';
+import type { MessengerApiClient } from '../messenger/mqtt-types.js';
 import { isAuthorizedRequest, isLoopbackAddress } from './auth-middleware.js';
 
 export interface SessionController {
   getStatus(): RuntimeStatus;
-  getContext(): import('playwright').BrowserContext | null;
-  openLoginWindow(): Promise<void>;
+  getClient(): MessengerApiClient | null;
+  hasConfiguredAppState(): boolean;
+  connectWithAppState(rawAppState: string): Promise<boolean>;
+  clearAppStateAndStop(): Promise<void>;
   startHeadlessSession(): Promise<boolean>;
-  pauseMonitoring(): void;
-  resumeMonitoring(): void;
+  pauseMonitoring(): Promise<void> | void;
+  resumeMonitoring(): Promise<void> | void;
   resolveProfileSenderKey?(rawInput: string): Promise<string | null>;
 }
 
 export interface GroupDiscoveryController {
-  scanGroups(context: import('playwright').BrowserContext): Promise<GroupRecord[]>;
-  addManualGroupUrl(rawUrl: string, customName?: string): GroupRecord;
-  getLastScanSummary?(): { discoveredCount: number; groupCount: number; pageUrl: string };
+  scanGroups(client: MessengerApiClient): Promise<GroupRecord[]>;
+  addManualGroupUrl(rawUrl: string, customName?: string): Promise<GroupRecord>;
+  getLastScanSummary?(): { discoveredCount: number; groupCount: number };
 }
 
 export interface WatcherPoolController {
@@ -66,14 +68,21 @@ export interface AppServerDeps {
 }
 
 const WS_OPEN_STATE = 1;
-const EVENT_BODY_LIMIT_BYTES = 40 * 1024 * 1024;
-const MAX_EVENT_ATTACHMENTS = 5;
+const EVENT_BODY_LIMIT_BYTES = 8 * 1024 * 1024;
+const MAX_EVENT_ATTACHMENTS = 3;
+const MAX_EVENT_ATTACHMENT_BYTES = 2 * 1024 * 1024;
+const MAX_EVENT_TOTAL_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const VALID_EVENT_SCOPES = new Set<EventTargetScope>(['all_monitored', 'specific']);
 const VALID_EVENT_RECURRENCES = new Set<EventRecurrence>(['once', 'daily', 'weekly', 'monthly']);
 
 interface DecodedEventUpload {
   safeBaseName: string;
   buffer: Buffer;
+}
+
+interface EventBlobRecord {
+  fileName: string;
+  data: Buffer;
 }
 
 class RequestValidationError extends Error {
@@ -218,7 +227,11 @@ function sanitizeUploadFileName(rawName: string, index: number): string {
   return sanitized;
 }
 
-function decodeAndValidateUploads(rawUploads: unknown, existingKeptCount = 0): DecodedEventUpload[] {
+function decodeAndValidateUploads(
+  rawUploads: unknown,
+  existingKeptCount = 0,
+  existingKeptBytes = 0
+): DecodedEventUpload[] {
   if (rawUploads === undefined) {
     return [];
   }
@@ -232,6 +245,7 @@ function decodeAndValidateUploads(rawUploads: unknown, existingKeptCount = 0): D
     throw new RequestValidationError(`Chỉ được đính kèm tối đa ${MAX_EVENT_ATTACHMENTS} tệp`);
   }
 
+  let cumulativeBytes = existingKeptBytes;
   return rawUploads.map((item, idx) => {
     if (!item || typeof item !== 'object') {
       throw new RequestValidationError('Thông tin tệp đính kèm không hợp lệ');
@@ -257,8 +271,14 @@ function decodeAndValidateUploads(rawUploads: unknown, existingKeptCount = 0): D
     }
 
     const buffer = Buffer.from(compact, 'base64');
-    if (buffer.byteLength > MAX_ATTACHMENT_BYTES) {
-      throw new RequestValidationError('Tệp đính kèm vượt quá giới hạn tối đa 25 MB');
+    if (buffer.byteLength > MAX_EVENT_ATTACHMENT_BYTES) {
+      throw new RequestValidationError('Tệp đính kèm vượt quá giới hạn tối đa 2 MB mỗi tệp');
+    }
+    cumulativeBytes += buffer.byteLength;
+    if (cumulativeBytes > MAX_EVENT_TOTAL_ATTACHMENT_BYTES) {
+      throw new RequestValidationError(
+        'Tổng dung lượng tệp đính kèm của sự kiện vượt quá giới hạn tối đa 4 MB'
+      );
     }
 
     return {
@@ -299,9 +319,9 @@ function writeEventUploadsToDisk(
   eventId: number,
   uploads: DecodedEventUpload[],
   reservedNames: string[] = []
-): EventAttachment[] {
+): { attachments: EventAttachment[]; blobs: EventBlobRecord[] } {
   if (uploads.length === 0) {
-    return [];
+    return { attachments: [], blobs: [] };
   }
 
   const resolvedBase = path.resolve(eventAttachmentsDir);
@@ -314,6 +334,7 @@ function writeEventUploadsToDisk(
   const usedNames = new Set(reservedNames);
   const writtenPaths: string[] = [];
   const attachments: EventAttachment[] = [];
+  const blobs: EventBlobRecord[] = [];
 
   try {
     for (const upload of uploads) {
@@ -329,8 +350,12 @@ function writeEventUploadsToDisk(
         originalName: finalName,
         fileSize: upload.buffer.byteLength
       });
+      blobs.push({
+        fileName: path.basename(targetPath),
+        data: upload.buffer
+      });
     }
-    return attachments;
+    return { attachments, blobs };
   } catch (err) {
     for (const p of writtenPaths) {
       try {
@@ -341,6 +366,50 @@ function writeEventUploadsToDisk(
     }
     throw err;
   }
+}
+
+async function resolveKeptEventBlobs(
+  db: AppDatabase,
+  eventId: number,
+  keptAttachments: EventAttachment[]
+): Promise<{ blobs: EventBlobRecord[]; totalBytes: number }> {
+  if (keptAttachments.length === 0) {
+    return { blobs: [], totalBytes: 0 };
+  }
+
+  let dbBlobs: EventBlobRecord[] | null = null;
+  const blobs: EventBlobRecord[] = [];
+  let totalBytes = 0;
+
+  for (const att of keptAttachments) {
+    const nativeBase = path.basename(att.filePath);
+    const winBase = path.win32.basename(att.filePath);
+    let buffer: Buffer | null = null;
+
+    try {
+      buffer = fs.readFileSync(att.filePath);
+    } catch {
+      if (dbBlobs === null) {
+        dbBlobs = await db.getEventAttachmentBlobs(eventId);
+      }
+      const matched =
+        dbBlobs.find((b) => b.fileName === nativeBase || b.fileName === winBase) ??
+        dbBlobs.find((b) => b.fileName === att.originalName);
+      if (matched) {
+        buffer = matched.data;
+      }
+    }
+
+    if (buffer) {
+      const fileName = nativeBase || winBase || att.originalName || 'attachment.bin';
+      blobs.push({ fileName, data: buffer });
+      totalBytes += buffer.byteLength;
+    } else {
+      totalBytes += Math.max(0, att.fileSize);
+    }
+  }
+
+  return { blobs, totalBytes };
 }
 
 function removeEventAttachmentFiles(
@@ -432,17 +501,21 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     });
   }
 
-  function broadcastEventsUpdated(): void {
+  async function broadcastEventsUpdated(): Promise<void> {
     broadcast({
       type: 'events_updated',
-      events: deps.db.listScheduledEvents()
+      events: await deps.db.listScheduledEvents()
     });
   }
 
-  // Auth guard for protected /api/* routes (all except POST /api/auth/verify) and /ws
+  // Auth guard for protected /api/* routes (except POST /api/auth/verify) and /ws; /health and static assets are public
   fastify.addHook('onRequest', async (request, reply) => {
     const rawUrl = request.raw.url ?? request.url;
     const pathname = rawUrl.split('?')[0] ?? '';
+
+    if (pathname === '/health') {
+      return;
+    }
 
     const isProtectedApi = pathname.startsWith('/api/') && pathname !== '/api/auth/verify';
     const isProtectedWs = pathname === '/ws';
@@ -473,43 +546,54 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     }
   });
 
-  // --- Auth verification for Remote VPS modal ---
+  // --- Public zero-query health check for Render / cron-job.org ---
+  fastify.get('/health', async () => {
+    return {
+      ok: true,
+      status: deps.sessionManager.getStatus(),
+      storageMode: deps.db.getStorageMode(),
+      uptimeSec: Math.floor(process.uptime())
+    };
+  });
+
+  // --- Auth verification for Remote VPS / Cloud modal ---
   fastify.post<{ Body?: { password?: string } }>(
     '/api/auth/verify',
     { bodyLimit: 16 * 1024 },
     async (request, reply) => {
-    const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
-    const adminPassword = deps.db.getSettings().adminPassword;
-    const passwordFromBody =
-      typeof request.body?.password === 'string' ? request.body.password : undefined;
+      const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
+      const adminPassword = deps.db.getSettings().adminPassword;
+      const passwordFromBody =
+        typeof request.body?.password === 'string' ? request.body.password : undefined;
 
-    const authorized = isAuthorizedRequest({
-      remoteAddress,
-      authHeader:
-        passwordFromBody !== undefined
-          ? `Bearer ${passwordFromBody}`
-          : request.headers.authorization,
-      hostHeader: request.headers.host,
-      originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
-      adminPassword
-    });
-
-    if (!authorized) {
-      return reply.code(401).send({
-        ok: false,
-        authorized: false,
-        requiresPassword: Boolean(adminPassword.trim()),
-        error: 'Mật khẩu quản trị không chính xác'
+      const authorized = isAuthorizedRequest({
+        remoteAddress,
+        authHeader:
+          passwordFromBody !== undefined
+            ? `Bearer ${passwordFromBody}`
+            : request.headers.authorization,
+        hostHeader: request.headers.host,
+        originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
+        adminPassword
       });
-    }
 
-    return {
-      ok: true,
-      authorized: true,
-      isLoopback: isLoopbackAddress(remoteAddress),
-      requiresPassword: Boolean(adminPassword.trim())
-    };
-  });
+      if (!authorized) {
+        return reply.code(401).send({
+          ok: false,
+          authorized: false,
+          requiresPassword: Boolean(adminPassword.trim()),
+          error: 'Mật khẩu quản trị không chính xác'
+        });
+      }
+
+      return {
+        ok: true,
+        authorized: true,
+        isLoopback: isLoopbackAddress(remoteAddress),
+        requiresPassword: Boolean(adminPassword.trim())
+      };
+    }
+  );
 
   // --- WebSocket real-time state & unsend logs ---
   fastify.get('/ws', { websocket: true }, (socket) => {
@@ -545,7 +629,10 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       (s) => s === 'listening' || s === 'loading'
     ).length;
     const memoryRssBytes = process.memoryUsage().rss;
-    const cacheStats = await deps.cacheCleaner.getCacheStats();
+    const [cacheStats, dbCounts] = await Promise.all([
+      deps.cacheCleaner.getCacheStats(),
+      deps.db.getTableRowCounts()
+    ]);
 
     return {
       status,
@@ -553,6 +640,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       botSenderKey: settings.botSenderKey,
       listeningEnabled: settings.listeningEnabled,
       hasAdminPassword: Boolean(settings.adminPassword.trim()),
+      hasAppState: deps.sessionManager.hasConfiguredAppState(),
+      storageMode: deps.db.getStorageMode(),
+      dbCounts,
       monitoredGroupsCount,
       totalGroupsCount: groups.length,
       activeTabsCount,
@@ -568,12 +658,49 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     };
   });
 
-  fastify.post('/api/session/login-window', async () => {
-    await deps.sessionManager.openLoginWindow();
+  fastify.post<{ Body?: { appStateJson?: unknown } }>(
+    '/api/session/appstate',
+    { bodyLimit: 256 * 1024 },
+    async (request, reply) => {
+      const body = asBodyRecord(request.body);
+      const rawAppState = typeof body.appStateJson === 'string' ? body.appStateJson.trim() : '';
+      if (!rawAppState) {
+        return reply.code(400).send({
+          error: 'Vui lòng nhập chuỗi Cookie (AppState) Facebook hợp lệ'
+        });
+      }
+
+      try {
+        const ok = await deps.sessionManager.connectWithAppState(rawAppState);
+        await deps.watcherPool.syncTabs();
+        await broadcastState();
+        broadcast({ type: 'groups_updated', groups: deps.db.listGroups() });
+        const settings = deps.db.getSettings();
+        return {
+          ok,
+          status: deps.sessionManager.getStatus(),
+          botName: settings.botName,
+          botSenderKey: settings.botSenderKey,
+          hasAppState: deps.sessionManager.hasConfiguredAppState()
+        };
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : 'Không thể kết nối MQTT với Cookie (AppState) đã cung cấp';
+        return reply.code(400).send({ error: message });
+      }
+    }
+  );
+
+  fastify.delete('/api/session/appstate', async () => {
+    await deps.sessionManager.clearAppStateAndStop();
+    await deps.watcherPool.syncTabs();
     await broadcastState();
     return {
       ok: true,
-      status: deps.sessionManager.getStatus()
+      status: deps.sessionManager.getStatus(),
+      hasAppState: deps.sessionManager.hasConfiguredAppState()
     };
   });
 
@@ -592,11 +719,11 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
   fastify.post('/api/session/toggle-pause', async () => {
     const currentlyEnabled = deps.db.getSettings().listeningEnabled;
     const nextEnabled = !currentlyEnabled;
-    deps.db.updateSettings({ listeningEnabled: nextEnabled });
+    await deps.db.updateSettings({ listeningEnabled: nextEnabled });
     if (nextEnabled) {
-      deps.sessionManager.resumeMonitoring();
+      await deps.sessionManager.resumeMonitoring();
     } else {
-      deps.sessionManager.pauseMonitoring();
+      await deps.sessionManager.pauseMonitoring();
     }
     await deps.watcherPool.syncTabs();
     await broadcastState();
@@ -632,15 +759,15 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
   });
 
   fastify.post('/api/groups/scan', async (_request, reply) => {
-    const context = deps.sessionManager.getContext();
-    if (!context) {
+    const client = deps.sessionManager.getClient();
+    if (!client) {
       return reply.code(400).send({
-        error: 'Chưa có phiên trình duyệt hoạt động. Hãy mở đăng nhập hoặc bật chạy ngầm trước khi quét nhóm.'
+        error: 'Chưa kết nối MQTT. Hãy nhập Cookie (AppState) trước khi quét nhóm.'
       });
     }
 
     try {
-      const groups = await deps.groupDiscovery.scanGroups(context);
+      const groups = await deps.groupDiscovery.scanGroups(client);
       const summary = deps.groupDiscovery.getLastScanSummary?.();
       broadcast({ type: 'groups_updated', groups });
       return {
@@ -661,7 +788,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
   });
 
   fastify.delete('/api/groups/unmonitored', async () => {
-    const removedCount = deps.db.deleteUnmonitoredGroups();
+    const removedCount = await deps.db.deleteUnmonitoredGroups();
     const groups = deps.db.listGroups();
     const tabStatuses = deps.watcherPool.getTabStatuses();
     broadcast({ type: 'groups_updated', groups });
@@ -688,7 +815,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       }
 
       try {
-        const group = deps.groupDiscovery.addManualGroupUrl(rawUrl, customName);
+        const group = await deps.groupDiscovery.addManualGroupUrl(rawUrl, customName);
         const groups = deps.db.listGroups();
         broadcast({ type: 'groups_updated', groups });
         return reply.code(201).send({ group, groups });
@@ -718,7 +845,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       });
     }
 
-    const updated = deps.db.updateGroupSettings(request.params.threadId, {
+    const updated = await deps.db.updateGroupSettings(request.params.threadId, {
       ...(hasMonitored ? { isMonitored: body.isMonitored } : {}),
       ...(hasAntiUnsend ? { antiUnsendEnabled: body.antiUnsendEnabled } : {}),
       ...(hasBotCommands ? { botCommandsEnabled: body.botCommandsEnabled } : {})
@@ -785,7 +912,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       }
     }
 
-    const rule = deps.db.addIgnoredUser({
+    const rule = await deps.db.addIgnoredUser({
       scopeThreadId,
       matchType: effectiveMatchType,
       matchValue,
@@ -802,7 +929,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       return reply.code(400).send({ error: 'ID quy tắc không hợp lệ' });
     }
 
-    const removed = deps.db.removeIgnoredUser(id);
+    const removed = await deps.db.removeIgnoredUser(id);
     if (!removed) {
       return reply.code(404).send({ error: 'Không tìm thấy quy tắc bỏ qua' });
     }
@@ -817,15 +944,19 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       : 50;
 
     return {
-      senders: deps.db.listRecentSenders(limit)
+      senders: await deps.db.listRecentSenders(limit)
     };
   });
 
   // --- Scheduled Events & Event Delivery Logs ---
   fastify.get('/api/events', async () => {
+    const [events, deliveries] = await Promise.all([
+      deps.db.listScheduledEvents(),
+      deps.db.listEventDeliveries(100)
+    ]);
     return {
-      events: deps.db.listScheduledEvents(),
-      deliveries: deps.db.listEventDeliveries(100)
+      events,
+      deliveries
     };
   });
 
@@ -887,7 +1018,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       const initialLastError =
         sendImmediately && !deps.eventScheduler ? 'Bộ lập lịch sự kiện chưa sẵn sàng' : null;
 
-      const created = deps.db.createScheduledEvent({
+      const created = await deps.db.createScheduledEvent({
         title,
         content,
         creatorName,
@@ -906,21 +1037,22 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
 
       try {
         if (decodedUploads.length > 0) {
-          const savedAttachments = writeEventUploadsToDisk(
+          const { attachments: savedAttachments, blobs } = writeEventUploadsToDisk(
             eventAttachmentsDir,
             created.id,
             decodedUploads
           );
-          deps.db.updateScheduledEvent(created.id, { attachments: savedAttachments });
+          await deps.db.saveEventAttachmentBlobs(created.id, blobs);
+          await deps.db.updateScheduledEvent(created.id, { attachments: savedAttachments });
         }
       } catch (err) {
-        deps.db.deleteScheduledEvent(created.id);
+        await deps.db.deleteScheduledEvent(created.id);
         removeEventAttachmentDir(eventAttachmentsDir, created.id);
         throw err;
       }
 
-      const event = deps.db.getScheduledEvent(created.id) ?? created;
-      broadcastEventsUpdated();
+      const event = (await deps.db.getScheduledEvent(created.id)) ?? created;
+      await broadcastEventsUpdated();
 
       if (sendImmediately && deps.eventScheduler) {
         let sendResult: { ok: boolean; sentCount: number; failedCount: number; error?: string };
@@ -940,13 +1072,13 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           };
         }
 
-        const latestEvent = deps.db.getScheduledEvent(event.id);
+        const latestEvent = await deps.db.getScheduledEvent(event.id);
         if (
           latestEvent &&
           recurrence === 'once' &&
           (latestEvent.status === 'running' || !sendResult.ok)
         ) {
-          deps.db.updateScheduledEvent(event.id, {
+          await deps.db.updateScheduledEvent(event.id, {
             enabled: false,
             status: 'failed',
             nextRunAt: null,
@@ -956,14 +1088,14 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
               'Không thể gửi thông báo ngay lập tức'
           });
         } else if (latestEvent && recurrence !== 'once' && !sendResult.ok) {
-          deps.db.updateScheduledEvent(event.id, {
+          await deps.db.updateScheduledEvent(event.id, {
             lastError: sendResult.error?.trim() || 'Không thể gửi thông báo ngay lập tức'
           });
         }
 
-        broadcastEventsUpdated();
+        await broadcastEventsUpdated();
         return reply.code(201).send({
-          event: deps.db.getScheduledEvent(event.id) ?? event,
+          event: (await deps.db.getScheduledEvent(event.id)) ?? event,
           sendResult
         });
       }
@@ -987,102 +1119,133 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     '/api/events/:id',
     { bodyLimit: EVENT_BODY_LIMIT_BYTES },
     async (request, reply) => {
-    try {
-      const id = parsePositiveEventId(request.params.id);
-      const existing = deps.db.getScheduledEvent(id);
-      if (!existing) {
-        return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
-      }
-
-      const body = asBodyRecord(request.body);
-      const title = parseEventTitle(body.title, existing.title);
-      const content = parseEventContent(body.content, existing.content);
-      const creatorName = parseCreatorName(body.creatorName, {
-        fallback: existing.creatorName,
-        allowEmptyFallback: false
-      });
-      const targetScope = parseEventScope(body.targetScope, existing.targetScope);
-      const parsedThreadIds = parseTargetThreadIds(body.targetThreadIds, existing.targetThreadIds);
-      if (targetScope === 'specific' && parsedThreadIds.length === 0) {
-        throw new RequestValidationError('Vui lòng chọn ít nhất một nhóm nhận thông báo');
-      }
-      const targetThreadIds = targetScope === 'specific' ? parsedThreadIds : [];
-      const recurrence = parseEventRecurrence(body.recurrence, existing.recurrence);
-      const eventAt = parseEventAt(body.eventAt, existing.eventAt);
-      const remindBeforeMinutes = parseRemindBeforeMinutes(
-        body.remindBeforeMinutes,
-        existing.remindBeforeMinutes
-      );
-      if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
-        throw new RequestValidationError('Tham số enabled phải là boolean');
-      }
-      const enabled = body.enabled ?? existing.enabled;
-
-      let keptAttachments = existing.attachments;
-      let removedAttachments: EventAttachment[] = [];
-      if (body.keepAttachmentPaths !== undefined) {
-        if (
-          !Array.isArray(body.keepAttachmentPaths) ||
-          body.keepAttachmentPaths.some((item) => typeof item !== 'string')
-        ) {
-          throw new RequestValidationError('Danh sách tệp giữ lại không hợp lệ');
+      try {
+        const id = parsePositiveEventId(request.params.id);
+        const existing = await deps.db.getScheduledEvent(id);
+        if (!existing) {
+          return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
         }
-        const keepSet = new Set(body.keepAttachmentPaths.map((p) => path.resolve(p)));
-        keptAttachments = existing.attachments.filter((att) =>
-          keepSet.has(path.resolve(att.filePath))
-        );
-        removedAttachments = existing.attachments.filter(
-          (att) => !keepSet.has(path.resolve(att.filePath))
-        );
-      }
 
-      const decodedUploads = decodeAndValidateUploads(body.uploads, keptAttachments.length);
-
-      // Remove deleted attachment files before writing new uploads so replacing a same-named file works safely
-      if (removedAttachments.length > 0) {
-        removeEventAttachmentFiles(
-          eventAttachmentsDir,
-          id,
-          removedAttachments.map((att) => att.filePath)
+        const body = asBodyRecord(request.body);
+        const title = parseEventTitle(body.title, existing.title);
+        const content = parseEventContent(body.content, existing.content);
+        const creatorName = parseCreatorName(body.creatorName, {
+          fallback: existing.creatorName,
+          allowEmptyFallback: false
+        });
+        const targetScope = parseEventScope(body.targetScope, existing.targetScope);
+        const parsedThreadIds = parseTargetThreadIds(body.targetThreadIds, existing.targetThreadIds);
+        if (targetScope === 'specific' && parsedThreadIds.length === 0) {
+          throw new RequestValidationError('Vui lòng chọn ít nhất một nhóm nhận thông báo');
+        }
+        const targetThreadIds = targetScope === 'specific' ? parsedThreadIds : [];
+        const recurrence = parseEventRecurrence(body.recurrence, existing.recurrence);
+        const eventAt = parseEventAt(body.eventAt, existing.eventAt);
+        const remindBeforeMinutes = parseRemindBeforeMinutes(
+          body.remindBeforeMinutes,
+          existing.remindBeforeMinutes
         );
-      }
+        if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+          throw new RequestValidationError('Tham số enabled phải là boolean');
+        }
+        const enabled = body.enabled ?? existing.enabled;
 
-      const newAttachments =
-        decodedUploads.length > 0
-          ? writeEventUploadsToDisk(
+        let keptAttachments = existing.attachments;
+        let removedAttachments: EventAttachment[] = [];
+        if (body.keepAttachmentPaths !== undefined) {
+          if (
+            !Array.isArray(body.keepAttachmentPaths) ||
+            body.keepAttachmentPaths.some((item) => typeof item !== 'string')
+          ) {
+            throw new RequestValidationError('Danh sách tệp giữ lại không hợp lệ');
+          }
+          const keepSet = new Set(body.keepAttachmentPaths.map((p) => path.resolve(p)));
+          keptAttachments = existing.attachments.filter((att) =>
+            keepSet.has(path.resolve(att.filePath))
+          );
+          removedAttachments = existing.attachments.filter(
+            (att) => !keepSet.has(path.resolve(att.filePath))
+          );
+        }
+
+        const hasUploadCandidates = Array.isArray(body.uploads) && body.uploads.length > 0;
+        const attachmentsChanged = removedAttachments.length > 0 || hasUploadCandidates;
+
+        const keptResolved =
+          attachmentsChanged && keptAttachments.length > 0
+            ? await resolveKeptEventBlobs(deps.db, id, keptAttachments)
+            : {
+                blobs: [] as EventBlobRecord[],
+                totalBytes: keptAttachments.reduce((sum, att) => sum + Math.max(0, att.fileSize), 0)
+              };
+
+        const decodedUploads = decodeAndValidateUploads(
+          body.uploads,
+          keptAttachments.length,
+          keptResolved.totalBytes
+        );
+
+        // Remove deleted attachment files before writing new uploads so replacing a same-named file works safely
+        if (removedAttachments.length > 0) {
+          removeEventAttachmentFiles(
+            eventAttachmentsDir,
+            id,
+            removedAttachments.map((att) => att.filePath)
+          );
+        }
+
+        const written =
+          decodedUploads.length > 0
+            ? writeEventUploadsToDisk(
+                eventAttachmentsDir,
+                id,
+                decodedUploads,
+                keptAttachments.map((att) => path.basename(att.filePath))
+              )
+            : { attachments: [], blobs: [] };
+
+        try {
+          if (attachmentsChanged) {
+            await deps.db.saveEventAttachmentBlobs(id, [...keptResolved.blobs, ...written.blobs]);
+          }
+        } catch (blobErr) {
+          if (written.attachments.length > 0) {
+            removeEventAttachmentFiles(
               eventAttachmentsDir,
               id,
-              decodedUploads,
-              keptAttachments.map((att) => path.basename(att.filePath))
-            )
-          : [];
+              written.attachments.map((att) => att.filePath)
+            );
+          }
+          throw blobErr;
+        }
 
-      const updated = deps.db.updateScheduledEvent(id, {
-        title,
-        content,
-        creatorName,
-        targetScope,
-        targetThreadIds,
-        recurrence,
-        eventAt,
-        nextRunAt: eventAt,
-        remindBeforeMinutes,
-        lastReminderForRunAt: null,
-        attachments: [...keptAttachments, ...newAttachments],
-        enabled,
-        status: enabled ? 'scheduled' : 'paused',
-        lastError: null
-      });
+        const updated = await deps.db.updateScheduledEvent(id, {
+          title,
+          content,
+          creatorName,
+          targetScope,
+          targetThreadIds,
+          recurrence,
+          eventAt,
+          nextRunAt: eventAt,
+          remindBeforeMinutes,
+          lastReminderForRunAt: null,
+          attachments: [...keptAttachments, ...written.attachments],
+          enabled,
+          status: enabled ? 'scheduled' : 'paused',
+          lastError: null
+        });
 
-      broadcastEventsUpdated();
-      return { event: updated };
-    } catch (err) {
-      if (err instanceof RequestValidationError) {
-        return reply.code(400).send({ error: err.message });
+        await broadcastEventsUpdated();
+        return { event: updated };
+      } catch (err) {
+        if (err instanceof RequestValidationError) {
+          return reply.code(400).send({ error: err.message });
+        }
+        throw err;
       }
-      throw err;
     }
-  });
+  );
 
   fastify.patch<{ Params: { id: string } }>('/api/events/:id/toggle', async (request, reply) => {
     try {
@@ -1092,7 +1255,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         throw new RequestValidationError('Trường enabled (boolean) là bắt buộc');
       }
 
-      const existing = deps.db.getScheduledEvent(id);
+      const existing = await deps.db.getScheduledEvent(id);
       if (!existing) {
         return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
       }
@@ -1103,8 +1266,8 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           ? 'scheduled'
           : 'completed'
         : 'paused';
-      const updated = deps.db.updateScheduledEvent(id, { enabled, status });
-      broadcastEventsUpdated();
+      const updated = await deps.db.updateScheduledEvent(id, { enabled, status });
+      await broadcastEventsUpdated();
       return { event: updated };
     } catch (err) {
       if (err instanceof RequestValidationError) {
@@ -1117,7 +1280,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
   fastify.post<{ Params: { id: string } }>('/api/events/:id/send-now', async (request, reply) => {
     try {
       const id = parsePositiveEventId(request.params.id);
-      const existing = deps.db.getScheduledEvent(id);
+      const existing = await deps.db.getScheduledEvent(id);
       if (!existing) {
         return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
       }
@@ -1126,11 +1289,11 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       }
 
       const result = await deps.eventScheduler.sendEventNow(id);
-      broadcastEventsUpdated();
+      await broadcastEventsUpdated();
       return {
         ok: result.ok,
         result,
-        event: deps.db.getScheduledEvent(id)
+        event: await deps.db.getScheduledEvent(id)
       };
     } catch (err) {
       if (err instanceof RequestValidationError) {
@@ -1147,7 +1310,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       if (deps.eventScheduler) {
         deleted = await deps.eventScheduler.deleteEventWithFiles(id);
       } else {
-        const removed = deps.db.deleteScheduledEvent(id);
+        const removed = await deps.db.deleteScheduledEvent(id);
         deleted = removed !== null;
         if (deleted) {
           removeEventAttachmentDir(eventAttachmentsDir, id);
@@ -1158,7 +1321,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         return reply.code(404).send({ error: 'Không tìm thấy sự kiện' });
       }
 
-      broadcastEventsUpdated();
+      await broadcastEventsUpdated();
       return { ok: true, removedId: id };
     } catch (err) {
       if (err instanceof RequestValidationError) {
@@ -1176,7 +1339,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       : 100;
 
     return {
-      logs: deps.db.listUnsendLogs(limit)
+      logs: await deps.db.listUnsendLogs(limit)
     };
   });
 
@@ -1187,7 +1350,8 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         ...raw,
         adminPassword: ''
       },
-      hasAdminPassword: Boolean(raw.adminPassword.trim())
+      hasAdminPassword: Boolean(raw.adminPassword.trim()),
+      hasAppState: deps.sessionManager.hasConfiguredAppState()
     };
   });
 
@@ -1245,7 +1409,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         );
       }
 
-      const settings = deps.db.updateSettings(patch);
+      const settings = await deps.db.updateSettings(patch);
 
       if (
         typeof patch.runOnStartup === 'boolean' &&
@@ -1260,9 +1424,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         patch.listeningEnabled !== prev.listeningEnabled
       ) {
         if (settings.listeningEnabled) {
-          deps.sessionManager.resumeMonitoring();
+          await deps.sessionManager.resumeMonitoring();
         } else {
-          deps.sessionManager.pauseMonitoring();
+          await deps.sessionManager.pauseMonitoring();
         }
         await deps.watcherPool.syncTabs();
         await broadcastState();
@@ -1277,6 +1441,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           adminPassword: ''
         },
         hasAdminPassword,
+        hasAppState: deps.sessionManager.hasConfiguredAppState(),
         requiresRestartForRemoteBind: !hadPassword && hasAdminPassword
       };
     }

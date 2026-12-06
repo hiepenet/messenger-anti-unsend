@@ -13,6 +13,7 @@ import {
   addIgnoreRule,
   addManualGroup,
   clearMediaCache,
+  clearSessionAppState,
   clearUnmonitoredGroups,
   connectRealtimeSocket,
   createEvent,
@@ -25,7 +26,7 @@ import {
   fetchRecentSenders,
   fetchSettings,
   fetchUnsendLogs,
-  openLoginWindow,
+  saveSessionAppState,
   saveSettings,
   scanMessengerGroups,
   sendEventNow,
@@ -109,6 +110,7 @@ export const App: React.FC = () => {
   const [authError, setAuthError] = useState<string | null>(null);
   const [verifyingAuth, setVerifyingAuth] = useState(false);
   const [wsSessionNonce, setWsSessionNonce] = useState(0);
+  const [appStateModalOpen, setAppStateModalOpen] = useState(false);
 
   const handleApiError = useCallback((err: unknown) => {
     if (err instanceof UnauthorizedError) {
@@ -234,7 +236,7 @@ export const App: React.FC = () => {
                 Messenger Anti-Unsend
               </h1>
               <p className="text-xs text-slate-500">
-                Chống thu hồi tin nhắn nhóm Messenger &bull; Windows Desktop &amp; VPS
+                Chống thu hồi tin nhắn nhóm Messenger &bull; MQTT &amp; SQLite Cloud
               </p>
             </div>
           </div>
@@ -305,23 +307,23 @@ export const App: React.FC = () => {
           >
             <div>
               <p className="font-semibold">
-                Cảnh báo bảo mật: Phiên Facebook yêu cầu đăng nhập hoặc xác minh lại!
+                Cảnh báo bảo mật: Phiên Facebook yêu cầu cập nhật Cookie (AppState)!
               </p>
               <p className="mt-0.5 text-xs text-rose-800">
-                Công cụ đã dừng ngay mọi luồng tự động (không tự giải CAPTCHA/checkpoint). Vui lòng
-                mở trình duyệt thật để kiểm tra và đăng nhập lại thủ công.
+                Hệ thống đã dừng kết nối MQTT để bảo vệ tài khoản phụ (không tự giải
+                CAPTCHA/checkpoint). Vui lòng xuất Cookie (AppState) mới từ trình duyệt và cập nhật
+                lại tại đây.
               </p>
             </div>
             <button
               type="button"
-              onClick={() =>
-                void openLoginWindow()
-                  .then(() => loadAllData())
-                  .catch(handleApiError)
-              }
+              onClick={() => {
+                setActiveTab('overview');
+                setAppStateModalOpen(true);
+              }}
               className="shrink-0 cursor-pointer rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700"
             >
-              Mở trình duyệt đăng nhập ngay
+              Nhập / Đổi Cookie (AppState)
             </button>
           </div>
         )}
@@ -329,8 +331,15 @@ export const App: React.FC = () => {
         {activeTab === 'overview' && (
           <OverviewView
             overview={overview}
-            onOpenLogin={async () => {
-              await openLoginWindow();
+            appStateModalOpen={appStateModalOpen}
+            onAppStateModalOpenChange={setAppStateModalOpen}
+            onSaveAppState={async (appStateJson) => {
+              const res = await saveSessionAppState(appStateJson);
+              await loadAllData();
+              return res;
+            }}
+            onClearAppState={async () => {
+              await clearSessionAppState();
               await loadAllData();
             }}
             onStartHeadless={async () => {

@@ -6,6 +6,12 @@ import WebSocket from 'ws';
 import { AppDatabase } from '../../src/storage/database.js';
 import { CacheCleaner } from '../../src/storage/cache-cleaner.js';
 import { EventSchedulerService } from '../../src/core/event-scheduler.js';
+import { SessionManager } from '../../src/messenger/session-manager.js';
+import {
+  normalizeAppStateInput,
+  type MessengerApiClient,
+  type MessengerTransport
+} from '../../src/messenger/mqtt-types.js';
 import type { GroupRecord, RuntimeStatus, WsServerEvent } from '../../src/shared/types.js';
 import { isAuthorizedRequest, isLoopbackAddress } from '../../src/server/auth-middleware.js';
 import {
@@ -14,6 +20,27 @@ import {
   type SessionController,
   type WatcherPoolController
 } from '../../src/server/app-server.js';
+
+function createFakeMessengerClient(uid = '1000888999000', name = 'Nick Phụ MQTT'): MessengerApiClient {
+  return {
+    getCurrentUserId: () => uid,
+    getUserInfo: async (ids) => {
+      const out: Record<string, { name: string }> = {};
+      for (const id of ids) {
+        out[id] = { name: id === uid ? name : `User ${id}` };
+      }
+      return out;
+    },
+    getThreadList: async () => [],
+    sendMessage: async () => ({ messageId: 'mid.fake.1' }),
+    getAppState: () => [
+      { key: 'c_user', value: uid, domain: '.facebook.com', path: '/' },
+      { key: 'xs', value: 'refreshed_xs_secret', domain: '.facebook.com', path: '/' }
+    ],
+    listen: () => () => undefined,
+    disconnect: async () => undefined
+  };
+}
 
 describe('auth-middleware (Review Focus #5: Loopback vs Remote VPS Auth)', () => {
   it('identifies IPv4 and IPv6 loopback addresses accurately', () => {
@@ -85,7 +112,7 @@ describe('createAppServer REST + WebSocket integration', () => {
   let db: AppDatabase;
   let cacheCleaner: CacheCleaner;
   let currentStatus: RuntimeStatus;
-  let fakeContext: Record<string, unknown> | null;
+  let fakeClient: MessengerApiClient | null;
   let tabStatuses: Record<string, 'listening' | 'loading' | 'error' | 'off'>;
   let sessionManager: SessionController;
   let groupDiscovery: GroupDiscoveryController;
@@ -93,36 +120,48 @@ describe('createAppServer REST + WebSocket integration', () => {
   let onRunOnStartupChange: ReturnType<typeof vi.fn<(enabled: boolean) => Promise<void>>>;
   let server: Awaited<ReturnType<typeof createAppServer>> | null = null;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'au-server-test-'));
-    db = new AppDatabase(path.join(tmpDir, 'app.db'));
+    db = await AppDatabase.open(':memory:');
     cacheCleaner = new CacheCleaner(db, path.join(tmpDir, 'media-cache'));
 
     currentStatus = 'MONITORING';
-    fakeContext = { fake: true };
+    fakeClient = createFakeMessengerClient();
     tabStatuses = {};
 
     sessionManager = {
       getStatus: vi.fn(() => currentStatus),
-      getContext: vi.fn(() => fakeContext as unknown as import('playwright').BrowserContext | null),
-      openLoginWindow: vi.fn(async () => {
-        currentStatus = 'LOGIN_OPEN';
+      getClient: vi.fn(() => fakeClient),
+      hasConfiguredAppState: vi.fn(() => Boolean(db.getFbAppStateJson().trim())),
+      connectWithAppState: vi.fn(async (rawAppState: string) => {
+        const { cookies, cUserId } = normalizeAppStateInput(rawAppState);
+        await db.setFbAppStateJson(JSON.stringify(cookies));
+        await db.updateSettings({ botSenderKey: cUserId, botName: 'Nick Phụ MQTT' });
+        fakeClient = createFakeMessengerClient(cUserId);
+        currentStatus = db.getSettings().listeningEnabled ? 'MONITORING' : 'PAUSED';
+        return true;
+      }),
+      clearAppStateAndStop: vi.fn(async () => {
+        await db.setFbAppStateJson('');
+        fakeClient = null;
+        currentStatus = 'STOPPED';
       }),
       startHeadlessSession: vi.fn(async () => {
+        fakeClient = createFakeMessengerClient();
         currentStatus = 'MONITORING';
         return true;
       }),
-      pauseMonitoring: vi.fn(() => {
+      pauseMonitoring: vi.fn(async () => {
         currentStatus = 'PAUSED';
       }),
-      resumeMonitoring: vi.fn(() => {
+      resumeMonitoring: vi.fn(async () => {
         currentStatus = 'MONITORING';
       })
     };
 
     groupDiscovery = {
       scanGroups: vi.fn(async () => {
-        return db.upsertGroups([
+        return await db.upsertGroups([
           {
             threadId: 'g-100',
             threadUrl: 'https://www.messenger.com/t/g-100',
@@ -131,18 +170,18 @@ describe('createAppServer REST + WebSocket integration', () => {
           },
           {
             threadId: 'g-200',
-            threadUrl: 'https://www.messenger.com/e2ee/t/g-200',
+            threadUrl: 'https://www.messenger.com/t/g-200',
             name: 'Nhóm Gia Đình',
             avatarUrl: null
           }
         ]);
       }),
-      addManualGroupUrl: vi.fn((rawUrl: string, customName?: string): GroupRecord => {
+      addManualGroupUrl: vi.fn(async (rawUrl: string, customName?: string): Promise<GroupRecord> => {
         if (!rawUrl.includes('messenger.com/')) {
           throw new Error('URL nhóm Messenger không hợp lệ');
         }
         const threadId = rawUrl.split('/').filter(Boolean).pop() ?? 'manual-1';
-        const groups = db.upsertGroups([
+        const groups = await db.upsertGroups([
           {
             threadId,
             threadUrl: rawUrl,
@@ -184,8 +223,246 @@ describe('createAppServer REST + WebSocket integration', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('allows unauthenticated GET /health from external IPs with 0 SQL queries while keeping /api/overview protected', async () => {
+    await db.updateSettings({ adminPassword: 'secret123' });
+    const fakeUiDir = path.join(tmpDir, 'ui-dist');
+    fs.mkdirSync(fakeUiDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeUiDir, 'index.html'), '<!doctype html><html><body>AU UI</body></html>');
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      staticDir: fakeUiDir
+    });
+
+    const libsqlClient = (
+      db as unknown as {
+        client: {
+          execute: (...args: unknown[]) => unknown;
+          batch: (...args: unknown[]) => unknown;
+        };
+      }
+    ).client;
+    const executeSpy = vi.spyOn(libsqlClient, 'execute');
+    const batchSpy = vi.spyOn(libsqlClient, 'batch');
+
+    const healthRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/health',
+      remoteAddress: '203.0.113.10'
+    });
+
+    expect(healthRes.statusCode).toBe(200);
+    expect(healthRes.json()).toMatchObject({
+      ok: true,
+      status: 'MONITORING',
+      storageMode: 'local'
+    });
+    expect(typeof healthRes.json().uptimeSec).toBe('number');
+    expect(healthRes.json().uptimeSec).toBeGreaterThanOrEqual(0);
+    expect(executeSpy).not.toHaveBeenCalled();
+    expect(batchSpy).not.toHaveBeenCalled();
+
+    const overviewUnauth = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '203.0.113.10'
+    });
+    expect(overviewUnauth.statusCode).toBe(401);
+  });
+
+  it('manages MQTT AppState session via POST/DELETE /api/session/appstate, enforces client requirement on group scan, and never leaks fbAppStateJson or adminPassword', async () => {
+    const secretAdminPassword = 'super-secret-admin-pw-99';
+    const secretXsToken = 'xs_secret_cookie_value_987654321';
+    const secretUid = '1000999888777';
+
+    await db.updateSettings({ adminPassword: secretAdminPassword });
+
+    const fakeTransport: MessengerTransport = {
+      connect: vi.fn(async () => createFakeMessengerClient(secretUid, 'Tài Khoản Bot MQTT'))
+    };
+    const realSessionManager = new SessionManager({
+      db,
+      transport: fakeTransport
+    });
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager: realSessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    // Legacy login-window endpoint should no longer exist
+    const legacyRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/login-window'
+    });
+    expect(legacyRes.statusCode).toBe(404);
+
+    // Group scan fails cleanly with 400 when MQTT client is not connected
+    const scanDisconnected = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/groups/scan'
+    });
+    expect(scanDisconnected.statusCode).toBe(400);
+    expect(String(scanDisconnected.json().error)).toContain('AppState');
+
+    // Empty / invalid AppState returns 400
+    const emptyRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: { appStateJson: '   ' }
+    });
+    expect(emptyRes.statusCode).toBe(400);
+
+    const badCookiesRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: { appStateJson: JSON.stringify([{ name: 'datr', value: 'only-datr' }]) }
+    });
+    expect(badCookiesRes.statusCode).toBe(400);
+
+    // Seed some rows to verify dbCounts in /api/overview
+    await db.saveCachedMessage(
+      {
+        localMsgId: 'mid-seed-1',
+        threadId: 'g-100',
+        senderName: 'Seed User',
+        senderKey: '1001',
+        isSelf: false,
+        textContent: 'hello',
+        hasOversizedMedia: false,
+        unsendHandled: false,
+        createdAt: Date.now()
+      },
+      []
+    );
+    await db.recordUnsendLog({
+      threadId: 'g-100',
+      groupName: 'Nhóm Seed',
+      senderName: 'Seed User',
+      textContent: 'hello',
+      mediaCount: 0,
+      actionTaken: 'RESENT',
+      errorMessage: null
+    });
+
+    // Subscribe WS to observe state_updated and groups_updated broadcasts
+    await server.fastify.ready();
+    const ws = await server.fastify.injectWS('/ws', {
+      socket: { remoteAddress: '127.0.0.1' } as never
+    });
+    const wsEvents: WsServerEvent[] = [];
+    ws.on('message', (raw: WebSocket.RawData) => {
+      wsEvents.push(JSON.parse(raw.toString()) as WsServerEvent);
+    });
+
+    try {
+      // Connect using Cookie-Editor format ({ name, value })
+      const cookieEditorPayload = JSON.stringify([
+        { name: 'c_user', value: secretUid, domain: '.facebook.com', path: '/' },
+        { name: 'xs', value: secretXsToken, domain: '.facebook.com', path: '/' }
+      ]);
+
+      const connectRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/session/appstate',
+        payload: { appStateJson: cookieEditorPayload }
+      });
+      expect(connectRes.statusCode).toBe(200);
+      expect(connectRes.json()).toEqual({
+        ok: true,
+        status: 'MONITORING',
+        botName: 'Tài Khoản Bot MQTT',
+        botSenderKey: secretUid,
+        hasAppState: true
+      });
+      expect(watcherPool.syncTabs).toHaveBeenCalled();
+
+      await vi.waitFor(() => {
+        expect(wsEvents.some((e) => e.type === 'state_updated' && e.status === 'MONITORING')).toBe(
+          true
+        );
+        expect(wsEvents.some((e) => e.type === 'groups_updated')).toBe(true);
+      });
+
+      // Secret leakage audit on GET /api/overview, GET /api/settings, PUT /api/settings, WS events
+      const overviewRes = await server.fastify.inject({ method: 'GET', url: '/api/overview' });
+      expect(overviewRes.statusCode).toBe(200);
+      const overviewJson = overviewRes.json();
+      expect(overviewJson).toMatchObject({
+        status: 'MONITORING',
+        botName: 'Tài Khoản Bot MQTT',
+        botSenderKey: secretUid,
+        hasAppState: true,
+        hasAdminPassword: true,
+        storageMode: 'local',
+        dbCounts: {
+          cachedMessages: 1,
+          unsendLogs: 1,
+          eventDeliveries: 0
+        }
+      });
+
+      const settingsGetRes = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
+      expect(settingsGetRes.statusCode).toBe(200);
+      expect(settingsGetRes.json().hasAppState).toBe(true);
+      expect(settingsGetRes.json().hasAdminPassword).toBe(true);
+      expect(settingsGetRes.json().settings.adminPassword).toBe('');
+
+      const settingsPutRes = await server.fastify.inject({
+        method: 'PUT',
+        url: '/api/settings',
+        payload: { cacheTtlHours: 12 }
+      });
+      expect(settingsPutRes.statusCode).toBe(200);
+      expect(settingsPutRes.json().hasAppState).toBe(true);
+      expect(settingsPutRes.json().settings.adminPassword).toBe('');
+
+      for (const serialized of [
+        JSON.stringify(connectRes.json()),
+        JSON.stringify(overviewJson),
+        JSON.stringify(settingsGetRes.json()),
+        JSON.stringify(settingsPutRes.json()),
+        JSON.stringify(wsEvents)
+      ]) {
+        expect(serialized).not.toContain(secretXsToken);
+        expect(serialized).not.toContain(secretAdminPassword);
+        expect(serialized).not.toContain('fbAppStateJson');
+      }
+
+      // DELETE /api/session/appstate clears cookies & disconnects MQTT
+      const deleteRes = await server.fastify.inject({
+        method: 'DELETE',
+        url: '/api/session/appstate'
+      });
+      expect(deleteRes.statusCode).toBe(200);
+      expect(deleteRes.json()).toEqual({
+        ok: true,
+        status: 'STOPPED',
+        hasAppState: false
+      });
+      expect(db.getFbAppStateJson()).toBe('');
+
+      const overviewAfterDelete = await server.fastify.inject({
+        method: 'GET',
+        url: '/api/overview'
+      });
+      expect(overviewAfterDelete.json().hasAppState).toBe(false);
+      expect(overviewAfterDelete.json().status).toBe('STOPPED');
+    } finally {
+      ws.terminate();
+      await realSessionManager.stop();
+    }
+  });
+
   it('enforces adminPassword on remote REST and WebSocket requests while allowing loopback and POST /api/auth/verify', async () => {
-    db.updateSettings({ adminPassword: 'secret123' });
+    await db.updateSettings({ adminPassword: 'secret123' });
     server = await createAppServer({
       db,
       cacheCleaner,
@@ -277,7 +554,7 @@ describe('createAppServer REST + WebSocket integration', () => {
       });
     });
 
-    const sampleLog = db.recordUnsendLog({
+    const sampleLog = await db.recordUnsendLog({
       threadId: 'g-100',
       groupName: 'Nhóm Dự Án Alpha',
       senderName: 'Nguyễn Văn A',
@@ -336,7 +613,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     const mediaFile = path.join(mediaDir, 'photo.jpg');
     fs.writeFileSync(mediaFile, Buffer.alloc(2048, 1));
 
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'm-1',
         threadId: 'g-100',
@@ -393,7 +670,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(db.listIgnoredUsers()).toHaveLength(0);
 
     // 3. Logs & Settings (verifying onRunOnStartupChange callback)
-    db.recordUnsendLog({
+    await db.recordUnsendLog({
       threadId: 'g-100',
       groupName: 'Nhóm Dự Án Alpha',
       senderName: 'Phạm Văn C',
@@ -418,7 +695,7 @@ describe('createAppServer REST + WebSocket integration', () => {
       payload: {
         resendTemplate: '[{{sender}}] đã gỡ: {{content}}',
         cacheTtlHours: 12,
-        maxCacheSizeMb: 1024,
+        maxCacheSizeMb: 128,
         runOnStartup: true
       }
     });
@@ -442,7 +719,13 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(overviewBefore.json()).toMatchObject({
       status: 'MONITORING',
       monitoredGroupsCount: 1,
-      totalGroupsCount: 3
+      totalGroupsCount: 3,
+      storageMode: 'local',
+      dbCounts: {
+        cachedMessages: 1,
+        unsendLogs: 1,
+        eventDeliveries: 0
+      }
     });
     expect(overviewBefore.json().cache.totalBytes).toBe(2048);
 
@@ -451,9 +734,9 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(clearRes.json().cache.totalBytes).toBe(0);
     expect(clearRes.json().cache.messageCount).toBe(0);
     // Unsend log is still intact after manual media cache clear
-    expect(db.listUnsendLogs()).toHaveLength(1);
+    expect(await db.listUnsendLogs()).toHaveLength(1);
 
-    // 5. Session controls (pause / resume / login-window / start-headless)
+    // 5. Session controls (pause / resume / appstate / start-headless)
     const pauseRes = await server.fastify.inject({ method: 'POST', url: '/api/session/toggle-pause' });
     expect(pauseRes.statusCode).toBe(200);
     expect(pauseRes.json().status).toBe('PAUSED');
@@ -464,9 +747,18 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(resumeRes.json().status).toBe('MONITORING');
     expect(sessionManager.resumeMonitoring).toHaveBeenCalledTimes(1);
 
-    const loginWinRes = await server.fastify.inject({ method: 'POST', url: '/api/session/login-window' });
-    expect(loginWinRes.statusCode).toBe(200);
-    expect(loginWinRes.json().status).toBe('LOGIN_OPEN');
+    const appStateRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: {
+        appStateJson: JSON.stringify([
+          { key: 'c_user', value: '1000888999000', domain: '.facebook.com', path: '/' },
+          { key: 'xs', value: 'valid-xs', domain: '.facebook.com', path: '/' }
+        ])
+      }
+    });
+    expect(appStateRes.statusCode).toBe(200);
+    expect(appStateRes.json().hasAppState).toBe(true);
 
     const headlessRes = await server.fastify.inject({ method: 'POST', url: '/api/session/start-headless' });
     expect(headlessRes.statusCode).toBe(200);
@@ -478,7 +770,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     fs.mkdirSync(fakeUiDir, { recursive: true });
     fs.writeFileSync(path.join(fakeUiDir, 'index.html'), '<!doctype html><html><body>AU UI</body></html>');
 
-    db.updateSettings({ adminPassword: 'secret123' });
+    await db.updateSettings({ adminPassword: 'secret123' });
     server = await createAppServer({
       db,
       cacheCleaner,
@@ -505,7 +797,7 @@ describe('createAppServer REST + WebSocket integration', () => {
   });
 
   it('rejects external IP when adminPassword is empty/whitespace, blocks cross-origin loopback CSWSH, and toggles pause cleanly while STOPPED', async () => {
-    db.updateSettings({ adminPassword: '   ' });
+    await db.updateSettings({ adminPassword: '   ' });
     server = await createAppServer({
       db,
       cacheCleaner,
@@ -643,7 +935,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     fs.mkdirSync(nestedDir, { recursive: true });
     const filePath = path.join(nestedDir, 'a.jpg');
     fs.writeFileSync(filePath, Buffer.alloc(512, 9));
-    db.saveCachedMessage(
+    await db.saveCachedMessage(
       {
         localMsgId: 'm-nested',
         threadId: 'g-100',
@@ -666,7 +958,7 @@ describe('createAppServer REST + WebSocket integration', () => {
   });
 
   it('supports full event REST lifecycle with attachments, WebSocket updates, send-now, sendImmediately, and disk cleanup on delete', async () => {
-    db.upsertGroups([
+    await db.upsertGroups([
       {
         threadId: 'g-100',
         threadUrl: 'https://www.messenger.com/t/g-100',
@@ -674,7 +966,7 @@ describe('createAppServer REST + WebSocket integration', () => {
         avatarUrl: null
       }
     ]);
-    db.setGroupMonitored('g-100', true);
+    await db.setGroupMonitored('g-100', true);
 
     const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
     const sentMessages: Array<{ threadId: string; text: string; attachmentPaths?: string[] }> = [];
@@ -760,6 +1052,9 @@ describe('createAppServer REST + WebSocket integration', () => {
         )
       ).toBe(true);
       expect(fs.readFileSync(firstAttachmentPath)).toEqual(pngBytes);
+      expect(await db.getEventAttachmentBlobs(created.id)).toEqual([
+        { fileName: 'agenda.png', data: pngBytes }
+      ]);
 
       // WebSocket broadcast events_updated on create
       await vi.waitFor(() => {
@@ -772,7 +1067,7 @@ describe('createAppServer REST + WebSocket integration', () => {
       expect(listRes.json().events).toHaveLength(1);
       expect(listRes.json().deliveries).toEqual([]);
 
-      // 3. PUT /api/events/:id (replace attachment, remove old file from disk, update fields)
+      // 3. PUT /api/events/:id (replace attachment, remove old file & blob, update fields)
       const updatedEventAt = futureEventAt + 7_200_000;
       const notesBytes = Buffer.from('Chi tiết cuộc họp', 'utf8');
       const updateRes = await server.fastify.inject({
@@ -812,6 +1107,9 @@ describe('createAppServer REST + WebSocket integration', () => {
       expect(updated.attachments[0].originalName).toBe('notes.txt');
       expect(fs.existsSync(firstAttachmentPath)).toBe(false);
       expect(fs.readFileSync(updated.attachments[0].filePath)).toEqual(notesBytes);
+      expect(await db.getEventAttachmentBlobs(created.id)).toEqual([
+        { fileName: 'notes.txt', data: notesBytes }
+      ]);
 
       // 4. PATCH /api/events/:id/toggle
       const pauseRes = await server.fastify.inject({
@@ -850,7 +1148,7 @@ describe('createAppServer REST + WebSocket integration', () => {
       expect(afterSendList.json().deliveries).toHaveLength(1);
       expect(afterSendList.json().deliveries[0].status).toBe('SENT');
 
-      // 6. DELETE /api/events/:id removes DB row and disk directory
+      // 6. DELETE /api/events/:id removes DB row, blobs, and disk directory
       const eventDirOnDisk = path.join(eventAttachmentsDir, String(created.id));
       expect(fs.existsSync(eventDirOnDisk)).toBe(true);
 
@@ -861,10 +1159,11 @@ describe('createAppServer REST + WebSocket integration', () => {
       expect(deleteRes.statusCode).toBe(200);
       expect(deleteRes.json()).toEqual({ ok: true, removedId: created.id });
       expect(fs.existsSync(eventDirOnDisk)).toBe(false);
-      expect(db.listScheduledEvents()).toHaveLength(0);
+      expect(await db.listScheduledEvents()).toHaveLength(0);
+      expect(await db.getEventAttachmentBlobs(created.id)).toEqual([]);
 
       // 7. POST /api/events with sendImmediately + fallback creatorName to botName
-      db.updateSettings({ botName: 'Bot Thông Báo' });
+      await db.updateSettings({ botName: 'Bot Thông Báo' });
       const immediateRes = await server.fastify.inject({
         method: 'POST',
         url: '/api/events',
@@ -890,8 +1189,113 @@ describe('createAppServer REST + WebSocket integration', () => {
     }
   });
 
-  it('sanitizes traversal attachment filenames, rejects >25MB uploads and missing content, and enforces adminPassword on /api/events*', async () => {
-    db.updateSettings({ adminPassword: 'secret123' });
+  it('persists event attachment blobs across /tmp wipes on PUT, prunes removed blobs, and enforces 3-file / 2MB-file / 4MB-total caps', async () => {
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    // 1. Create event with 2 attachments (1.6 MB + 0.5 MB = 2.1 MB <= 4 MB)
+    const bufA = Buffer.alloc(Math.floor(1.6 * 1024 * 1024), 0x41);
+    const bufB = Buffer.alloc(Math.floor(0.5 * 1024 * 1024), 0x42);
+    const createRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Sự kiện có 2 tệp đính kèm',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          { fileName: 'alpha.bin', base64Data: bufA.toString('base64') },
+          { fileName: 'beta.bin', base64Data: bufB.toString('base64') }
+        ]
+      }
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json().event;
+    expect(created.attachments).toHaveLength(2);
+
+    const initialBlobs = await db.getEventAttachmentBlobs(created.id);
+    expect(initialBlobs).toHaveLength(2);
+    expect(initialBlobs.find((b) => b.fileName === 'alpha.bin')?.data).toEqual(bufA);
+    expect(initialBlobs.find((b) => b.fileName === 'beta.bin')?.data).toEqual(bufB);
+
+    // 2. Simulate ephemeral Render /tmp wipe
+    fs.rmSync(eventAttachmentsDir, { recursive: true, force: true });
+
+    // 3. Reject PUT when kept (1.6 MB) + new (2 x 1.5 MB = 3.0 MB) = 4.6 MB > 4 MB
+    const buf15 = Buffer.alloc(Math.floor(1.5 * 1024 * 1024), 0x43);
+    const overTotalPutRes = await server.fastify.inject({
+      method: 'PUT',
+      url: `/api/events/${created.id}`,
+      payload: {
+        keepAttachmentPaths: [created.attachments[0].filePath],
+        uploads: [
+          { fileName: 'extra1.bin', base64Data: buf15.toString('base64') },
+          { fileName: 'extra2.bin', base64Data: buf15.toString('base64') }
+        ]
+      }
+    });
+    expect(overTotalPutRes.statusCode).toBe(400);
+    // Original blobs remain intact on failed validation
+    expect(await db.getEventAttachmentBlobs(created.id)).toHaveLength(2);
+
+    // 4. Valid PUT keeping alpha.bin (from Turso fallback after /tmp wipe!), dropping beta.bin, and adding gamma.bin (1 MB)
+    const bufGamma = Buffer.alloc(1024 * 1024, 0x44);
+    const validPutRes = await server.fastify.inject({
+      method: 'PUT',
+      url: `/api/events/${created.id}`,
+      payload: {
+        keepAttachmentPaths: [created.attachments[0].filePath],
+        uploads: [{ fileName: 'gamma.bin', base64Data: bufGamma.toString('base64') }]
+      }
+    });
+    expect(validPutRes.statusCode).toBe(200);
+    expect(validPutRes.json().event.attachments).toHaveLength(2);
+
+    const updatedBlobs = await db.getEventAttachmentBlobs(created.id);
+    expect(updatedBlobs.map((b) => b.fileName)).toEqual(['alpha.bin', 'gamma.bin']);
+    expect(updatedBlobs.find((b) => b.fileName === 'alpha.bin')?.data).toEqual(bufA);
+    expect(updatedBlobs.find((b) => b.fileName === 'gamma.bin')?.data).toEqual(bufGamma);
+
+    // 5. PUT removing all attachments clears event_attachment_blobs for that event
+    const clearBlobsRes = await server.fastify.inject({
+      method: 'PUT',
+      url: `/api/events/${created.id}`,
+      payload: {
+        keepAttachmentPaths: [],
+        uploads: []
+      }
+    });
+    expect(clearBlobsRes.statusCode).toBe(200);
+    expect(clearBlobsRes.json().event.attachments).toEqual([]);
+    expect(await db.getEventAttachmentBlobs(created.id)).toEqual([]);
+
+    // 6. POST rejecting 3 files x 1.5 MB = 4.5 MB (> 4 MB combined total)
+    const overTotalPostRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Vượt tổng dung lượng 4 MB',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          { fileName: 'p1.bin', base64Data: buf15.toString('base64') },
+          { fileName: 'p2.bin', base64Data: buf15.toString('base64') },
+          { fileName: 'p3.bin', base64Data: buf15.toString('base64') }
+        ]
+      }
+    });
+    expect(overTotalPostRes.statusCode).toBe(400);
+  });
+
+  it('sanitizes traversal attachment filenames, rejects >2MB single / >3 attachments and missing content, and enforces adminPassword on /api/events*', async () => {
+    await db.updateSettings({ adminPassword: 'secret123' });
     const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
 
     server = await createAppServer({
@@ -958,8 +1362,8 @@ describe('createAppServer REST + WebSocket integration', () => {
     });
     expect(missingTargetsRes.statusCode).toBe(400);
 
-    // 5. > 25 MB upload -> 400 and leaves zero events / zero files on disk
-    const oversizedBytes = Buffer.alloc(25 * 1024 * 1024 + 1, 0x41);
+    // 5. > 2 MB upload -> 400 and leaves zero events / zero files on disk
+    const oversizedBytes = Buffer.alloc(2 * 1024 * 1024 + 1, 0x41);
     const oversizedRes = await server.fastify.inject({
       method: 'POST',
       url: '/api/events',
@@ -976,11 +1380,11 @@ describe('createAppServer REST + WebSocket integration', () => {
       }
     });
     expect(oversizedRes.statusCode).toBe(400);
-    expect(db.listScheduledEvents()).toHaveLength(0);
+    expect(await db.listScheduledEvents()).toHaveLength(0);
     expect(fs.existsSync(eventAttachmentsDir)).toBe(false);
 
-    // 6. > 5 attachments -> 400
-    const sixUploads = Array.from({ length: 6 }, (_, i) => ({
+    // 6. > 3 attachments -> 400
+    const fourUploads = Array.from({ length: 4 }, (_, i) => ({
       fileName: `f${i}.txt`,
       base64Data: Buffer.from(`file-${i}`).toString('base64')
     }));
@@ -991,12 +1395,12 @@ describe('createAppServer REST + WebSocket integration', () => {
         content: 'Quá nhiều tệp',
         creatorName: 'Admin',
         eventAt: Date.now() + 60_000,
-        uploads: sixUploads
+        uploads: fourUploads
       }
     });
     expect(tooManyRes.statusCode).toBe(400);
 
-    // 7. Path traversal filename sanitization inside <eventAttachmentsDir>/<id>/
+    // 7. Path traversal filename sanitization inside <eventAttachmentsDir>/<id>/ (max 3 per event)
     const traversalRes = await server.fastify.inject({
       method: 'POST',
       url: '/api/events',
@@ -1016,10 +1420,6 @@ describe('createAppServer REST + WebSocket integration', () => {
           {
             fileName: '...',
             base64Data: Buffer.from('dots-content').toString('base64')
-          },
-          {
-            fileName: ' . .hidden ',
-            base64Data: Buffer.from('space-dot-content').toString('base64')
           }
         ]
       }
@@ -1028,7 +1428,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(traversalRes.statusCode).toBe(201);
     const sanitizedEvent = traversalRes.json().event;
     const expectedDir = path.resolve(eventAttachmentsDir, String(sanitizedEvent.id));
-    expect(sanitizedEvent.attachments).toHaveLength(4);
+    expect(sanitizedEvent.attachments).toHaveLength(3);
 
     for (const att of sanitizedEvent.attachments as Array<{ filePath: string; originalName: string }>) {
       const resolvedFile = path.resolve(att.filePath);
@@ -1039,9 +1439,26 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(path.basename(sanitizedEvent.attachments[0].filePath)).toBe('evil.txt');
     expect(path.basename(sanitizedEvent.attachments[1].filePath)).toBe('hidden_.txt');
     expect(path.basename(sanitizedEvent.attachments[2].filePath)).toMatch(/^attachment-.*\.bin$/);
-    expect(path.basename(sanitizedEvent.attachments[3].filePath)).toBe('hidden');
     expect(fs.existsSync(path.resolve(eventAttachmentsDir, 'evil.txt'))).toBe(false);
     expect(fs.existsSync(path.resolve(tmpDir, 'evil.txt'))).toBe(false);
+
+    const traversalRes2 = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Kiểm tra tên tệp dấu chấm và khoảng trắng',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          {
+            fileName: ' . .hidden ',
+            base64Data: Buffer.from('space-dot-content').toString('base64')
+          }
+        ]
+      }
+    });
+    expect(traversalRes2.statusCode).toBe(201);
+    expect(path.basename(traversalRes2.json().event.attachments[0].filePath)).toBe('hidden');
 
     // 8. send-now without eventScheduler returns 503
     const sendNowNoSched = await server.fastify.inject({
@@ -1057,7 +1474,11 @@ describe('createAppServer REST + WebSocket integration', () => {
     });
     expect(delNoSched.statusCode).toBe(200);
     expect(fs.existsSync(expectedDir)).toBe(false);
-    expect(db.listScheduledEvents()).toHaveLength(0);
+    await server.fastify.inject({
+      method: 'DELETE',
+      url: `/api/events/${traversalRes2.json().event.id}`
+    });
+    expect(await db.listScheduledEvents()).toHaveLength(0);
   });
 
   it('persists eventCommandsEnabled and eventTemplate and clamps eventInterGroupDelayMs in PUT /api/settings', async () => {
@@ -1126,7 +1547,7 @@ describe('createAppServer REST + WebSocket integration', () => {
         runTickNow: async () => undefined,
         sendEventNow: async () => {
           if (nextCallBehavior === 'throw') {
-            throw new Error('Playwright crashed');
+            throw new Error('MQTT transport disconnected');
           }
           return {
             ok: false,
@@ -1135,7 +1556,7 @@ describe('createAppServer REST + WebSocket integration', () => {
             error: 'Phiên Messenger chưa sẵn sàng'
           };
         },
-        deleteEventWithFiles: async (id) => db.deleteScheduledEvent(id) !== null
+        deleteEventWithFiles: async (id) => (await db.deleteScheduledEvent(id)) !== null
       }
     });
 
@@ -1161,7 +1582,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(failReturnRes.json().event.enabled).toBe(false);
     expect(failReturnRes.json().event.nextRunAt).toBeNull();
     expect(failReturnRes.json().event.lastError).toBe('Phiên Messenger chưa sẵn sàng');
-    expect(db.getScheduledEvent(failReturnRes.json().event.id)?.status).toBe('failed');
+    expect((await db.getScheduledEvent(failReturnRes.json().event.id))?.status).toBe('failed');
 
     // 2. sendEventNow throws synchronously/async
     nextCallBehavior = 'throw';
@@ -1180,12 +1601,12 @@ describe('createAppServer REST + WebSocket integration', () => {
       ok: false,
       sentCount: 0,
       failedCount: 0,
-      error: 'Playwright crashed'
+      error: 'MQTT transport disconnected'
     });
     expect(throwRes.json().event.status).toBe('failed');
     expect(throwRes.json().event.enabled).toBe(false);
     expect(throwRes.json().event.nextRunAt).toBeNull();
-    expect(throwRes.json().event.lastError).toBe('Playwright crashed');
+    expect(throwRes.json().event.lastError).toBe('MQTT transport disconnected');
 
     // 3. No eventScheduler wired when sendImmediately: true, recurrence: 'once'
     await server.close();
@@ -1255,13 +1676,13 @@ describe('createAppServer REST + WebSocket integration', () => {
       });
       expect(delRes.statusCode).toBe(200);
       expect(delRes.json()).toEqual({ ok: true, removedId: eventId });
-      expect(db.getScheduledEvent(eventId)).toBeNull();
+      expect(await db.getScheduledEvent(eventId)).toBeNull();
     } finally {
       rmSpy.mockRestore();
     }
   });
 
-  it('scopes 40 MB bodyLimit to event upload routes while enforcing 16 KB on /api/auth/verify and default 1 MB elsewhere', async () => {
+  it('scopes 8 MB bodyLimit to event upload routes while enforcing 16 KB on /api/auth/verify and default 1 MB elsewhere', async () => {
     const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
     server = await createAppServer({
       db,
@@ -1289,7 +1710,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     });
     expect(oversizedNonEventRes.statusCode).toBe(413);
 
-    // 3. > 1.5 MB base64 attachment to POST /api/events -> 201
+    // 3. > 1.5 MB base64 attachment (<= 2 MB) to POST /api/events -> 201
     const largeBytes = Buffer.alloc(1.5 * 1024 * 1024, 0x42);
     const largeBase64 = largeBytes.toString('base64');
     const createLargeRes = await server.fastify.inject({
@@ -1306,7 +1727,7 @@ describe('createAppServer REST + WebSocket integration', () => {
     const createdId = createLargeRes.json().event.id as number;
     expect(createLargeRes.json().event.attachments).toHaveLength(1);
 
-    // 4. > 1.5 MB base64 attachment to PUT /api/events/:id -> 200
+    // 4. > 1.5 MB base64 attachment (<= 2 MB) to PUT /api/events/:id -> 200
     const updateLargeRes = await server.fastify.inject({
       method: 'PUT',
       url: `/api/events/${createdId}`,
@@ -1319,12 +1740,24 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(updateLargeRes.statusCode).toBe(200);
     expect(updateLargeRes.json().event.attachments).toHaveLength(1);
     expect(updateLargeRes.json().event.attachments[0].originalName).toBe('large-update.bin');
+
+    // 5. > 8 MB payload to POST /api/events -> 413
+    const overBodyLimitRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'x'.repeat(8.5 * 1024 * 1024),
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000
+      }
+    });
+    expect(overBodyLimitRes.statusCode).toBe(413);
   });
 
   it('reports scan discoveredCount/groupCount on POST /api/groups/scan and clears only unmonitored groups via DELETE /api/groups/unmonitored', async () => {
     const discoveryWithSummary = {
       ...groupDiscovery,
-      getLastScanSummary: () => ({ discoveredCount: 2, groupCount: 1, pageUrl: 'https://www.facebook.com/messages/t/g-100' })
+      getLastScanSummary: () => ({ discoveredCount: 2, groupCount: 1 })
     };
     server = await createAppServer({
       db,

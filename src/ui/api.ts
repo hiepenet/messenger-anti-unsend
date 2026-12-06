@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  DbRowCounts,
   EventDeliveryLog,
   EventRecurrence,
   EventTargetScope,
@@ -9,6 +10,7 @@ import type {
   RecentSender,
   RuntimeStatus,
   ScheduledEvent,
+  StorageMode,
   UnsendLogEntry,
   WsServerEvent
 } from '../shared/types';
@@ -61,6 +63,9 @@ export interface OverviewData {
   botSenderKey: string | null;
   listeningEnabled: boolean;
   hasAdminPassword: boolean;
+  hasAppState: boolean;
+  storageMode: StorageMode;
+  dbCounts: DbRowCounts;
   monitoredGroupsCount: number;
   totalGroupsCount: number;
   activeTabsCount: number;
@@ -155,8 +160,25 @@ export function fetchOverview(): Promise<OverviewData> {
   return apiRequest<OverviewData>('/api/overview');
 }
 
-export function openLoginWindow(): Promise<{ ok: boolean; status: RuntimeStatus }> {
-  return apiRequest('/api/session/login-window', { method: 'POST', body: '{}' });
+export function saveSessionAppState(appStateJson: string): Promise<{
+  ok: boolean;
+  status: RuntimeStatus;
+  botName: string | null;
+  botSenderKey: string | null;
+  hasAppState: boolean;
+}> {
+  return apiRequest('/api/session/appstate', {
+    method: 'POST',
+    body: JSON.stringify({ appStateJson })
+  });
+}
+
+export function clearSessionAppState(): Promise<{
+  ok: boolean;
+  status: RuntimeStatus;
+  hasAppState: boolean;
+}> {
+  return apiRequest('/api/session/appstate', { method: 'DELETE' });
 }
 
 export function startHeadlessSession(): Promise<{ ok: boolean; status: RuntimeStatus }> {
@@ -265,7 +287,11 @@ export function fetchUnsendLogs(limit = 100): Promise<{ logs: UnsendLogEntry[] }
   return apiRequest(`/api/logs?limit=${limit}`);
 }
 
-export function fetchSettings(): Promise<{ settings: AppSettings; hasAdminPassword: boolean }> {
+export function fetchSettings(): Promise<{
+  settings: AppSettings;
+  hasAdminPassword: boolean;
+  hasAppState?: boolean;
+}> {
   return apiRequest('/api/settings');
 }
 
@@ -328,6 +354,7 @@ export function saveSettings(
 ): Promise<{
   settings: AppSettings;
   hasAdminPassword: boolean;
+  hasAppState?: boolean;
   requiresRestartForRemoteBind?: boolean;
 }> {
   return apiRequest('/api/settings', {

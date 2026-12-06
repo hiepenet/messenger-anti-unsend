@@ -18,8 +18,9 @@ import type {
 } from '../api';
 
 const UTC7_OFFSET_MS = 7 * 60 * 60 * 1000;
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-const MAX_EVENT_ATTACHMENTS = 5;
+const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const MAX_EVENT_ATTACHMENTS = 3;
 
 type SendMode = 'once' | 'recurring' | 'immediate';
 type RecurringCadence = 'daily' | 'weekly' | 'monthly';
@@ -263,6 +264,9 @@ export const EventsView: React.FC<EventsViewProps> = ({
   }, [groups]);
 
   const totalAttachmentCount = keptAttachments.length + pendingUploads.length;
+  const totalAttachmentBytes =
+    keptAttachments.reduce((sum, att) => sum + att.fileSize, 0) +
+    pendingUploads.reduce((sum, item) => sum + item.fileSize, 0);
   const mentionLabel = botName?.trim() ? `@${botName.trim()}` : '@TênBot';
   const isImmediateMode = editingEventId === null && sendMode === 'immediate';
 
@@ -313,10 +317,21 @@ export const EventsView: React.FC<EventsViewProps> = ({
       if (file.size > MAX_ATTACHMENT_BYTES) {
         setFeedback({
           type: 'error',
-          text: `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn tối đa 25 MB.`
+          text: `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn tối đa 2 MB mỗi tệp.`
         });
         return;
       }
+    }
+
+    const incomingBytes = files.reduce((sum, file) => sum + file.size, 0);
+    if (totalAttachmentBytes + incomingBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      setFeedback({
+        type: 'error',
+        text: `Tổng dung lượng tệp đính kèm (${formatFileSize(
+          totalAttachmentBytes + incomingBytes
+        )}) vượt quá giới hạn tối đa 4 MB mỗi sự kiện.`
+      });
+      return;
     }
 
     try {
@@ -681,11 +696,12 @@ export const EventsView: React.FC<EventsViewProps> = ({
                   htmlFor="event-attachments"
                   className="block text-xs font-medium text-slate-700"
                 >
-                  Ảnh / Tệp đính kèm (tùy chọn, tối đa {MAX_EVENT_ATTACHMENTS} tệp, mỗi tệp &le; 25
-                  MB)
+                  Ảnh / Tệp đính kèm — Tối đa 3 tệp, &le; 2 MB/tệp (tổng &le; 4 MB, lưu bền trên
+                  SQLite Cloud)
                 </label>
                 <span className="text-[11px] text-slate-500 tabular-nums">
-                  {totalAttachmentCount}/{MAX_EVENT_ATTACHMENTS} tệp
+                  {totalAttachmentCount}/{MAX_EVENT_ATTACHMENTS} tệp (
+                  {formatFileSize(totalAttachmentBytes)} / 4 MB)
                 </span>
               </div>
               <input
@@ -954,7 +970,7 @@ export const EventsView: React.FC<EventsViewProps> = ({
                                 : 'bg-slate-200/70 text-slate-600'
                             }`}
                           >
-                            {group.isMonitored ? 'Đang theo dõi' : 'Tab tạm khi gửi'}
+                            {group.isMonitored ? 'Đang theo dõi' : 'Chỉ gửi khi đến lịch'}
                           </span>
                         </label>
                       );

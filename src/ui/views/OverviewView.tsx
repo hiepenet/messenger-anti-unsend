@@ -4,12 +4,25 @@ import type { RuntimeStatus } from '../../shared/types';
 
 interface OverviewViewProps {
   overview: OverviewData | null;
-  onOpenLogin: () => Promise<void>;
+  appStateModalOpen?: boolean;
+  onAppStateModalOpenChange?: (open: boolean) => void;
+  onSaveAppState: (appStateJson: string) => Promise<{
+    ok: boolean;
+    status: RuntimeStatus;
+    botName: string | null;
+    botSenderKey: string | null;
+    hasAppState: boolean;
+  }>;
+  onClearAppState: () => Promise<void>;
   onStartHeadless: () => Promise<void>;
   onTogglePause: () => Promise<void>;
   onClearCache: () => Promise<{ deletedMessages: number; freedBytes: number }>;
   onNavigateGroups: () => void;
 }
+
+const MAX_CACHED_MESSAGES_CAP = 3000;
+const MAX_UNSEND_LOGS_CAP = 1000;
+const MAX_EVENT_DELIVERIES_CAP = 2000;
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 MB';
@@ -20,6 +33,11 @@ function formatBytes(bytes: number): string {
   return `${mb.toFixed(1)} MB`;
 }
 
+function formatViCount(value: number): string {
+  const safe = Math.max(0, Math.floor(value));
+  return String(safe).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
 function getStatusMeta(status: RuntimeStatus): {
   label: string;
   description: string;
@@ -28,38 +46,38 @@ function getStatusMeta(status: RuntimeStatus): {
   switch (status) {
     case 'MONITORING':
       return {
-        label: 'Đang theo dõi ngầm (Headless)',
+        label: 'Đang lắng nghe MQTT',
         description:
-          'Trình duyệt Chromium đang chạy ẩn ổn định 24/7. Các nhóm đã bật sẽ tự động bắt và gửi lại tin nhắn thu hồi.',
+          'Kết nối Messenger MQTT đang hoạt động 24/7 với mức RAM tối giản. Các nhóm đã bật sẽ tự động bắt và gửi lại tin nhắn thu hồi.',
         badgeClass: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-600/20'
       };
     case 'LOGIN_OPEN':
       return {
-        label: 'Đang mở cửa sổ trình duyệt đăng nhập',
+        label: 'Đang cập nhật Cookie (AppState)',
         description:
-          'Hãy đăng nhập tài khoản phụ, xác nhận 2FA và nhập mã PIN 6 số E2EE trên cửa sổ Chromium vừa mở, sau đó bấm "Lưu & Chuyển sang chạy ngầm".',
+          'Vui lòng dán chuỗi JSON Cookie (AppState) từ Cookie-Editor hoặc C3C FbState để kết nối phiên Messenger MQTT.',
         badgeClass: 'bg-blue-50 text-blue-700 ring-1 ring-blue-600/20'
       };
     case 'PAUSED':
       return {
         label: 'Đang tạm dừng lắng nghe',
         description:
-          'Phiên đăng nhập vẫn được giữ nguyên nhưng hệ thống đang tạm ngưng gửi lại tin nhắn thu hồi.',
+          'Phiên MQTT vẫn được giữ nguyên nhưng hệ thống đang tạm ngưng gửi lại tin nhắn thu hồi.',
         badgeClass: 'bg-amber-50 text-amber-800 ring-1 ring-amber-600/20'
       };
     case 'AUTH_REQUIRED':
       return {
-        label: 'Cần xác thực lại phiên Facebook',
+        label: 'Cần cập nhật Cookie (AppState)',
         description:
-          'Phát hiện điều hướng về /login hoặc /checkpoint. Hệ thống đã dừng mọi thao tác tự động để an toàn tuyệt đối cho tài khoản phụ.',
+          'Cookie Facebook hết hạn, bị checkpoint hoặc chưa cấu hình. Hệ thống đã dừng mọi kết nối tự động để bảo vệ tài khoản phụ.',
         badgeClass: 'bg-rose-50 text-rose-700 ring-1 ring-rose-600/25'
       };
     case 'STOPPED':
     default:
       return {
-        label: 'Chưa khởi động phiên theo dõi',
+        label: 'Chưa kết nối MQTT',
         description:
-          'Mở trình duyệt đăng nhập ở lần đầu sử dụng, hoặc bấm "Lưu & Chuyển sang chạy ngầm" nếu hồ sơ đã đăng nhập sẵn.',
+          'Bấm "Nhập / Đổi Cookie (AppState)" để dán cookie tài khoản phụ, hoặc bấm "Kết nối lại MQTT" nếu đã lưu sẵn Cookie.',
         badgeClass: 'bg-slate-100 text-slate-700 ring-1 ring-slate-500/20'
       };
   }
@@ -67,7 +85,10 @@ function getStatusMeta(status: RuntimeStatus): {
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   overview,
-  onOpenLogin,
+  appStateModalOpen: controlledModalOpen,
+  onAppStateModalOpenChange,
+  onSaveAppState,
+  onClearAppState,
   onStartHeadless,
   onTogglePause,
   onClearCache,
@@ -77,6 +98,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
+  const [internalModalOpen, setInternalModalOpen] = useState(false);
+  const [appStateInput, setAppStateInput] = useState('');
+  const [appStateError, setAppStateError] = useState<string | null>(null);
+  const [savingAppState, setSavingAppState] = useState(false);
+
+  const isModalControlled = controlledModalOpen !== undefined;
+  const appStateModalOpen = isModalControlled ? controlledModalOpen : internalModalOpen;
+  const setAppStateModalOpen = (open: boolean) => {
+    if (open) {
+      setAppStateError(null);
+    }
+    if (!isModalControlled) {
+      setInternalModalOpen(open);
+    }
+    onAppStateModalOpenChange?.(open);
+  };
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     setBusyAction(key);
@@ -90,6 +127,45 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       });
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleSaveAppStateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = appStateInput.trim();
+    if (!trimmed) {
+      setAppStateError('Vui lòng dán dữ liệu JSON hoặc Base64 Cookie (AppState).');
+      return;
+    }
+
+    setSavingAppState(true);
+    setAppStateError(null);
+    setFeedback(null);
+    try {
+      const res = await onSaveAppState(trimmed);
+      if (!res.ok) {
+        setAppStateError(
+          res.status === 'AUTH_REQUIRED'
+            ? 'Facebook từ chối Cookie này hoặc tài khoản đang bị checkpoint. Hãy kiểm tra lại trên trình duyệt rồi xuất Cookie mới.'
+            : 'Không thể kết nối Messenger MQTT bằng Cookie này. Vui lòng thử lại.'
+        );
+        return;
+      }
+
+      setAppStateInput('');
+      setAppStateModalOpen(false);
+      setFeedback({
+        type: 'success',
+        text: res.botName
+          ? `Đã lưu Cookie và kết nối MQTT thành công (${res.botName}).`
+          : 'Đã lưu Cookie (AppState) và kết nối Messenger MQTT thành công.'
+      });
+    } catch (err) {
+      setAppStateError(
+        err instanceof Error ? err.message : 'Không thể lưu Cookie (AppState) và kết nối MQTT'
+      );
+    } finally {
+      setSavingAppState(false);
     }
   };
 
@@ -109,6 +185,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       ? Math.round((cacheUsedMb / overview.cache.maxCacheSizeMb) * 100)
       : 0
   );
+
+  const dbCounts = overview.dbCounts ?? {
+    cachedMessages: 0,
+    unsendLogs: 0,
+    eventDeliveries: 0
+  };
+  const isTursoCloud = overview.storageMode === 'turso';
 
   return (
     <div className="space-y-6">
@@ -130,12 +213,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-base font-semibold text-slate-900">
-                Phiên kết nối Tài khoản Phụ (Facebook Messenger)
+                Phiên kết nối MQTT Tài khoản Phụ (Facebook Messenger)
               </h2>
               <span
                 className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${statusMeta.badgeClass}`}
               >
                 {statusMeta.label}
+              </span>
+              <span
+                className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                  overview.hasAppState
+                    ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-600/15'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {overview.hasAppState ? 'Đã lưu Cookie (AppState)' : 'Chưa có Cookie'}
               </span>
             </div>
             <p className="max-w-2xl text-sm leading-relaxed text-slate-600">
@@ -145,12 +237,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <span>
                 Tài khoản nhận diện:{' '}
                 <strong className="font-medium text-slate-800">
-                  {overview.botName ?? 'Chưa nhận diện (cần đăng nhập)'}
+                  {overview.botName ?? 'Chưa nhận diện (cần nhập Cookie)'}
                 </strong>
               </span>
               {overview.botSenderKey && (
                 <span>
-                  Định danh nick phụ:{' '}
+                  UID tài khoản phụ:{' '}
                   <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
                     {overview.botSenderKey}
                   </code>
@@ -163,18 +255,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <button
               type="button"
               disabled={busyAction !== null}
-              onClick={() =>
-                runAction('login', async () => {
-                  await onOpenLogin();
-                  setFeedback({
-                    type: 'success',
-                    text: 'Đã mở cửa sổ Chromium đăng nhập trực tiếp trên máy chủ.'
-                  });
-                })
-              }
-              className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={() => {
+                setAppStateError(null);
+                setAppStateModalOpen(true);
+              }}
+              className="cursor-pointer rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {busyAction === 'login' ? 'Đang mở cửa sổ...' : 'Mở trình duyệt đăng nhập'}
+              Nhập / Đổi Cookie (AppState)
             </button>
 
             <button
@@ -185,15 +272,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   await onStartHeadless();
                   setFeedback({
                     type: 'success',
-                    text: 'Đã lưu phiên và chuyển sang chế độ theo dõi ngầm (Headless).'
+                    text: 'Đã kích hoạt kết nối lại phiên Messenger MQTT.'
                   });
                 })
               }
-              className="cursor-pointer rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {busyAction === 'headless'
-                ? 'Đang khởi chạy ngầm...'
-                : 'Lưu & Chuyển sang chạy ngầm'}
+              {busyAction === 'headless' ? 'Đang kết nối MQTT...' : 'Kết nối lại MQTT'}
             </button>
 
             <button
@@ -216,6 +301,25 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   ? 'Tiếp tục lắng nghe'
                   : 'Tạm dừng'}
             </button>
+
+            {overview.hasAppState && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  runAction('logout', async () => {
+                    await onClearAppState();
+                    setFeedback({
+                      type: 'success',
+                      text: 'Đã đăng xuất và xóa Cookie (AppState) khỏi cơ sở dữ liệu.'
+                    });
+                  })
+                }
+                className="cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-sm font-medium text-rose-700 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busyAction === 'logout' ? 'Đang xóa...' : 'Đăng xuất / Xóa Cookie'}
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -234,7 +338,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <span className="text-sm text-slate-500">/ {overview.totalGroupsCount} nhóm</span>
             </div>
             <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
-              {overview.activeTabsCount} tab nền đang kết nối trực tiếp
+              {overview.activeTabsCount} nhóm đang lắng nghe trực tiếp qua MQTT
             </p>
           </div>
           <div className="mt-4 pt-3 border-t border-slate-100">
@@ -255,14 +359,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </p>
             <div className="mt-2 flex items-baseline gap-2 tabular-nums">
               <span className="text-2xl font-bold text-slate-900">{overview.memoryRssMb}</span>
-              <span className="text-sm text-slate-500">MB (Node Core)</span>
+              <span className="text-sm text-slate-500">MB (Node MQTT)</span>
             </div>
             <p className="mt-1.5 text-xs text-slate-500">
-              Khuyến nghị tối ưu 1–15 nhóm đồng thời (~80–120 MB/tab Chromium)
+              Dùng 1 kết nối MQTT duy nhất (~40–70 MB RAM), phù hợp Render Free 512 MB.
             </p>
           </div>
           <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500">
-            Hỗ trợ treo 24/7 khi ngắt Remote Desktop
+            Không chạy trình duyệt nền tốn RAM
           </div>
         </div>
 
@@ -315,7 +419,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
           <div>
             <p className="text-xs font-medium tracking-wide text-slate-500 uppercase">
-              Bảo vệ Truy cập VPS
+              Bảo vệ Truy cập Web UI
             </p>
             <div className="mt-2">
               <span
@@ -331,7 +435,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </span>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-slate-500">
-              Kết nối trực tiếp trên máy hiện tại (localhost) luôn được miễn hỏi mật khẩu.
+              Endpoint <code className="rounded bg-slate-100 px-1">/health</code> mở công khai cho
+              keep-alive; trang quản trị yêu cầu mật khẩu khi truy cập từ xa.
             </p>
           </div>
           <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500">
@@ -339,6 +444,186 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* SQLite Cloud / Storage Health Card */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-base font-semibold text-slate-900">
+                SQLite Cloud &amp; Sức khỏe Lưu trữ
+              </h2>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                  isTursoCloud
+                    ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-600/20'
+                    : 'bg-slate-100 text-slate-700 ring-1 ring-slate-500/20'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    isTursoCloud ? 'bg-indigo-500' : 'bg-slate-500'
+                  }`}
+                />
+                {isTursoCloud ? 'Turso SQLite Cloud' : 'Local SQLite'}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              Tự động dọn dẹp theo TTL và giới hạn số dòng tối đa để tránh tràn hạn mức lưu trữ
+              SQLite Cloud.
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+          {(
+            [
+              {
+                label: 'Tin nhắn đệm',
+                count: dbCounts.cachedMessages,
+                cap: MAX_CACHED_MESSAGES_CAP,
+                capLabel: '3.000',
+                note: `Tự xóa quá ${overview.cache.cacheTtlHours} giờ hoặc vượt trần 3.000 dòng`
+              },
+              {
+                label: 'Nhật ký thu hồi',
+                count: dbCounts.unsendLogs,
+                cap: MAX_UNSEND_LOGS_CAP,
+                capLabel: '1.000',
+                note: 'Giữ tối đa 7 ngày hoặc 1.000 dòng mới nhất'
+              },
+              {
+                label: 'Lịch sử sự kiện',
+                count: dbCounts.eventDeliveries,
+                cap: MAX_EVENT_DELIVERIES_CAP,
+                capLabel: '2.000',
+                note: 'Giữ tối đa 30 ngày hoặc 2.000 dòng mới nhất'
+              }
+            ] as const
+          ).map((item) => {
+            const pct = Math.min(100, Math.round((item.count / item.cap) * 100));
+            return (
+              <div
+                key={item.label}
+                className="rounded-lg border border-slate-200 bg-slate-50/60 p-4 space-y-2"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-800">
+                    {item.label}: {formatViCount(item.count)} / {item.capLabel}
+                  </span>
+                  <span className="tabular-nums text-slate-500">{pct}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      pct >= 90 ? 'bg-amber-500' : 'bg-indigo-600'
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500">{item.note}</p>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* AppState Cookie Input Modal */}
+      {appStateModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="appstate-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="appstate-modal-title" className="text-lg font-semibold text-slate-900">
+                  Nhập / Đổi Cookie (AppState) Facebook
+                </h3>
+                <p className="mt-1 text-xs text-slate-600">
+                  Hỗ trợ trực tiếp JSON từ <strong>Cookie-Editor</strong> (<code>name/value</code>),{' '}
+                  <strong>C3C FbState</strong> (<code>key/value</code>) hoặc chuỗi Base64.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAppStateModalOpen(false)}
+                disabled={savingAppState}
+                aria-label="Đóng hộp thoại Cookie"
+                className="cursor-pointer rounded-lg px-2 py-1 text-sm text-slate-500 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50"
+              >
+                &times;
+              </button>
+            </div>
+
+            <ol className="space-y-1.5 rounded-xl border border-blue-200 bg-blue-50/70 p-4 text-xs leading-relaxed text-blue-950">
+              <li>
+                <strong>Bước 1:</strong> Đăng nhập tài khoản Facebook phụ trên trình duyệt (
+                <code>facebook.com</code> hoặc <code>messenger.com</code>).
+              </li>
+              <li>
+                <strong>Bước 2:</strong> Mở tiện ích <strong>Cookie-Editor</strong> (chọn{' '}
+                <em>Export &rarr; Export as JSON</em>) hoặc tiện ích <strong>C3C FbState</strong>{' '}
+                (chọn <em>Export AppState</em>) để sao chép toàn bộ cookie.
+              </li>
+              <li>
+                <strong>Bước 3:</strong> Dán dữ liệu vào ô bên dưới rồi bấm{' '}
+                <strong>&ldquo;Lưu &amp; Kết nối MQTT&rdquo;</strong>. Cookie sẽ được lưu kín trong
+                CSDL và không hiển thị lại ra giao diện.
+              </li>
+            </ol>
+
+            {appStateError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+              >
+                {appStateError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveAppStateSubmit} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="appstate-json-input"
+                  className="mb-1.5 block text-xs font-medium text-slate-700"
+                >
+                  Dữ liệu Cookie (AppState JSON hoặc Base64)
+                </label>
+                <textarea
+                  id="appstate-json-input"
+                  rows={7}
+                  required
+                  value={appStateInput}
+                  onChange={(e) => setAppStateInput(e.target.value)}
+                  placeholder='[{"name":"c_user","value":"1000...","domain":".facebook.com","path":"/"},{"name":"xs","value":"...","domain":".facebook.com","path":"/"}]'
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={savingAppState}
+                  onClick={() => setAppStateModalOpen(false)}
+                  className="cursor-pointer rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingAppState || !appStateInput.trim()}
+                  className="cursor-pointer rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {savingAppState ? 'Đang lưu & Kết nối MQTT...' : 'Lưu & Kết nối MQTT'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

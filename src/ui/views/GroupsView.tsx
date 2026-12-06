@@ -15,8 +15,6 @@ interface GroupsViewProps {
   ) => Promise<void>;
 }
 
-const RECOMMENDED_MAX_MONITORED = 15;
-
 function renderTabStatusBadge(status: TabStatus | undefined, isMonitored: boolean) {
   const effective: TabStatus = isMonitored ? (status ?? 'off') : 'off';
   switch (effective) {
@@ -24,28 +22,28 @@ function renderTabStatusBadge(status: TabStatus | undefined, isMonitored: boolea
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-emerald-600/20">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-          Đang lắng nghe
+          Đang lắng nghe MQTT
         </span>
       );
     case 'loading':
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-700 ring-1 ring-blue-600/20">
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500" />
-          Đang mở tab...
+          Đang kết nối MQTT...
         </span>
       );
     case 'error':
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-700 ring-1 ring-rose-600/20">
           <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
-          Lỗi tab (tự thử lại)
+          Lỗi MQTT
         </span>
       );
     case 'off':
     default:
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-          Đang tắt
+          Tắt
         </span>
       );
   }
@@ -104,7 +102,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
         if (summary.discoveredCount === 0) {
           setNotice({
             type: 'error',
-            text: 'Không tìm thấy đoạn chat nào trên Messenger. Hãy kiểm tra tài khoản đã đăng nhập xong (và nhập mã PIN E2EE nếu có) rồi bấm quét lại.'
+            text: 'Không tìm thấy đoạn chat nào trên Messenger. Hãy kiểm tra Cookie (AppState) còn hiệu lực rồi bấm quét lại.'
           });
         } else {
           const groupNote =
@@ -206,24 +204,6 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Yellow RAM Warning Banner when monitored groups > 15 */}
-      {monitoredCount > RECOMMENDED_MAX_MONITORED && (
-        <div
-          role="alert"
-          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3.5 text-sm text-amber-900 shadow-xs"
-        >
-          <p className="font-semibold">
-            Cảnh báo mức tiêu thụ RAM ({monitoredCount} nhóm đang bật &gt; khuyến nghị{' '}
-            {RECOMMENDED_MAX_MONITORED} nhóm)
-          </p>
-          <p className="mt-1 text-xs leading-relaxed text-amber-800">
-            Mỗi nhóm bật theo dõi sẽ duy trì 1 tab Chromium nền riêng biệt (~80–120 MB RAM/nhóm).
-            Nếu Windows VPS hoặc máy cá nhân có dung lượng RAM hạn chế, hãy bỏ chọn bớt các nhóm ít
-            hoạt động để đảm bảo độ mượt 24/7.
-          </p>
-        </div>
-      )}
-
       {notice && (
         <div
           className={`rounded-lg border px-4 py-3 text-sm ${
@@ -363,7 +343,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                   <th className="px-4 py-3">Tên nhóm chat</th>
                   <th className="px-4 py-3">Tính năng Bot</th>
                   <th className="px-4 py-3">Thread ID</th>
-                  <th className="px-4 py-3">Trạng thái Tab nền</th>
+                  <th className="px-4 py-3">Trạng thái MQTT</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
