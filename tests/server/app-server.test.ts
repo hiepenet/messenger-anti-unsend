@@ -1294,6 +1294,93 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(overTotalPostRes.statusCode).toBe(400);
   });
 
+  it('rolls back newly uploaded files, preserves existing disk files, and restores previous attachment blobs when updateScheduledEvent throws during PUT /api/events/:id', async () => {
+    const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      eventAttachmentsDir
+    });
+
+    const bufAlpha = Buffer.from('alpha-original-bytes', 'utf8');
+    const bufBeta = Buffer.from('beta-original-bytes', 'utf8');
+    const createRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/events',
+      payload: {
+        content: 'Sự kiện ban đầu',
+        creatorName: 'Admin',
+        eventAt: Date.now() + 60_000,
+        uploads: [
+          { fileName: 'alpha.bin', base64Data: bufAlpha.toString('base64') },
+          { fileName: 'beta.bin', base64Data: bufBeta.toString('base64') }
+        ]
+      }
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json().event;
+    const alphaPath = created.attachments[0].filePath as string;
+    const betaPath = created.attachments[1].filePath as string;
+    const gammaPath = path.join(path.dirname(alphaPath), 'gamma.bin');
+
+    // 1. Failing PUT dropping beta.bin and adding gamma.bin -> updateScheduledEvent throws
+    const updateSpy = vi
+      .spyOn(db, 'updateScheduledEvent')
+      .mockRejectedValueOnce(new Error('Turso transient write failure'));
+
+    const bufGamma = Buffer.from('gamma-new-bytes', 'utf8');
+    const failPutRes = await server.fastify.inject({
+      method: 'PUT',
+      url: `/api/events/${created.id}`,
+      payload: {
+        content: 'Nội dung mới không được lưu',
+        keepAttachmentPaths: [alphaPath],
+        uploads: [{ fileName: 'gamma.bin', base64Data: bufGamma.toString('base64') }]
+      }
+    });
+    expect(failPutRes.statusCode).toBe(500);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    // Newly uploaded gamma.bin must be rolled back; alpha.bin and beta.bin stay intact on disk
+    expect(fs.existsSync(gammaPath)).toBe(false);
+    expect(fs.existsSync(alphaPath)).toBe(true);
+    expect(fs.existsSync(betaPath)).toBe(true);
+    expect(fs.readFileSync(alphaPath)).toEqual(bufAlpha);
+    expect(fs.readFileSync(betaPath)).toEqual(bufBeta);
+
+    // DB blobs & event row must still match original [alpha.bin, beta.bin]
+    const blobsAfterFail = await db.getEventAttachmentBlobs(created.id);
+    expect(blobsAfterFail).toEqual([
+      { fileName: 'alpha.bin', data: bufAlpha },
+      { fileName: 'beta.bin', data: bufBeta }
+    ]);
+    expect((await db.getScheduledEvent(created.id))?.attachments).toHaveLength(2);
+
+    // 2. Failing PUT replacing beta.bin with a different beta.bin -> old beta.bin restored on disk & DB
+    updateSpy.mockRejectedValueOnce(new Error('Turso transient write failure 2'));
+    const bufBetaReplacement = Buffer.from('beta-replacement-bytes', 'utf8');
+    const failSameNamePutRes = await server.fastify.inject({
+      method: 'PUT',
+      url: `/api/events/${created.id}`,
+      payload: {
+        keepAttachmentPaths: [alphaPath],
+        uploads: [{ fileName: 'beta.bin', base64Data: bufBetaReplacement.toString('base64') }]
+      }
+    });
+    expect(failSameNamePutRes.statusCode).toBe(500);
+    expect(fs.existsSync(betaPath)).toBe(true);
+    expect(fs.readFileSync(betaPath)).toEqual(bufBeta);
+    expect(await db.getEventAttachmentBlobs(created.id)).toEqual([
+      { fileName: 'alpha.bin', data: bufAlpha },
+      { fileName: 'beta.bin', data: bufBeta }
+    ]);
+
+    updateSpy.mockRestore();
+  });
+
   it('sanitizes traversal attachment filenames, rejects >2MB single / >3 attachments and missing content, and enforces adminPassword on /api/events*', async () => {
     await db.updateSettings({ adminPassword: 'secret123' });
     const eventAttachmentsDir = path.join(tmpDir, 'event-attachments');

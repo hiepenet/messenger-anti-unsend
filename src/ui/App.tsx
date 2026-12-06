@@ -343,8 +343,9 @@ export const App: React.FC = () => {
               await loadAllData();
             }}
             onStartHeadless={async () => {
-              await startHeadlessSession();
+              const res = await startHeadlessSession();
               await loadAllData();
+              return res;
             }}
             onTogglePause={async () => {
               await togglePauseSession();

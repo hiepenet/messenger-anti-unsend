@@ -14,7 +14,7 @@ interface OverviewViewProps {
     hasAppState: boolean;
   }>;
   onClearAppState: () => Promise<void>;
-  onStartHeadless: () => Promise<void>;
+  onStartHeadless: () => Promise<{ ok: boolean; status: RuntimeStatus }>;
   onTogglePause: () => Promise<void>;
   onClearCache: () => Promise<{ deletedMessages: number; freedBytes: number }>;
   onNavigateGroups: () => void;
@@ -106,8 +106,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const isModalControlled = controlledModalOpen !== undefined;
   const appStateModalOpen = isModalControlled ? controlledModalOpen : internalModalOpen;
   const setAppStateModalOpen = (open: boolean) => {
-    if (open) {
-      setAppStateError(null);
+    setAppStateError(null);
+    if (!open) {
+      setAppStateInput('');
     }
     if (!isModalControlled) {
       setInternalModalOpen(open);
@@ -269,11 +270,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               disabled={busyAction !== null}
               onClick={() =>
                 runAction('headless', async () => {
-                  await onStartHeadless();
-                  setFeedback({
-                    type: 'success',
-                    text: 'Đã kích hoạt kết nối lại phiên Messenger MQTT.'
-                  });
+                  const res = await onStartHeadless();
+                  if (res.ok) {
+                    setFeedback({
+                      type: 'success',
+                      text: 'Đã kích hoạt kết nối lại phiên Messenger MQTT.'
+                    });
+                  } else {
+                    setFeedback({
+                      type: 'error',
+                      text:
+                        res.status === 'AUTH_REQUIRED'
+                          ? 'Không thể kết nối lại Messenger MQTT (thiếu Cookie hoặc phiên đã hết hạn). Hãy nhập / cập nhật lại Cookie (AppState).'
+                          : 'Không thể kết nối lại Messenger MQTT. Hãy kiểm tra hoặc cập nhật lại Cookie (AppState).'
+                    });
+                  }
                 })
               }
               className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"

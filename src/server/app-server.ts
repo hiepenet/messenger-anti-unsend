@@ -371,13 +371,14 @@ function writeEventUploadsToDisk(
 async function resolveKeptEventBlobs(
   db: AppDatabase,
   eventId: number,
-  keptAttachments: EventAttachment[]
+  keptAttachments: EventAttachment[],
+  preloadedDbBlobs?: EventBlobRecord[]
 ): Promise<{ blobs: EventBlobRecord[]; totalBytes: number }> {
   if (keptAttachments.length === 0) {
     return { blobs: [], totalBytes: 0 };
   }
 
-  let dbBlobs: EventBlobRecord[] | null = null;
+  let dbBlobs: EventBlobRecord[] | null = preloadedDbBlobs ?? null;
   const blobs: EventBlobRecord[] = [];
   let totalBytes = 0;
 
@@ -1170,10 +1171,11 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
 
         const hasUploadCandidates = Array.isArray(body.uploads) && body.uploads.length > 0;
         const attachmentsChanged = removedAttachments.length > 0 || hasUploadCandidates;
+        const previousBlobs = attachmentsChanged ? await deps.db.getEventAttachmentBlobs(id) : [];
 
         const keptResolved =
           attachmentsChanged && keptAttachments.length > 0
-            ? await resolveKeptEventBlobs(deps.db, id, keptAttachments)
+            ? await resolveKeptEventBlobs(deps.db, id, keptAttachments, previousBlobs)
             : {
                 blobs: [] as EventBlobRecord[],
                 totalBytes: keptAttachments.reduce((sum, att) => sum + Math.max(0, att.fileSize), 0)
@@ -1185,13 +1187,18 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           keptResolved.totalBytes
         );
 
-        // Remove deleted attachment files before writing new uploads so replacing a same-named file works safely
-        if (removedAttachments.length > 0) {
-          removeEventAttachmentFiles(
-            eventAttachmentsDir,
-            id,
-            removedAttachments.map((att) => att.filePath)
-          );
+        // Snapshot any removed disk files before writing new uploads so rollback can restore same-named replacements
+        const resolvedEventDir = path.resolve(eventAttachmentsDir, String(id));
+        const removedDiskBackups = new Map<string, Buffer>();
+        for (const att of removedAttachments) {
+          const resolvedPath = path.resolve(att.filePath);
+          if (isInsideDir(resolvedEventDir, resolvedPath)) {
+            try {
+              removedDiskBackups.set(resolvedPath, fs.readFileSync(resolvedPath));
+            } catch {
+              // File may already be absent on ephemeral disk
+            }
+          }
         }
 
         const written =
@@ -1204,11 +1211,31 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
               )
             : { attachments: [], blobs: [] };
 
+        let blobsOverwritten = false;
+        let updated: Awaited<ReturnType<typeof deps.db.updateScheduledEvent>> = null;
         try {
           if (attachmentsChanged) {
             await deps.db.saveEventAttachmentBlobs(id, [...keptResolved.blobs, ...written.blobs]);
+            blobsOverwritten = true;
           }
-        } catch (blobErr) {
+
+          updated = await deps.db.updateScheduledEvent(id, {
+            title,
+            content,
+            creatorName,
+            targetScope,
+            targetThreadIds,
+            recurrence,
+            eventAt,
+            nextRunAt: eventAt,
+            remindBeforeMinutes,
+            lastReminderForRunAt: null,
+            attachments: [...keptAttachments, ...written.attachments],
+            enabled,
+            status: enabled ? 'scheduled' : 'paused',
+            lastError: null
+          });
+        } catch (persistErr) {
           if (written.attachments.length > 0) {
             removeEventAttachmentFiles(
               eventAttachmentsDir,
@@ -1216,25 +1243,32 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
               written.attachments.map((att) => att.filePath)
             );
           }
-          throw blobErr;
+          for (const [backupPath, backupBuf] of removedDiskBackups.entries()) {
+            if (!fs.existsSync(backupPath)) {
+              try {
+                fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+                fs.writeFileSync(backupPath, backupBuf);
+              } catch {
+                // Best-effort restore of overwritten removed file
+              }
+            }
+          }
+          if (blobsOverwritten) {
+            await deps.db.saveEventAttachmentBlobs(id, previousBlobs).catch(() => undefined);
+          }
+          throw persistErr;
         }
 
-        const updated = await deps.db.updateScheduledEvent(id, {
-          title,
-          content,
-          creatorName,
-          targetScope,
-          targetThreadIds,
-          recurrence,
-          eventAt,
-          nextRunAt: eventAt,
-          remindBeforeMinutes,
-          lastReminderForRunAt: null,
-          attachments: [...keptAttachments, ...written.attachments],
-          enabled,
-          status: enabled ? 'scheduled' : 'paused',
-          lastError: null
-        });
+        // Delete removed attachments from disk only after both DB blob and event row updates succeed
+        if (removedAttachments.length > 0) {
+          const writtenPathSet = new Set(written.attachments.map((att) => path.resolve(att.filePath)));
+          const pathsToDelete = removedAttachments
+            .map((att) => att.filePath)
+            .filter((filePath) => !writtenPathSet.has(path.resolve(filePath)));
+          if (pathsToDelete.length > 0) {
+            removeEventAttachmentFiles(eventAttachmentsDir, id, pathsToDelete);
+          }
+        }
 
         await broadcastEventsUpdated();
         return { event: updated };
