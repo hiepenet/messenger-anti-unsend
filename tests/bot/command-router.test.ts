@@ -8,14 +8,14 @@ import { AppDatabase } from '../../src/storage/database.js';
 describe('BotCommandRouter', () => {
   let db: AppDatabase;
 
-  beforeEach(() => {
-    db = new AppDatabase(':memory:');
-    db.upsertGroups([
+  beforeEach(async () => {
+    db = await AppDatabase.open(':memory:');
+    await db.upsertGroups([
       { threadId: 'g-1', threadUrl: 'https://www.messenger.com/t/g-1', name: 'Nhóm 1', avatarUrl: null },
       { threadId: 'g-2', threadUrl: 'https://www.messenger.com/t/g-2', name: 'Nhóm 2', avatarUrl: null }
     ]);
-    db.updateGroupSettings('g-1', { isMonitored: true, botCommandsEnabled: true });
-    db.updateGroupSettings('g-2', { isMonitored: true, botCommandsEnabled: false });
+    await db.updateGroupSettings('g-1', { isMonitored: true, botCommandsEnabled: true });
+    await db.updateGroupSettings('g-2', { isMonitored: true, botCommandsEnabled: false });
   });
 
   afterEach(() => {

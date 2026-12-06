@@ -34,8 +34,8 @@ describe('EventSchedulerService', () => {
   let sender: EventMessageSender;
   let scheduler: EventSchedulerService;
 
-  beforeEach(() => {
-    db = new AppDatabase(':memory:');
+  beforeEach(async () => {
+    db = await AppDatabase.open(':memory:');
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'au-event-sched-'));
     attachmentsDir = path.join(tmpDir, 'event-attachments');
     fs.mkdirSync(attachmentsDir, { recursive: true });
@@ -79,15 +79,15 @@ describe('EventSchedulerService', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function seedGroups(): void {
-    db.upsertGroups([
+  async function seedGroups(): Promise<void> {
+    await db.upsertGroups([
       { threadId: 'g1', threadUrl: 'https://www.messenger.com/t/g1', name: 'Nhóm Một', avatarUrl: null },
       { threadId: 'g2', threadUrl: 'https://www.messenger.com/t/g2', name: 'Nhóm Hai', avatarUrl: null },
       { threadId: 'g3', threadUrl: 'https://www.messenger.com/t/g3', name: 'Nhóm Tắt', avatarUrl: null }
     ]);
-    db.setGroupMonitored('g1', true);
-    db.setGroupMonitored('g2', true);
-    db.setGroupMonitored('g3', false);
+    await db.setGroupMonitored('g1', true);
+    await db.setGroupMonitored('g2', true);
+    await db.setGroupMonitored('g3', false);
   }
 
   describe('lifecycle and status gating', () => {
@@ -110,8 +110,8 @@ describe('EventSchedulerService', () => {
     });
 
     it('does not dispatch scheduled ticks when session status is not MONITORING', async () => {
-      seedGroups();
-      const ev = db.createScheduledEvent({
+      await seedGroups();
+      const ev = await db.createScheduledEvent({
         title: 'Họp',
         content: 'Họp đầu tuần',
         creatorName: 'Nguyễn Hoàng Hiệp',
@@ -128,15 +128,15 @@ describe('EventSchedulerService', () => {
       }
 
       expect(sentCalls).toHaveLength(0);
-      const unchanged = db.getScheduledEvent(ev.id)!;
+      const unchanged = (await db.getScheduledEvent(ev.id))!;
       expect(unchanged.enabled).toBe(true);
       expect(unchanged.status).toBe('scheduled');
-      expect(db.listEventDeliveries()).toHaveLength(0);
+      expect(await db.listEventDeliveries()).toHaveLength(0);
     });
 
     it('guards runTickNow with tickRunning mutex against overlapping calls', async () => {
-      seedGroups();
-      db.createScheduledEvent({
+      await seedGroups();
+      await db.createScheduledEvent({
         title: '',
         content: 'Thông báo song song',
         creatorName: 'Admin',
@@ -148,6 +148,10 @@ describe('EventSchedulerService', () => {
         nextRunAt: nowMs
       });
 
+      let resolveEnteredSend!: () => void;
+      const enteredSend = new Promise<void>((resolve) => {
+        resolveEnteredSend = resolve;
+      });
       let resolveSend!: () => void;
       const sendGate = new Promise<void>((resolve) => {
         resolveSend = resolve;
@@ -155,6 +159,7 @@ describe('EventSchedulerService', () => {
 
       senderImpl = async (threadId, payload) => {
         sentCalls.push({ threadId, text: payload.text });
+        resolveEnteredSend();
         await sendGate;
         return { sent: true };
       };
@@ -163,7 +168,13 @@ describe('EventSchedulerService', () => {
       const second = scheduler.runTickNow();
       await second;
 
+      await enteredSend;
       expect(sentCalls).toHaveLength(1);
+
+      const third = scheduler.runTickNow();
+      await third;
+      expect(sentCalls).toHaveLength(1);
+
       resolveSend();
       await first;
       expect(sentCalls).toHaveLength(1);
@@ -172,14 +183,14 @@ describe('EventSchedulerService', () => {
 
   describe('scheduled main occurrence and multi-group delay', () => {
     it('dispatches once event to all monitored groups sequentially with inter-group delay and marks completed', async () => {
-      seedGroups();
-      db.updateSettings({ eventInterGroupDelayMs: 2500 });
+      await seedGroups();
+      await db.updateSettings({ eventInterGroupDelayMs: 2500 });
 
       const attPath = path.join(attachmentsDir, '1', 'agenda.txt');
       fs.mkdirSync(path.dirname(attPath), { recursive: true });
       fs.writeFileSync(attPath, 'agenda');
 
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: 'Họp tuần',
         content: 'Review sprint',
         creatorName: 'Nguyễn Hoàng Hiệp',
@@ -203,14 +214,14 @@ describe('EventSchedulerService', () => {
       }
       expect(sleepCalls).toEqual([2500]);
 
-      const updated = db.getScheduledEvent(ev.id)!;
+      const updated = (await db.getScheduledEvent(ev.id))!;
       expect(updated.enabled).toBe(false);
       expect(updated.nextRunAt).toBeNull();
       expect(updated.status).toBe('completed');
       expect(updated.lastRunAt).toBe(nowMs);
       expect(updated.lastError).toBeNull();
 
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries).toHaveLength(2);
       expect(deliveries.every((d) => d.status === 'SENT' && d.kind === 'main')).toBe(true);
       expect(emittedEvents.some((e) => e.type === 'event_delivery_logged')).toBe(true);
@@ -218,9 +229,9 @@ describe('EventSchedulerService', () => {
     });
 
     it('skips already-delivered (eventId, occurrenceKey, threadId) cleanly without duplicate send or unneeded delay', async () => {
-      seedGroups();
-      db.updateSettings({ eventInterGroupDelayMs: 2500 });
-      const ev = db.createScheduledEvent({
+      await seedGroups();
+      await db.updateSettings({ eventInterGroupDelayMs: 2500 });
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Nhắc lịch',
         creatorName: 'Lan',
@@ -231,7 +242,7 @@ describe('EventSchedulerService', () => {
         nextRunAt: nowMs
       });
 
-      db.recordEventDelivery({
+      await db.recordEventDelivery({
         eventId: ev.id,
         occurrenceKey: `main:${nowMs}`,
         kind: 'main',
@@ -246,12 +257,12 @@ describe('EventSchedulerService', () => {
       expect(sentCalls).toHaveLength(1);
       expect(sentCalls[0].threadId).toBe('g2');
       expect(sleepCalls).toHaveLength(0);
-      expect(db.getScheduledEvent(ev.id)!.status).toBe('completed');
+      expect((await db.getScheduledEvent(ev.id))!.status).toBe('completed');
     });
 
     it('marks once event failed when all target group sends fail and stores first error', async () => {
-      seedGroups();
-      const ev = db.createScheduledEvent({
+      await seedGroups();
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Test lỗi',
         creatorName: 'Lan',
@@ -270,13 +281,13 @@ describe('EventSchedulerService', () => {
 
       await scheduler.runTickNow();
 
-      const updated = db.getScheduledEvent(ev.id)!;
+      const updated = (await db.getScheduledEvent(ev.id))!;
       expect(updated.enabled).toBe(false);
       expect(updated.nextRunAt).toBeNull();
       expect(updated.status).toBe('failed');
       expect(updated.lastError).toBe('Lỗi ở g1');
 
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries).toHaveLength(2);
       expect(deliveries.every((d) => d.status === 'FAILED')).toBe(true);
     });
@@ -284,9 +295,9 @@ describe('EventSchedulerService', () => {
 
   describe('advance reminders', () => {
     it('sends advance reminder once before eventAt, then sends main occurrence and resets lastReminderForRunAt for recurring events', async () => {
-      seedGroups();
+      await seedGroups();
       const eventTime = utc7(2026, 6, 1, 11, 0, 0);
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: 'Standup',
         content: 'Báo cáo tiến độ',
         creatorName: 'Minh Anh',
@@ -311,7 +322,7 @@ describe('EventSchedulerService', () => {
       expect(sentCalls[0].text).toContain('NHẮC SỰ KIỆN TRƯỚC 15 PHÚT');
       expect(sentCalls[0].text).toContain('Người tạo: Minh Anh');
       expect(sentCalls[0].text).toContain('Báo cáo tiến độ');
-      expect(db.getScheduledEvent(ev.id)!.lastReminderForRunAt).toBe(eventTime);
+      expect((await db.getScheduledEvent(ev.id))!.lastReminderForRunAt).toBe(eventTime);
 
       // Tick again at 10:50 -> must NOT send reminder twice
       nowMs = utc7(2026, 6, 1, 10, 50, 0);
@@ -325,20 +336,20 @@ describe('EventSchedulerService', () => {
       expect(sentCalls[1].text).toContain('Người tạo: Minh Anh');
       expect(sentCalls[1].text).toContain('Báo cáo tiến độ');
 
-      const afterMain = db.getScheduledEvent(ev.id)!;
+      const afterMain = (await db.getScheduledEvent(ev.id))!;
       expect(afterMain.nextRunAt).toBe(utc7(2026, 6, 2, 11, 0, 0));
       expect(afterMain.lastReminderForRunAt).toBeNull();
       expect(afterMain.status).toBe('scheduled');
       expect(afterMain.enabled).toBe(true);
 
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries.map((d) => d.kind).sort()).toEqual(['main', 'reminder']);
     });
 
     it('marks stale reminder as handled without sending when reminderAt is older than graceWindowMs', async () => {
-      seedGroups();
+      await seedGroups();
       const eventTime = utc7(2026, 6, 1, 11, 0, 0);
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Nhắc nhở',
         creatorName: 'Minh Anh',
@@ -356,16 +367,16 @@ describe('EventSchedulerService', () => {
       await scheduler.runTickNow();
 
       expect(sentCalls).toHaveLength(0);
-      expect(db.getScheduledEvent(ev.id)!.lastReminderForRunAt).toBe(eventTime);
-      expect(db.listEventDeliveries()).toHaveLength(0);
+      expect((await db.getScheduledEvent(ev.id))!.lastReminderForRunAt).toBe(eventTime);
+      expect(await db.listEventDeliveries()).toHaveLength(0);
     });
   });
 
   describe('stale grace window policy', () => {
     it('records SKIPPED_MISSED and completes once event missed past graceWindowMs without spamming', async () => {
-      seedGroups();
+      await seedGroups();
       const missedAt = utc7(2026, 6, 1, 9, 0, 0);
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Quá hạn 1 lần',
         creatorName: 'Admin',
@@ -381,20 +392,20 @@ describe('EventSchedulerService', () => {
       await scheduler.runTickNow();
 
       expect(sentCalls).toHaveLength(0);
-      const updated = db.getScheduledEvent(ev.id)!;
+      const updated = (await db.getScheduledEvent(ev.id))!;
       expect(updated.enabled).toBe(false);
       expect(updated.status).toBe('completed');
       expect(updated.nextRunAt).toBeNull();
 
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries).toHaveLength(2);
       expect(deliveries.every((d) => d.status === 'SKIPPED_MISSED' && d.occurrenceKey === `main:${missedAt}`)).toBe(true);
     });
 
     it('records SKIPPED_MISSED and catches recurring nextRunAt up past now without spamming intermediate occurrences', async () => {
-      seedGroups();
+      await seedGroups();
       const startAt = utc7(2026, 6, 1, 9, 0, 0);
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Daily catch-up',
         creatorName: 'Admin',
@@ -413,13 +424,13 @@ describe('EventSchedulerService', () => {
       await scheduler.runTickNow();
 
       expect(sentCalls).toHaveLength(0);
-      const updated = db.getScheduledEvent(ev.id)!;
+      const updated = (await db.getScheduledEvent(ev.id))!;
       expect(updated.enabled).toBe(true);
       expect(updated.status).toBe('scheduled');
       expect(updated.nextRunAt).toBe(utc7(2026, 6, 5, 9, 0, 0));
       expect(updated.lastReminderForRunAt).toBeNull();
 
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries).toHaveLength(1);
       expect(deliveries[0].status).toBe('SKIPPED_MISSED');
       expect(deliveries[0].occurrenceKey).toBe(`main:${startAt}`);
@@ -428,10 +439,10 @@ describe('EventSchedulerService', () => {
 
   describe('sendEventNow and deleteEventWithFiles', () => {
     it('sendEventNow works in PAUSED status and preserves future nextRunAt', async () => {
-      seedGroups();
+      await seedGroups();
       status = 'PAUSED';
       const futureAt = utc7(2026, 6, 10, 20, 0, 0);
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: 'Sự kiện tương lai',
         content: 'Gửi thử nghiệm',
         creatorName: 'Admin',
@@ -449,20 +460,20 @@ describe('EventSchedulerService', () => {
       expect(sentCalls.every((c) => c.allowWhenPaused === true)).toBe(true);
       expect(sleepCalls).toEqual([2500]);
 
-      const after = db.getScheduledEvent(ev.id)!;
+      const after = (await db.getScheduledEvent(ev.id))!;
       expect(after.nextRunAt).toBe(futureAt);
       expect(after.enabled).toBe(true);
       expect(after.status).toBe('scheduled');
       expect(after.lastRunAt).toBe(nowMs);
 
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries).toHaveLength(2);
       expect(deliveries.every((d) => d.kind === 'manual' && d.occurrenceKey === `manual:${nowMs}`)).toBe(true);
     });
 
     it('sendEventNow rejects when session status is STOPPED, LOGIN_OPEN, or AUTH_REQUIRED', async () => {
-      seedGroups();
-      const ev = db.createScheduledEvent({
+      await seedGroups();
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Blocked',
         creatorName: 'Admin',
@@ -484,7 +495,7 @@ describe('EventSchedulerService', () => {
     });
 
     it('deleteEventWithFiles removes DB record and attachment directory on disk', async () => {
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: 'Xóa',
         content: 'Kèm file',
         creatorName: 'Admin',
@@ -501,7 +512,7 @@ describe('EventSchedulerService', () => {
 
       const deleted = await scheduler.deleteEventWithFiles(ev.id);
       expect(deleted).toBe(true);
-      expect(db.getScheduledEvent(ev.id)).toBeNull();
+      expect(await db.getScheduledEvent(ev.id)).toBeNull();
       expect(fs.existsSync(eventDir)).toBe(false);
       expect(emittedEvents.some((e) => e.type === 'events_updated')).toBe(true);
 
@@ -510,9 +521,9 @@ describe('EventSchedulerService', () => {
   });
 
   describe('handleIncomingChatMessage', () => {
-    beforeEach(() => {
-      seedGroups();
-      db.updateSettings({ botName: 'Nick Phụ Bot', eventCommandsEnabled: true });
+    beforeEach(async () => {
+      await seedGroups();
+      await db.updateSettings({ botName: 'Nick Phụ Bot', eventCommandsEnabled: true });
     });
 
     it('ignores self messages and ignores all commands when eventCommandsEnabled is false', async () => {
@@ -526,7 +537,7 @@ describe('EventSchedulerService', () => {
       expect(selfHandled).toBe(false);
       expect(sentCalls).toHaveLength(0);
 
-      db.updateSettings({ eventCommandsEnabled: false });
+      await db.updateSettings({ eventCommandsEnabled: false });
       const disabledHandled = await scheduler.handleIncomingChatMessage({
         threadId: 'g1',
         senderName: 'Nguyễn Hoàng Hiệp',
@@ -536,7 +547,7 @@ describe('EventSchedulerService', () => {
       });
       expect(disabledHandled).toBe(false);
       expect(sentCalls).toHaveLength(0);
-      expect(db.listScheduledEvents()).toHaveLength(0);
+      expect(await db.listScheduledEvents()).toHaveLength(0);
     });
 
     it('enforces 3-second per-sender per-thread cooldown', async () => {
@@ -561,7 +572,7 @@ describe('EventSchedulerService', () => {
       });
       expect(second).toBe(true);
       expect(sentCalls).toHaveLength(1);
-      expect(db.listScheduledEvents()).toHaveLength(0);
+      expect(await db.listScheduledEvents()).toHaveLength(0);
 
       // Same user in different thread g2 IS allowed immediately
       const otherThread = await scheduler.handleIncomingChatMessage({
@@ -588,7 +599,7 @@ describe('EventSchedulerService', () => {
     });
 
     it('creates scheduled event from chat with upgraded full creator name and replies confirmation', async () => {
-      db.saveCachedMessage(
+      await db.saveCachedMessage(
         {
           localMsgId: 'msg-full-name',
           threadId: 'g1',
@@ -612,7 +623,7 @@ describe('EventSchedulerService', () => {
       });
 
       expect(handled).toBe(true);
-      const events = db.listScheduledEvents();
+      const events = await db.listScheduledEvents();
       expect(events).toHaveLength(1);
       const created = events[0];
       expect(created.creatorName).toBe('Nguyễn Hoàng Hiệp');
@@ -650,7 +661,7 @@ describe('EventSchedulerService', () => {
       expect(sentCalls[0].text).toContain('Người tạo: Nguyễn Hoàng Hiệp');
       expect(sentCalls[0].text).toContain('Họp gấp 18h');
 
-      const [ev] = db.listScheduledEvents();
+      const [ev] = await db.listScheduledEvents();
       expect(ev.targetScope).toBe('all_monitored');
       expect(ev.enabled).toBe(false);
       expect(ev.nextRunAt).toBeNull();
@@ -658,7 +669,7 @@ describe('EventSchedulerService', () => {
     });
 
     it('handles list, cancel (with scope authorization), help, and error commands', async () => {
-      const evForG1 = db.createScheduledEvent({
+      const evForG1 = await db.createScheduledEvent({
         title: '',
         content: 'Họp riêng G1',
         creatorName: 'Nguyễn Hoàng Hiệp',
@@ -669,7 +680,7 @@ describe('EventSchedulerService', () => {
         recurrence: 'once',
         eventAt: utc7(2026, 6, 2, 19, 0, 0)
       });
-      const evForG2Only = db.createScheduledEvent({
+      const evForG2Only = await db.createScheduledEvent({
         title: '',
         content: 'Họp riêng G2',
         creatorName: 'Lan',
@@ -718,7 +729,7 @@ describe('EventSchedulerService', () => {
         textContent: `@Nick Phụ Bot /event cancel #${evForG2Only.id}`
       });
       expect(sentCalls).toHaveLength(3);
-      expect(db.getScheduledEvent(evForG2Only.id)).not.toBeNull();
+      expect(await db.getScheduledEvent(evForG2Only.id)).not.toBeNull();
 
       // cancel g1 event from g1 -> deleted
       nowMs += 4000;
@@ -732,7 +743,7 @@ describe('EventSchedulerService', () => {
       expect(sentCalls).toHaveLength(4);
       expect(sentCalls[3].text).toContain(`#${evForG1.id}`);
       expect(sentCalls[3].text).toContain('Hiệp');
-      expect(db.getScheduledEvent(evForG1.id)).toBeNull();
+      expect(await db.getScheduledEvent(evForG1.id)).toBeNull();
 
       // invalid syntax -> friendly error reply
       nowMs += 4000;
@@ -770,7 +781,7 @@ describe('EventSchedulerService', () => {
 
       // Sent to g1 and g2 immediately (no extra confirmation reply)
       expect(sentCalls).toHaveLength(3);
-      const events = db.listScheduledEvents();
+      const events = await db.listScheduledEvents();
       const dailyEv = events.find((e) => e.content === 'Điểm danh sáng')!;
       expect(dailyEv.targetScope).toBe('all_monitored');
       expect(dailyEv.enabled).toBe(true);
@@ -781,8 +792,8 @@ describe('EventSchedulerService', () => {
 
   describe('resilience and edge cases', () => {
     it('handles thrown sender errors gracefully without stopping subsequent groups', async () => {
-      seedGroups();
-      const ev = db.createScheduledEvent({
+      await seedGroups();
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Gửi đa nhóm có lỗi',
         creatorName: 'Admin',
@@ -806,18 +817,18 @@ describe('EventSchedulerService', () => {
 
       expect(sentCalls).toHaveLength(1);
       expect(sentCalls[0].threadId).toBe('g2');
-      const updated = db.getScheduledEvent(ev.id)!;
+      const updated = (await db.getScheduledEvent(ev.id))!;
       expect(updated.status).toBe('completed');
       expect(updated.lastError).toBe('Playwright target closed');
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries.find((d) => d.threadId === 'g1')?.status).toBe('FAILED');
       expect(deliveries.find((d) => d.threadId === 'g2')?.status).toBe('SENT');
     });
 
     it('stops safely if event is deleted mid-sleep during multi-group dispatch', async () => {
-      seedGroups();
-      db.updateSettings({ eventInterGroupDelayMs: 1000 });
-      const ev = db.createScheduledEvent({
+      await seedGroups();
+      await db.updateSettings({ eventInterGroupDelayMs: 1000 });
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Bị xóa giữa chừng',
         creatorName: 'Admin',
@@ -843,13 +854,13 @@ describe('EventSchedulerService', () => {
 
       await expect(localScheduler.runTickNow()).resolves.toBeUndefined();
       expect(sentCalls).toHaveLength(1);
-      expect(db.getScheduledEvent(ev.id)).toBeNull();
+      expect(await db.getScheduledEvent(ev.id)).toBeNull();
     });
 
     it('pauses mid-dispatch cleanly when session leaves MONITORING and resumes remaining group without duplicate send', async () => {
-      seedGroups();
-      db.updateSettings({ eventInterGroupDelayMs: 1000 });
-      const ev = db.createScheduledEvent({
+      await seedGroups();
+      await db.updateSettings({ eventInterGroupDelayMs: 1000 });
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Tạm dừng giữa chừng',
         creatorName: 'Admin',
@@ -877,7 +888,7 @@ describe('EventSchedulerService', () => {
       expect(sentCalls).toHaveLength(1);
       expect(sentCalls[0].threadId).toBe('g1');
 
-      const midEvent = db.getScheduledEvent(ev.id)!;
+      const midEvent = (await db.getScheduledEvent(ev.id))!;
       expect(midEvent.enabled).toBe(true);
       expect(midEvent.nextRunAt).toBe(nowMs);
       expect(midEvent.status).toBe('scheduled');
@@ -888,12 +899,12 @@ describe('EventSchedulerService', () => {
       await localScheduler.runTickNow();
       expect(sentCalls).toHaveLength(2);
       expect(sentCalls[1].threadId).toBe('g2');
-      expect(db.getScheduledEvent(ev.id)!.status).toBe('completed');
+      expect((await db.getScheduledEvent(ev.id))!.status).toBe('completed');
     });
 
     it('records SKIPPED_MISSED placeholder when missed once event has zero resolved target groups', async () => {
       const missedAt = utc7(2026, 6, 1, 8, 0, 0);
-      const ev = db.createScheduledEvent({
+      const ev = await db.createScheduledEvent({
         title: '',
         content: 'Không có nhóm',
         creatorName: 'Admin',
@@ -908,20 +919,20 @@ describe('EventSchedulerService', () => {
       nowMs = utc7(2026, 6, 1, 9, 0, 0);
       await scheduler.runTickNow();
 
-      const deliveries = db.listEventDeliveries();
+      const deliveries = await db.listEventDeliveries();
       expect(deliveries).toHaveLength(1);
       expect(deliveries[0].status).toBe('SKIPPED_MISSED');
       expect(deliveries[0].threadId).toBe('g-origin');
-      expect(db.getScheduledEvent(ev.id)!.status).toBe('completed');
+      expect((await db.getScheduledEvent(ev.id))!.status).toBe('completed');
     });
 
     it('preserves monthly anchor day-of-month (31st) after February 28 on both run and missed catch-up', async () => {
-      seedGroups();
+      await seedGroups();
       const jan31 = utc7(2026, 1, 31, 9, 0, 0);
       const feb28 = utc7(2026, 2, 28, 9, 0, 0);
       const mar31 = utc7(2026, 3, 31, 9, 0, 0);
 
-      const evNormal = db.createScheduledEvent({
+      const evNormal = await db.createScheduledEvent({
         title: '',
         content: 'Báo cáo cuối tháng',
         creatorName: 'Admin',
@@ -933,7 +944,7 @@ describe('EventSchedulerService', () => {
         nextRunAt: feb28
       });
 
-      const evMissed = db.createScheduledEvent({
+      const evMissed = await db.createScheduledEvent({
         title: '',
         content: 'Báo cáo cuối tháng bị trễ',
         creatorName: 'Admin',
@@ -948,20 +959,20 @@ describe('EventSchedulerService', () => {
       // Normal execution on Feb 28 -> advances to Mar 31 (not Mar 28)
       nowMs = feb28;
       await scheduler.runTickNow();
-      expect(db.getScheduledEvent(evNormal.id)!.nextRunAt).toBe(mar31);
+      expect((await db.getScheduledEvent(evNormal.id))!.nextRunAt).toBe(mar31);
 
       // Missed catch-up on Feb 28 (1h late) -> advances to Mar 31 (not Mar 28)
       nowMs = feb28 + 60 * 60 * 1000;
       await scheduler.runTickNow();
-      expect(db.getScheduledEvent(evMissed.id)!.nextRunAt).toBe(mar31);
+      expect((await db.getScheduledEvent(evMissed.id))!.nextRunAt).toBe(mar31);
     });
 
     it('marks immediate once event failed and emits events_updated when session is not ready (direct & chat now)', async () => {
-      seedGroups();
-      db.updateSettings({ botName: 'Nick Phụ Bot', eventCommandsEnabled: true });
+      await seedGroups();
+      await db.updateSettings({ botName: 'Nick Phụ Bot', eventCommandsEnabled: true });
       status = 'STOPPED';
 
-      const directOnce = db.createScheduledEvent({
+      const directOnce = await db.createScheduledEvent({
         title: '',
         content: 'Gửi ngay khi dừng',
         creatorName: 'Admin',
@@ -984,7 +995,7 @@ describe('EventSchedulerService', () => {
         error: 'Phiên Messenger chưa sẵn sàng để gửi thông báo.'
       });
 
-      const afterDirect = db.getScheduledEvent(directOnce.id)!;
+      const afterDirect = (await db.getScheduledEvent(directOnce.id))!;
       expect(afterDirect.enabled).toBe(false);
       expect(afterDirect.status).toBe('failed');
       expect(afterDirect.nextRunAt).toBeNull();
@@ -1001,11 +1012,137 @@ describe('EventSchedulerService', () => {
         textContent: '@Nick Phụ Bot /event now | Thông báo khẩn'
       });
       expect(handled).toBe(true);
-      const chatCreated = db.listScheduledEvents().find((e) => e.content === 'Thông báo khẩn')!;
+      const chatCreated = (await db.listScheduledEvents()).find((e) => e.content === 'Thông báo khẩn')!;
       expect(chatCreated.enabled).toBe(false);
       expect(chatCreated.status).toBe('failed');
       expect(chatCreated.nextRunAt).toBeNull();
       expect(chatCreated.lastError).toBe('Phiên Messenger chưa sẵn sàng để gửi thông báo.');
+    });
+
+    it('skips listDueScheduledEvents SQL query when now < getNextEventWakeAtMs', async () => {
+      await seedGroups();
+      const listDueSpy = vi.spyOn(db, 'listDueScheduledEvents');
+      const listAllSpy = vi.spyOn(db, 'listScheduledEvents');
+
+      // No scheduled events -> 0 queries
+      await scheduler.runTickNow();
+      expect(listDueSpy).toHaveBeenCalledTimes(0);
+      expect(listAllSpy).toHaveBeenCalledTimes(0);
+
+      const eventTime = utc7(2026, 6, 1, 11, 0, 0);
+      const remindAt = eventTime - 15 * 60_000;
+      await db.createScheduledEvent({
+        title: 'Họp Turso',
+        content: 'Kiểm tra fast-path',
+        creatorName: 'Admin',
+        createdSource: 'dashboard',
+        targetScope: 'specific',
+        targetThreadIds: ['g1'],
+        recurrence: 'once',
+        eventAt: eventTime,
+        nextRunAt: eventTime,
+        remindBeforeMinutes: 15
+      });
+
+      // 5 idle ticks before remindAt -> 0 SQL queries
+      for (let i = 0; i < 5; i += 1) {
+        nowMs = remindAt - (5 - i) * 60_000;
+        await scheduler.runTickNow();
+      }
+      expect(listDueSpy).toHaveBeenCalledTimes(0);
+      expect(listAllSpy).toHaveBeenCalledTimes(0);
+      expect(sentCalls).toHaveLength(0);
+
+      // Once remindAt is reached -> 1 query to listDueScheduledEvents
+      nowMs = remindAt;
+      await scheduler.runTickNow();
+      expect(listDueSpy).toHaveBeenCalledTimes(1);
+      expect(sentCalls).toHaveLength(1);
+
+      // Idle ticks between reminder and main eventAt -> still 0 extra queries
+      nowMs = eventTime - 5 * 60_000;
+      await scheduler.runTickNow();
+      expect(listDueSpy).toHaveBeenCalledTimes(1);
+
+      // Main eventTime reached -> 1 more query, then idle again
+      nowMs = eventTime;
+      await scheduler.runTickNow();
+      expect(listDueSpy).toHaveBeenCalledTimes(2);
+      expect(sentCalls).toHaveLength(2);
+
+      nowMs = eventTime + 60_000;
+      await scheduler.runTickNow();
+      expect(listDueSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('re-materializes missing /tmp event attachment files from Turso event_attachment_blobs before sending', async () => {
+      await seedGroups();
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42]);
+      const notesBytes = Buffer.from('Nội dung ghi chú khôi phục từ Turso', 'utf8');
+
+      const inDirPath = path.join(attachmentsDir, '1', 'agenda.png');
+      const outsidePath = path.join(tmpDir, 'previous-container-tmp', '1', 'notes.txt');
+      const expectedFallbackPath = path.join(attachmentsDir, '1', 'notes.txt');
+
+      const ev = await db.createScheduledEvent({
+        title: 'Họp có tệp',
+        content: 'Khôi phục tệp sau restart',
+        creatorName: 'Admin',
+        createdSource: 'dashboard',
+        targetScope: 'specific',
+        targetThreadIds: ['g1'],
+        recurrence: 'once',
+        eventAt: nowMs,
+        nextRunAt: nowMs,
+        attachments: [
+          { filePath: inDirPath, originalName: 'agenda.png', fileSize: pngBytes.byteLength },
+          { filePath: outsidePath, originalName: 'notes.txt', fileSize: notesBytes.byteLength }
+        ]
+      });
+
+      await db.saveEventAttachmentBlobs(ev.id, [
+        { fileName: 'agenda.png', data: pngBytes },
+        { fileName: 'notes.txt', data: notesBytes }
+      ]);
+
+      // Neither file exists on disk (simulating ephemeral /tmp wipe)
+      expect(fs.existsSync(inDirPath)).toBe(false);
+      expect(fs.existsSync(outsidePath)).toBe(false);
+      expect(fs.existsSync(expectedFallbackPath)).toBe(false);
+
+      const deliveredContents: Buffer[][] = [];
+      senderImpl = async (threadId, payload) => {
+        const filesRead = (payload.attachmentPaths ?? []).map((p) => fs.readFileSync(p));
+        deliveredContents.push(filesRead);
+        sentCalls.push({
+          threadId,
+          text: payload.text,
+          attachmentPaths: payload.attachmentPaths,
+          allowWhenPaused: payload.allowWhenPaused
+        });
+        return { sent: true };
+      };
+
+      await scheduler.runTickNow();
+
+      expect(sentCalls).toHaveLength(1);
+      expect(sentCalls[0].attachmentPaths).toEqual([inDirPath, expectedFallbackPath]);
+      expect(fs.readFileSync(inDirPath).equals(pngBytes)).toBe(true);
+      expect(fs.readFileSync(expectedFallbackPath).equals(notesBytes)).toBe(true);
+      expect(deliveredContents[0][0].equals(pngBytes)).toBe(true);
+      expect(deliveredContents[0][1].equals(notesBytes)).toBe(true);
+
+      // Wipe /tmp directory again and verify manual sendEventNow also restores from Turso blobs
+      fs.rmSync(path.join(attachmentsDir, String(ev.id)), { recursive: true, force: true });
+      expect(fs.existsSync(inDirPath)).toBe(false);
+      expect(fs.existsSync(expectedFallbackPath)).toBe(false);
+
+      const manualRes = await scheduler.sendEventNow(ev.id);
+      expect(manualRes).toEqual({ ok: true, sentCount: 1, failedCount: 0 });
+      expect(sentCalls).toHaveLength(2);
+      expect(sentCalls[1].attachmentPaths).toEqual([inDirPath, expectedFallbackPath]);
+      expect(fs.readFileSync(inDirPath).equals(pngBytes)).toBe(true);
+      expect(fs.readFileSync(expectedFallbackPath).equals(notesBytes)).toBe(true);
     });
   });
 });

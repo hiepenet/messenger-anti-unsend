@@ -131,17 +131,21 @@ export class EventSchedulerService {
       return;
     }
 
+    const nextWakeAt = this.db.getNextEventWakeAtMs();
+    const now = this.nowFn();
+    if (nextWakeAt === null || now < nextWakeAt) {
+      return;
+    }
+
     this.tickRunning = true;
     try {
-      const candidates = this.db
-        .listScheduledEvents()
-        .filter((e) => e.enabled && e.nextRunAt !== null);
+      const candidates = await this.db.listDueScheduledEvents(now);
 
       for (const candidate of candidates) {
         if (this.getSessionStatus() !== 'MONITORING') {
           break;
         }
-        const current = this.db.getScheduledEvent(candidate.id);
+        const current = await this.db.getScheduledEvent(candidate.id);
         if (!current || !current.enabled || current.nextRunAt === null) {
           continue;
         }
@@ -156,7 +160,7 @@ export class EventSchedulerService {
     eventId: number,
     options?: { markCompletedIfOnce?: boolean }
   ): Promise<SendEventNowResult> {
-    const event = this.db.getScheduledEvent(eventId);
+    const event = await this.db.getScheduledEvent(eventId);
     if (!event) {
       return { ok: false, sentCount: 0, failedCount: 0, error: 'Không tìm thấy sự kiện.' };
     }
@@ -165,13 +169,13 @@ export class EventSchedulerService {
     if (status !== 'MONITORING' && status !== 'PAUSED') {
       const notReadyError = 'Phiên Messenger chưa sẵn sàng để gửi thông báo.';
       if (options?.markCompletedIfOnce && event.recurrence === 'once') {
-        this.db.updateScheduledEvent(event.id, {
+        await this.db.updateScheduledEvent(event.id, {
           enabled: false,
           status: 'failed',
           nextRunAt: null,
           lastError: notReadyError
         });
-        this.emitEventsUpdated();
+        await this.emitEventsUpdated();
       }
       return {
         ok: false,
@@ -187,7 +191,7 @@ export class EventSchedulerService {
 
     if (targetGroups.length === 0) {
       const noTargetError = 'Không có nhóm đích để gửi thông báo.';
-      this.db.updateScheduledEvent(
+      await this.db.updateScheduledEvent(
         event.id,
         options?.markCompletedIfOnce && event.recurrence === 'once'
           ? {
@@ -202,7 +206,7 @@ export class EventSchedulerService {
               lastError: noTargetError
             }
       );
-      this.emitEventsUpdated();
+      await this.emitEventsUpdated();
       return { ok: false, sentCount: 0, failedCount: 0, error: noTargetError };
     }
 
@@ -217,8 +221,8 @@ export class EventSchedulerService {
       content: event.content,
       eventAt: displayEventAt
     });
-    const attachmentPaths = event.attachments.map((a) => a.filePath);
-    const occurrenceKey = this.buildManualOccurrenceKey(event.id, targetGroups, now);
+    const attachmentPaths = await this.ensureAttachmentsOnDisk(event);
+    const occurrenceKey = await this.buildManualOccurrenceKey(event.id, targetGroups, now);
 
     const result = await this.dispatchToTargetGroups({
       eventId: event.id,
@@ -230,16 +234,16 @@ export class EventSchedulerService {
       allowWhenPaused: true,
       interGroupDelayMs: settings.eventInterGroupDelayMs,
       skipIfDelivered: false,
-      shouldAbort: () => {
+      shouldAbort: async () => {
         const currentStatus = this.getSessionStatus();
         if (currentStatus !== 'MONITORING' && currentStatus !== 'PAUSED') {
           return true;
         }
-        return !this.db.getScheduledEvent(event.id);
+        return !(await this.db.getScheduledEvent(event.id));
       }
     });
 
-    const latest = this.db.getScheduledEvent(event.id);
+    const latest = await this.db.getScheduledEvent(event.id);
     const interruptedError =
       result.aborted && result.sentCount === 0
         ? 'Phiên Messenger bị gián đoạn khi đang gửi.'
@@ -249,7 +253,7 @@ export class EventSchedulerService {
     if (latest) {
       const finishTime = this.nowFn();
       if (options?.markCompletedIfOnce && latest.recurrence === 'once') {
-        this.db.updateScheduledEvent(event.id, {
+        await this.db.updateScheduledEvent(event.id, {
           enabled: false,
           nextRunAt: null,
           status: result.sentCount > 0 ? 'completed' : 'failed',
@@ -257,12 +261,12 @@ export class EventSchedulerService {
           lastError: effectiveError
         });
       } else {
-        this.db.updateScheduledEvent(event.id, {
+        await this.db.updateScheduledEvent(event.id, {
           lastRunAt: finishTime,
           lastError: effectiveError
         });
       }
-      this.emitEventsUpdated();
+      await this.emitEventsUpdated();
     }
 
     return {
@@ -278,14 +282,13 @@ export class EventSchedulerService {
       return false;
     }
 
-    const deleted = this.db.deleteScheduledEvent(eventId);
+    const deleted = await this.db.deleteScheduledEvent(eventId);
     if (!deleted) {
       return false;
     }
 
     const eventDir = path.resolve(this.eventAttachmentsDir, String(eventId));
-    const rel = path.relative(this.eventAttachmentsDir, eventDir);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    if (this.isInsideEventAttachmentsDir(eventDir)) {
       try {
         await fs.rm(eventDir, { recursive: true, force: true });
       } catch {
@@ -293,7 +296,7 @@ export class EventSchedulerService {
       }
     }
 
-    this.emitEventsUpdated();
+    await this.emitEventsUpdated();
     return true;
   }
 
@@ -327,7 +330,11 @@ export class EventSchedulerService {
     }
     this.recordCooldown(cooldownKey, now);
 
-    const creatorName = this.resolveCreatorName(input.threadId, input.senderName, input.senderKey);
+    const creatorName = await this.resolveCreatorName(
+      input.threadId,
+      input.senderName,
+      input.senderKey
+    );
 
     switch (parsed.kind) {
       case 'help': {
@@ -336,13 +343,13 @@ export class EventSchedulerService {
       }
 
       case 'list': {
-        const upcoming = this.db.listActiveUpcomingEventsForThread(input.threadId, 10);
+        const upcoming = await this.db.listActiveScheduledEventsForThread(input.threadId, 10);
         await this.sendReply(input.threadId, this.formatListReply(upcoming));
         return true;
       }
 
       case 'cancel': {
-        const existing = this.db.getScheduledEvent(parsed.eventId);
+        const existing = await this.db.getScheduledEvent(parsed.eventId);
         if (!existing) {
           await this.sendReply(input.threadId, `❌ Không tìm thấy sự kiện #${parsed.eventId}.`);
           return true;
@@ -382,7 +389,7 @@ export class EventSchedulerService {
               ? computeNextRunAtUtc7(parsed.eventAt, parsed.recurrence, now)
               : parsed.eventAt;
 
-        const created = this.db.createScheduledEvent({
+        const created = await this.db.createScheduledEvent({
           title: parsed.title,
           content: parsed.content,
           creatorName,
@@ -400,7 +407,7 @@ export class EventSchedulerService {
             parsed.sendImmediately && parsed.recurrence === 'once' ? 'running' : 'scheduled'
         });
 
-        this.emitEventsUpdated();
+        await this.emitEventsUpdated();
 
         if (parsed.sendImmediately) {
           const sendResult = await this.sendEventNow(created.id, { markCompletedIfOnce: true });
@@ -476,20 +483,20 @@ export class EventSchedulerService {
             allowWhenPaused: false,
             interGroupDelayMs: settings.eventInterGroupDelayMs,
             skipIfDelivered: true,
-            shouldAbort: () => {
+            shouldAbort: async () => {
               if (this.getSessionStatus() !== 'MONITORING') return true;
-              const latest = this.db.getScheduledEvent(event.id);
+              const latest = await this.db.getScheduledEvent(event.id);
               return !latest || !latest.enabled || latest.nextRunAt !== targetRunAt;
             }
           });
 
           if (!reminderResult.aborted) {
-            this.db.updateScheduledEvent(event.id, { lastReminderForRunAt: targetRunAt });
-            this.emitEventsUpdated();
+            await this.db.updateScheduledEvent(event.id, { lastReminderForRunAt: targetRunAt });
+            await this.emitEventsUpdated();
           }
         } else {
-          this.db.updateScheduledEvent(event.id, { lastReminderForRunAt: targetRunAt });
-          this.emitEventsUpdated();
+          await this.db.updateScheduledEvent(event.id, { lastReminderForRunAt: targetRunAt });
+          await this.emitEventsUpdated();
         }
         return;
       }
@@ -509,8 +516,8 @@ export class EventSchedulerService {
           : [this.buildOriginPlaceholderTarget(event, allGroups)];
 
       for (const target of missedTargets) {
-        if (!this.db.hasEventDelivery(event.id, mainKey, target.threadId)) {
-          const logged = this.db.recordEventDelivery({
+        if (!(await this.db.hasEventDelivery(event.id, mainKey, target.threadId))) {
+          const logged = await this.db.recordEventDelivery({
             eventId: event.id,
             occurrenceKey: mainKey,
             kind: 'main',
@@ -526,7 +533,7 @@ export class EventSchedulerService {
       }
 
       if (event.recurrence === 'once') {
-        this.db.updateScheduledEvent(event.id, {
+        await this.db.updateScheduledEvent(event.id, {
           enabled: false,
           status: 'completed',
           nextRunAt: null
@@ -534,18 +541,21 @@ export class EventSchedulerService {
       } else {
         const anchor = event.recurrence === 'monthly' ? event.eventAt : targetRunAt;
         const nextRunAt = computeNextRunAtUtc7(anchor, event.recurrence, now);
-        this.db.updateScheduledEvent(event.id, {
+        await this.db.updateScheduledEvent(event.id, {
           nextRunAt,
           lastReminderForRunAt: null,
           status: 'scheduled'
         });
       }
-      this.emitEventsUpdated();
+      await this.emitEventsUpdated();
       return;
     }
 
-    this.db.updateScheduledEvent(event.id, { status: 'running' });
-    this.emitEventsUpdated();
+    const attachmentPaths =
+      targetGroups.length > 0 ? await this.ensureAttachmentsOnDisk(event) : [];
+
+    await this.db.updateScheduledEvent(event.id, { status: 'running' });
+    await this.emitEventsUpdated();
 
     const text = formatEventAnnouncement({
       template: settings.eventTemplate,
@@ -554,7 +564,6 @@ export class EventSchedulerService {
       content: event.content,
       eventAt: targetRunAt
     });
-    const attachmentPaths = event.attachments.map((a) => a.filePath);
 
     const dispatchResult = await this.dispatchToTargetGroups({
       eventId: event.id,
@@ -566,24 +575,24 @@ export class EventSchedulerService {
       allowWhenPaused: false,
       interGroupDelayMs: settings.eventInterGroupDelayMs,
       skipIfDelivered: true,
-      shouldAbort: () => {
+      shouldAbort: async () => {
         if (this.getSessionStatus() !== 'MONITORING') return true;
-        const latest = this.db.getScheduledEvent(event.id);
+        const latest = await this.db.getScheduledEvent(event.id);
         return !latest || !latest.enabled || latest.nextRunAt !== targetRunAt;
       }
     });
 
-    const latest = this.db.getScheduledEvent(event.id);
+    const latest = await this.db.getScheduledEvent(event.id);
     if (!latest || !latest.enabled || latest.nextRunAt !== targetRunAt) {
       return;
     }
 
     if (dispatchResult.aborted) {
-      this.db.updateScheduledEvent(event.id, {
+      await this.db.updateScheduledEvent(event.id, {
         status: 'scheduled',
         ...(dispatchResult.firstError ? { lastError: dispatchResult.firstError } : {})
       });
-      this.emitEventsUpdated();
+      await this.emitEventsUpdated();
       return;
     }
 
@@ -591,19 +600,17 @@ export class EventSchedulerService {
     const hadPreviousSent =
       dispatchResult.sentCount === 0 &&
       dispatchResult.skippedCount > 0 &&
-      this.db
-        .listEventDeliveries(200)
-        .some(
-          (d) =>
-            d.eventId === event.id &&
-            d.occurrenceKey === mainKey &&
-            d.status === 'SENT'
-        );
+      (await this.db.listEventDeliveries(200)).some(
+        (d) =>
+          d.eventId === event.id &&
+          d.occurrenceKey === mainKey &&
+          d.status === 'SENT'
+      );
 
     if (event.recurrence === 'once') {
       const completed =
         dispatchResult.sentCount > 0 || hadPreviousSent || targetGroups.length === 0;
-      this.db.updateScheduledEvent(event.id, {
+      await this.db.updateScheduledEvent(event.id, {
         enabled: false,
         nextRunAt: null,
         status: completed ? 'completed' : 'failed',
@@ -613,7 +620,7 @@ export class EventSchedulerService {
     } else {
       const anchor = event.recurrence === 'monthly' ? event.eventAt : targetRunAt;
       const nextRunAt = computeNextRunAtUtc7(anchor, event.recurrence, finishTime);
-      this.db.updateScheduledEvent(event.id, {
+      await this.db.updateScheduledEvent(event.id, {
         nextRunAt,
         lastReminderForRunAt: null,
         status: 'scheduled',
@@ -621,7 +628,7 @@ export class EventSchedulerService {
         lastError: dispatchResult.firstError
       });
     }
-    this.emitEventsUpdated();
+    await this.emitEventsUpdated();
   }
 
   private async dispatchToTargetGroups(params: {
@@ -634,7 +641,7 @@ export class EventSchedulerService {
     allowWhenPaused: boolean;
     interGroupDelayMs: number;
     skipIfDelivered: boolean;
-    shouldAbort: () => boolean;
+    shouldAbort: () => boolean | Promise<boolean>;
   }): Promise<{
     sentCount: number;
     failedCount: number;
@@ -650,14 +657,14 @@ export class EventSchedulerService {
     let aborted = false;
 
     for (const target of params.targetGroups) {
-      if (params.shouldAbort()) {
+      if (await params.shouldAbort()) {
         aborted = true;
         break;
       }
 
       if (
         params.skipIfDelivered &&
-        this.db.hasEventDelivery(params.eventId, params.occurrenceKey, target.threadId)
+        (await this.db.hasEventDelivery(params.eventId, params.occurrenceKey, target.threadId))
       ) {
         skippedCount += 1;
         continue;
@@ -665,13 +672,13 @@ export class EventSchedulerService {
 
       if (attemptedInBatch > 0 && params.interGroupDelayMs > 0) {
         await this.sleepFn(params.interGroupDelayMs);
-        if (params.shouldAbort()) {
+        if (await params.shouldAbort()) {
           aborted = true;
           break;
         }
         if (
           params.skipIfDelivered &&
-          this.db.hasEventDelivery(params.eventId, params.occurrenceKey, target.threadId)
+          (await this.db.hasEventDelivery(params.eventId, params.occurrenceKey, target.threadId))
         ) {
           skippedCount += 1;
           continue;
@@ -693,7 +700,7 @@ export class EventSchedulerService {
       }
       attemptedInBatch += 1;
 
-      if (!this.db.getScheduledEvent(params.eventId)) {
+      if (!(await this.db.getScheduledEvent(params.eventId))) {
         aborted = true;
         break;
       }
@@ -712,7 +719,7 @@ export class EventSchedulerService {
         }
       }
 
-      const logged = this.db.recordEventDelivery({
+      const logged = await this.db.recordEventDelivery({
         eventId: params.eventId,
         occurrenceKey: params.occurrenceKey,
         kind: params.kind,
@@ -727,6 +734,81 @@ export class EventSchedulerService {
     }
 
     return { sentCount, failedCount, skippedCount, firstError, aborted };
+  }
+
+  private isInsideEventAttachmentsDir(candidatePath: string): boolean {
+    const resolvedTarget = path.resolve(candidatePath);
+    const rel = path.relative(this.eventAttachmentsDir, resolvedTarget);
+    return (
+      rel.length > 0 &&
+      rel !== '..' &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(rel)
+    );
+  }
+
+  private async ensureAttachmentsOnDisk(event: ScheduledEvent): Promise<string[]> {
+    if (event.attachments.length === 0) {
+      return [];
+    }
+
+    const existenceFlags = await Promise.all(
+      event.attachments.map(async (att) => {
+        try {
+          await fs.access(att.filePath);
+          return true;
+        } catch {
+          return false;
+        }
+      })
+    );
+
+    if (existenceFlags.every(Boolean)) {
+      return event.attachments.map((att) => att.filePath);
+    }
+
+    const blobs = await this.db.getEventAttachmentBlobs(event.id);
+    const resolvedPaths: string[] = [];
+
+    for (let i = 0; i < event.attachments.length; i += 1) {
+      const att = event.attachments[i];
+      if (existenceFlags[i]) {
+        resolvedPaths.push(att.filePath);
+        continue;
+      }
+
+      const nativeBase = path.basename(att.filePath);
+      const winBase = path.win32.basename(att.filePath);
+      const blob =
+        blobs.find((b) => b.fileName === nativeBase || b.fileName === winBase) ??
+        blobs.find((b) => b.fileName === att.originalName);
+
+      if (!blob) {
+        this.logger?.warn('Missing event attachment file and no Turso blob found', {
+          eventId: event.id,
+          filePath: att.filePath,
+          originalName: att.originalName
+        });
+        resolvedPaths.push(att.filePath);
+        continue;
+      }
+
+      const rawBase = path.win32.basename(blob.fileName);
+      const safeBlobName =
+        rawBase && rawBase !== '.' && rawBase !== '..'
+          ? rawBase
+          : path.win32.basename(att.originalName) || 'attachment';
+
+      const targetPath = this.isInsideEventAttachmentsDir(att.filePath)
+        ? path.resolve(att.filePath)
+        : path.join(this.eventAttachmentsDir, String(event.id), safeBlobName);
+
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, blob.data);
+      resolvedPaths.push(targetPath);
+    }
+
+    return resolvedPaths;
   }
 
   private resolveTargetGroups(event: ScheduledEvent, allGroups: GroupRecord[]): TargetGroup[] {
@@ -763,36 +845,42 @@ export class EventSchedulerService {
     };
   }
 
-  private buildManualOccurrenceKey(
+  private async buildManualOccurrenceKey(
     eventId: number,
     targetGroups: TargetGroup[],
     now: number
-  ): string {
+  ): Promise<string> {
     const base = `manual:${now}`;
-    const existsForAny = (key: string): boolean =>
-      targetGroups.some((t) => this.db.hasEventDelivery(eventId, key, t.threadId));
+    const existsForAny = async (key: string): Promise<boolean> => {
+      for (const target of targetGroups) {
+        if (await this.db.hasEventDelivery(eventId, key, target.threadId)) {
+          return true;
+        }
+      }
+      return false;
+    };
 
-    if (!existsForAny(base)) {
+    if (!(await existsForAny(base))) {
       return base;
     }
     let suffix = 2;
-    while (existsForAny(`${base}#${suffix}`)) {
+    while (await existsForAny(`${base}#${suffix}`)) {
       suffix += 1;
     }
     return `${base}#${suffix}`;
   }
 
-  private resolveCreatorName(
+  private async resolveCreatorName(
     threadId: string,
     senderName: string,
     senderKey: string | null
-  ): string {
+  ): Promise<string> {
     const baseName = senderName.trim() || 'Thành viên';
     if (!senderKey || !senderKey.trim()) {
       return baseName;
     }
 
-    const best = this.db.getBestSenderNameForKey(threadId, senderKey)?.trim();
+    const best = (await this.db.getBestSenderNameForKey(threadId, senderKey))?.trim();
     if (!best) {
       return baseName;
     }
@@ -862,8 +950,9 @@ export class EventSchedulerService {
     }
   }
 
-  private emitEventsUpdated(): void {
-    this.emit({ type: 'events_updated', events: this.db.listScheduledEvents() });
+  private async emitEventsUpdated(): Promise<void> {
+    const events = await this.db.listScheduledEvents();
+    this.emit({ type: 'events_updated', events });
   }
 
   private emit(event: WsServerEvent): void {
