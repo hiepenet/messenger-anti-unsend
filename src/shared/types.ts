@@ -147,7 +147,13 @@ export interface DbRowCounts {
 }
 
 export type WsServerEvent =
-  | { type: 'state_updated'; status: RuntimeStatus; tabStatuses: Record<string, 'listening' | 'loading' | 'error' | 'off'> }
+  | {
+      type: 'state_updated';
+      status: RuntimeStatus;
+      tabStatuses: Record<string, 'listening' | 'loading' | 'error' | 'off'>;
+      lastError?: string | null;
+      lastErrorAt?: number | null;
+    }
   | { type: 'unsend_logged'; entry: UnsendLogEntry }
   | { type: 'groups_updated'; groups: GroupRecord[] }
   | { type: 'events_updated'; events: ScheduledEvent[] }

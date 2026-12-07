@@ -380,7 +380,9 @@ describe('createAppServer REST + WebSocket integration', () => {
         status: 'MONITORING',
         botName: 'Tài Khoản Bot MQTT',
         botSenderKey: secretUid,
-        hasAppState: true
+        hasAppState: true,
+        lastError: null,
+        lastErrorAt: null
       });
       expect(watcherPool.syncTabs).toHaveBeenCalled();
 
@@ -2032,5 +2034,63 @@ describe('createAppServer REST + WebSocket integration', () => {
       payload: {}
     });
     expect(emptyPatch.statusCode).toBe(400);
+  });
+
+  it('exposes sessionManager lastError and lastErrorAt in /api/overview, /api/session/start-headless, and state_updated WS events', async () => {
+    const mockErrorSession = {
+      ...sessionManager,
+      getStatus: vi.fn(() => 'STOPPED' as const),
+      getLastError: vi.fn(() => 'Connection refused (stop_listen)'),
+      getLastErrorAt: vi.fn(() => 1_796_580_000_000),
+      startHeadlessSession: vi.fn(async () => false)
+    };
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager: mockErrorSession,
+      groupDiscovery,
+      watcherPool
+    });
+
+    const ovRes = await server.fastify.inject({ method: 'GET', url: '/api/overview' });
+    expect(ovRes.statusCode).toBe(200);
+    expect(ovRes.json().lastError).toBe('Connection refused (stop_listen)');
+    expect(ovRes.json().lastErrorAt).toBe(1_796_580_000_000);
+
+    const startRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/start-headless',
+      payload: {}
+    });
+    expect(startRes.statusCode).toBe(200);
+    expect(startRes.json()).toMatchObject({
+      ok: false,
+      status: 'STOPPED',
+      lastError: 'Connection refused (stop_listen)',
+      lastErrorAt: 1_796_580_000_000
+    });
+
+    const address = await server.listen(0, '127.0.0.1');
+    const port = Number(new URL(address).port);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const firstMsg = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      ws.once('message', (data) => {
+        try {
+          resolve(JSON.parse(String(data)) as Record<string, unknown>);
+        } catch (e) {
+          reject(e);
+        }
+      });
+      ws.once('error', reject);
+    });
+    ws.close();
+
+    expect(firstMsg).toMatchObject({
+      type: 'state_updated',
+      status: 'STOPPED',
+      lastError: 'Connection refused (stop_listen)',
+      lastErrorAt: 1_796_580_000_000
+    });
   });
 });

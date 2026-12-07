@@ -18,6 +18,7 @@ import type {
   Ws3FcaUserInfo
 } from '../types/ws3-fca.js';
 import {
+  formatErrorDetail,
   isGenericFacebookName,
   normalizeFcaCookieEntry,
   type FcaCookieEntry,
@@ -29,6 +30,10 @@ import {
   type MqttThreadSummary
 } from './mqtt-types.js';
 
+const FIXED_CHROME_VERSION = '131.0.0.0';
+const FIXED_CHROME_MAJOR = '131';
+const FIXED_WINDOWS_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${FIXED_CHROME_VERSION} Safari/537.36`;
+
 const DEFAULT_LOGIN_OPTIONS: Ws3FcaLoginOptions = {
   listenEvents: true,
   selfListen: false,
@@ -36,7 +41,8 @@ const DEFAULT_LOGIN_OPTIONS: Ws3FcaLoginOptions = {
   autoMarkDelivery: false,
   autoMarkRead: false,
   online: false,
-  autoReconnect: false
+  autoReconnect: false,
+  userAgent: FIXED_WINDOWS_USER_AGENT
 };
 
 const WS3_FCA_INTERNAL_CACHE_RE = /[\\/]node_modules[\\/]ws3-fca[\\/](?:module|src)[\\/]/i;
@@ -111,19 +117,21 @@ function parseTimestampMs(raw: unknown): number {
 
 function toError(raw: unknown): Error {
   if (raw instanceof Error) {
+    const detailed = formatErrorDetail(raw);
+    if (detailed && detailed !== raw.message) {
+      const wrapped = new Error(detailed);
+      for (const [k, v] of Object.entries(raw)) {
+        if (k !== 'message' && k !== 'stack') {
+          (wrapped as unknown as Record<string, unknown>)[k] = v;
+        }
+      }
+      return wrapped;
+    }
     return raw;
   }
   if (raw && typeof raw === 'object') {
     const obj = raw as Record<string, unknown>;
-    const msg =
-      pickNonEmptyString(
-        obj.errorDescription,
-        obj.errorSummary,
-        obj.message,
-        obj.error,
-        obj.type
-      ) ?? 'Lỗi kết nối Facebook Messenger';
-    const err = new Error(msg);
+    const err = new Error(formatErrorDetail(obj));
     for (const [k, v] of Object.entries(obj)) {
       if (k !== 'message' && k !== 'stack') {
         (err as unknown as Record<string, unknown>)[k] = v;
@@ -628,6 +636,29 @@ function generateTimestampRelative(): string {
 }
 
 function patchWs3FcaRuntimeModules(require: NodeRequire): void {
+  // 0. Lock a single consistent Windows Chrome User-Agent profile before headers.js loads it,
+  //    avoiding per-request Windows <-> macOS flips on cloud/datacenter IPs.
+  try {
+    const userAgentsMod = require('ws3-fca/src/utils/user-agents.js') as Record<string, unknown>;
+    const fixedBrands = [
+      `"Not/A)Brand";v="24"`,
+      `"Chromium";v="${FIXED_CHROME_MAJOR}"`,
+      `"Google Chrome";v="${FIXED_CHROME_MAJOR}"`
+    ];
+    const fixedProfile = {
+      userAgent: FIXED_WINDOWS_USER_AGENT,
+      secChUa: fixedBrands.join(', '),
+      secChUaFullVersionList: fixedBrands.map((b) => b.replace(/"$/, `.0.0.0"`)).join(', '),
+      secChUaPlatform: '"Windows"',
+      secChUaPlatformVersion: '"15.0.0"'
+    };
+    userAgentsMod.defaultUserAgent = FIXED_WINDOWS_USER_AGENT;
+    userAgentsMod.windowsUserAgent = FIXED_WINDOWS_USER_AGENT;
+    userAgentsMod.randomUserAgent = () => ({ ...fixedProfile });
+  } catch {
+    // Optional internal path
+  }
+
   // 1. Patch headers.js FIRST (before axios.js destructures { getHeaders } = require('./headers'))
   try {
     const headersMod = require('ws3-fca/src/utils/headers.js') as Record<string, unknown>;
@@ -654,6 +685,47 @@ function patchWs3FcaRuntimeModules(require: NodeRequire): void {
           // Ignore invalid URL
         }
         return headers;
+      };
+    }
+  } catch {
+    // Optional internal path
+  }
+
+  // 1b. Patch clients.js so /messaging/send/ errors throw descriptive messages instead of Error("[object Object]")
+  try {
+    const clientsMod = require('ws3-fca/src/utils/clients.js') as Record<string, unknown>;
+    if (typeof clientsMod.parseAndCheckLogin === 'function') {
+      const origParseAndCheckLogin = clientsMod.parseAndCheckLogin as (
+        ctx: unknown,
+        http: unknown,
+        retryCount?: number
+      ) => (data: unknown) => Promise<Record<string, unknown> | undefined>;
+      clientsMod.parseAndCheckLogin = function patchedParseAndCheckLogin(
+        ctx: unknown,
+        http: unknown,
+        retryCount?: number
+      ) {
+        const inner = origParseAndCheckLogin(ctx, http, retryCount);
+        return async (data: unknown) => {
+          const res = await inner(data);
+          const reqUri = asRecord(asRecord(data)?.request)?.uri as { pathname?: unknown } | undefined;
+          if (
+            res &&
+            typeof res === 'object' &&
+            'error' in res &&
+            res.error &&
+            reqUri?.pathname === '/messaging/send/'
+          ) {
+            const err = new Error(formatErrorDetail(res));
+            for (const [k, v] of Object.entries(res)) {
+              if (k !== 'message' && k !== 'stack') {
+                (err as unknown as Record<string, unknown>)[k] = v;
+              }
+            }
+            throw err;
+          }
+          return res;
+        };
       };
     }
   } catch {
@@ -815,6 +887,35 @@ function patchWs3FcaRuntimeModules(require: NodeRequire): void {
           }
         }
         return origParseDelta(defaultFuncs, api, ctx, globalCallback, v);
+      };
+    }
+  } catch {
+    // Optional internal path
+  }
+
+  // 5. Patch markAsReadAll.js LAST (it requires utils/index.js which destructures patched formatters above)
+  try {
+    const markAllPath = require.resolve('ws3-fca/src/deltas/apis/messaging/markAsReadAll.js');
+    const origFactory = require(markAllPath) as (
+      defaultFuncs: unknown,
+      api: unknown,
+      ctx: unknown
+    ) => () => Promise<void>;
+    if (typeof origFactory === 'function' && require.cache[markAllPath]) {
+      require.cache[markAllPath].exports = function patchedMarkAsReadAllFactory(
+        defaultFuncs: unknown,
+        api: unknown,
+        ctx: unknown
+      ) {
+        const origFn = origFactory(defaultFuncs, api, ctx);
+        return async () => {
+          const ctxObj = asRecord(ctx);
+          const globalOpts = asRecord(ctxObj?.globalOptions);
+          if (globalOpts?.autoMarkRead === false) {
+            return;
+          }
+          return origFn();
+        };
       };
     }
   } catch {

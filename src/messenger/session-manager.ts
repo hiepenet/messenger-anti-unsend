@@ -2,6 +2,7 @@ import { normalizeSenderKey } from '../core/ignore-filter.js';
 import type { AppLogger, RuntimeStatus } from '../shared/types.js';
 import type { AppDatabase } from '../storage/database.js';
 import {
+  formatErrorDetail,
   isFatalFacebookAuthError,
   isGenericFacebookName,
   normalizeAppStateInput,
@@ -53,6 +54,8 @@ export class SessionManager {
   private cookiePersistTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempt = 0;
   private intentionallyStopped = false;
+  private lastError: string | null = null;
+  private lastErrorAt: number | null = null;
 
   constructor(deps: SessionManagerDeps) {
     this.db = deps.db;
@@ -75,6 +78,14 @@ export class SessionManager {
 
   getClient(): MessengerApiClient | null {
     return this.client;
+  }
+
+  getLastError(): string | null {
+    return this.lastError;
+  }
+
+  getLastErrorAt(): number | null {
+    return this.lastErrorAt;
   }
 
   hasConfiguredAppState(): boolean {
@@ -119,8 +130,11 @@ export class SessionManager {
       void prevClient.disconnect().catch(() => {});
     }
 
+    const detail = formatErrorDetail(err);
+    this.setLastError(detail);
+
     if (isFatalFacebookAuthError(err)) {
-      this.logger?.warn('Fatal Facebook authentication error on MQTT stream', err);
+      this.logger?.warn('Fatal Facebook authentication error on MQTT stream', { detail });
       this.intentionallyStopped = true;
       this.cancelReconnectTimer();
       this.reconnectAttempt = 0;
@@ -136,7 +150,7 @@ export class SessionManager {
       return;
     }
 
-    this.logger?.warn('Transient MQTT stream error; scheduling reconnect', err);
+    this.logger?.warn('Transient MQTT stream error; scheduling reconnect', { detail });
     this.setStatus('STOPPED');
     if (hadClient) {
       this.emitClientListeners(null);
@@ -152,6 +166,7 @@ export class SessionManager {
     await this.runExclusiveTransition(async () => {
       await this.disconnectClientOnly();
       await this.db.setFbAppStateJson('');
+      this.clearLastError();
       this.setStatus('STOPPED');
     });
   }
@@ -177,6 +192,7 @@ export class SessionManager {
 
     await this.runExclusiveTransition(async () => {
       await this.disconnectClientOnly();
+      this.clearLastError();
       this.setStatus('STOPPED');
     });
   }
@@ -196,6 +212,7 @@ export class SessionManager {
 
       const rawSource = this.db.getFbAppStateJson().trim() || this.envAppState.trim();
       if (!rawSource) {
+        this.setLastError('Chưa cấu hình Cookie (AppState) Facebook.');
         this.setStatus('AUTH_REQUIRED');
         return false;
       }
@@ -207,7 +224,9 @@ export class SessionManager {
         cookies = normalized.cookies;
         cUserId = normalized.cUserId;
       } catch (err) {
-        this.logger?.warn('Configured AppState cookie is invalid', err);
+        const detail = formatErrorDetail(err);
+        this.logger?.warn('Configured AppState cookie is invalid', { detail });
+        this.setLastError(detail);
         this.setStatus('AUTH_REQUIRED');
         return false;
       }
@@ -222,8 +241,10 @@ export class SessionManager {
           this.setStatus('STOPPED');
           return false;
         }
+        const detail = formatErrorDetail(err);
+        this.setLastError(detail);
         if (isFatalFacebookAuthError(err)) {
-          this.logger?.warn('Facebook session requires re-authentication', err);
+          this.logger?.warn('Facebook session requires re-authentication', { detail });
           this.intentionallyStopped = true;
           this.cancelReconnectTimer();
           this.reconnectAttempt = 0;
@@ -231,7 +252,7 @@ export class SessionManager {
           return false;
         }
 
-        this.logger?.error('Failed to connect Messenger transport', err);
+        this.logger?.error('Failed to connect Messenger transport', { detail });
         this.setStatus('STOPPED');
         if (isReconnect && !this.intentionallyStopped) {
           this.scheduleReconnect();
@@ -257,6 +278,7 @@ export class SessionManager {
       this.cancelReconnectTimer();
       this.client = client;
       this.reconnectAttempt = 0;
+      this.clearLastError();
       this.startCookiePersistTimer();
 
       const nextStatus: RuntimeStatus = this.db.getSettings().listeningEnabled
@@ -383,6 +405,17 @@ export class SessionManager {
       // Ignore disconnect errors during teardown
     }
     this.emitClientListeners(null);
+  }
+
+  private setLastError(message: string): void {
+    const clean = message.trim() || 'Lỗi không xác định khi kết nối MQTT';
+    this.lastError = clean.length > 500 ? `${clean.slice(0, 497)}...` : clean;
+    this.lastErrorAt = Date.now();
+  }
+
+  private clearLastError(): void {
+    this.lastError = null;
+    this.lastErrorAt = null;
   }
 
   private setStatus(nextStatus: RuntimeStatus): void {

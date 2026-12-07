@@ -27,6 +27,8 @@ export interface SessionController {
   getStatus(): RuntimeStatus;
   getClient(): MessengerApiClient | null;
   hasConfiguredAppState(): boolean;
+  getLastError?(): string | null;
+  getLastErrorAt?(): number | null;
   connectWithAppState(rawAppState: string): Promise<boolean>;
   clearAppStateAndStop(): Promise<void>;
   startHeadlessSession(): Promise<boolean>;
@@ -498,7 +500,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     broadcast({
       type: 'state_updated',
       status: deps.sessionManager.getStatus(),
-      tabStatuses: deps.watcherPool.getTabStatuses()
+      tabStatuses: deps.watcherPool.getTabStatuses(),
+      lastError: deps.sessionManager.getLastError?.() ?? null,
+      lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null
     });
   }
 
@@ -605,7 +609,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         JSON.stringify({
           type: 'state_updated',
           status: deps.sessionManager.getStatus(),
-          tabStatuses: deps.watcherPool.getTabStatuses()
+          tabStatuses: deps.watcherPool.getTabStatuses(),
+          lastError: deps.sessionManager.getLastError?.() ?? null,
+          lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null
         } satisfies WsServerEvent)
       );
     } catch {
@@ -642,6 +648,8 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       listeningEnabled: settings.listeningEnabled,
       hasAdminPassword: Boolean(settings.adminPassword.trim()),
       hasAppState: deps.sessionManager.hasConfiguredAppState(),
+      lastError: deps.sessionManager.getLastError?.() ?? null,
+      lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null,
       storageMode: deps.db.getStorageMode(),
       dbCounts,
       monitoredGroupsCount,
@@ -682,7 +690,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           status: deps.sessionManager.getStatus(),
           botName: settings.botName,
           botSenderKey: settings.botSenderKey,
-          hasAppState: deps.sessionManager.hasConfiguredAppState()
+          hasAppState: deps.sessionManager.hasConfiguredAppState(),
+          lastError: deps.sessionManager.getLastError?.() ?? null,
+          lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null
         };
       } catch (err) {
         const message =
@@ -713,7 +723,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     await broadcastState();
     return {
       ok: started,
-      status: deps.sessionManager.getStatus()
+      status: deps.sessionManager.getStatus(),
+      lastError: deps.sessionManager.getLastError?.() ?? null,
+      lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null
     };
   });
 

@@ -12,9 +12,16 @@ interface OverviewViewProps {
     botName: string | null;
     botSenderKey: string | null;
     hasAppState: boolean;
+    lastError?: string | null;
+    lastErrorAt?: number | null;
   }>;
   onClearAppState: () => Promise<void>;
-  onStartHeadless: () => Promise<{ ok: boolean; status: RuntimeStatus }>;
+  onStartHeadless: () => Promise<{
+    ok: boolean;
+    status: RuntimeStatus;
+    lastError?: string | null;
+    lastErrorAt?: number | null;
+  }>;
   onTogglePause: () => Promise<void>;
   onClearCache: () => Promise<{ deletedMessages: number; freedBytes: number }>;
   onNavigateGroups: () => void;
@@ -36,6 +43,15 @@ function formatBytes(bytes: number): string {
 function formatViCount(value: number): string {
   const safe = Math.max(0, Math.floor(value));
   return String(safe).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+function formatErrorTime(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts)) return '';
+  try {
+    return new Date(ts).toLocaleString('vi-VN', { hour12: false });
+  } catch {
+    return '';
+  }
 }
 
 function getStatusMeta(status: RuntimeStatus): {
@@ -145,10 +161,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     try {
       const res = await onSaveAppState(trimmed);
       if (!res.ok) {
+        const detailSuffix = res.lastError ? ` (Chi tiết: ${res.lastError})` : '';
         setAppStateError(
           res.status === 'AUTH_REQUIRED'
-            ? 'Facebook từ chối Cookie này hoặc tài khoản đang bị checkpoint. Hãy kiểm tra lại trên trình duyệt rồi xuất Cookie mới.'
-            : 'Không thể kết nối Messenger MQTT bằng Cookie này. Vui lòng thử lại.'
+            ? `Facebook từ chối Cookie này hoặc tài khoản đang bị checkpoint. Hãy kiểm tra lại trên trình duyệt rồi xuất Cookie mới.${detailSuffix}`
+            : `Không thể kết nối Messenger MQTT bằng Cookie này.${detailSuffix}`
         );
         return;
       }
@@ -250,6 +267,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </span>
               )}
             </div>
+            {overview.lastError && overview.status !== 'MONITORING' && (
+              <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                  <span>Lỗi kết nối MQTT gần nhất</span>
+                  {overview.lastErrorAt && (
+                    <span className="font-normal text-amber-700 tabular-nums">
+                      {formatErrorTime(overview.lastErrorAt)}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 break-words font-mono text-[11px] text-amber-950">
+                  {overview.lastError}
+                </p>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -277,12 +309,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       text: 'Đã kích hoạt kết nối lại phiên Messenger MQTT.'
                     });
                   } else {
+                    const detailSuffix = res.lastError ? ` Chi tiết: ${res.lastError}` : '';
                     setFeedback({
                       type: 'error',
                       text:
                         res.status === 'AUTH_REQUIRED'
-                          ? 'Không thể kết nối lại Messenger MQTT (thiếu Cookie hoặc phiên đã hết hạn). Hãy nhập / cập nhật lại Cookie (AppState).'
-                          : 'Không thể kết nối lại Messenger MQTT. Hãy kiểm tra hoặc cập nhật lại Cookie (AppState).'
+                          ? `Không thể kết nối lại Messenger MQTT (thiếu Cookie hoặc phiên đã hết hạn). Hãy nhập / cập nhật lại Cookie (AppState).${detailSuffix}`
+                          : `Không thể kết nối lại Messenger MQTT.${detailSuffix || ' Hãy kiểm tra hoặc cập nhật lại Cookie (AppState).'}`
                     });
                   }
                 })

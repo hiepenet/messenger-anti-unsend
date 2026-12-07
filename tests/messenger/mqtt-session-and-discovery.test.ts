@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppDatabase } from '../../src/storage/database.js';
 import type { AppLogger, RuntimeStatus } from '../../src/shared/types.js';
 import {
+  formatErrorDetail,
   isFatalFacebookAuthError,
   normalizeAppStateInput,
   normalizeFcaCookieEntry,
@@ -267,6 +268,33 @@ describe('normalizeAppStateInput & isFatalFacebookAuthError', () => {
       path: '/'
     });
   });
+
+  it('does not misclassify parseAndCheckLogin transient HTTP codes as fatal auth, and formats nested/object errors without [object Object]', () => {
+    expect(isFatalFacebookAuthError(new Error('parseAndCheckLogin got status code: 502'))).toBe(false);
+    expect(isFatalFacebookAuthError(new Error('parseAndCheckLogin got status code: 429'))).toBe(false);
+    expect(isFatalFacebookAuthError(new Error('Facebook blocked the login'))).toBe(true);
+
+    const opaqueSendErr = new Error('[object Object]');
+    Object.assign(opaqueSendErr, {
+      error: 1545012,
+      errorSummary: 'Cannot send message',
+      errorDescription: 'You are not a participant of this conversation.'
+    });
+    expect(formatErrorDetail(opaqueSendErr)).toContain('1545012');
+    expect(formatErrorDetail(opaqueSendErr)).toContain(
+      'You are not a participant of this conversation.'
+    );
+    expect(formatErrorDetail(opaqueSendErr)).not.toContain('[object Object]');
+
+    const wrapped = new Error('Failed to get sequence ID');
+    (wrapped as unknown as { originalError: unknown }).originalError = {
+      error: 1357004,
+      errorDescription: 'Please refresh cookie'
+    };
+    expect(formatErrorDetail(wrapped)).toContain('Failed to get sequence ID');
+    expect(formatErrorDetail(wrapped)).toContain('Please refresh cookie');
+    expect(formatErrorDetail({})).not.toContain('[object Object]');
+  });
 });
 
 describe('Ws3FcaTransport', () => {
@@ -370,7 +398,8 @@ describe('Ws3FcaTransport', () => {
         autoMarkDelivery: false,
         autoMarkRead: false,
         online: false,
-        autoReconnect: false
+        autoReconnect: false,
+        userAgent: expect.stringContaining('Windows NT 10.0')
       },
       expect.any(Function)
     );
@@ -1130,6 +1159,60 @@ describe('Ws3FcaTransport', () => {
     expect(uploadHeaders.Origin).toBe('https://www.facebook.com');
     expect(uploadHeaders.Referer).toBe('https://www.facebook.com/');
   });
+
+  it('locks ws3-fca user-agent consistently across requests, skips unsolicited markAsReadAll when autoMarkRead is false, and throws descriptive /messaging/send/ errors', async () => {
+    const transport = new Ws3FcaTransport();
+    (transport as unknown as { resolveLoginFn(): Ws3FcaLoginFn }).resolveLoginFn();
+
+    const req = createRequire(import.meta.url);
+    const userAgents = req('ws3-fca/src/utils/user-agents.js') as {
+      defaultUserAgent: string;
+      randomUserAgent(): {
+        userAgent: string;
+        secChUaPlatform: string;
+      };
+    };
+
+    const uaSamples = Array.from({ length: 12 }, () => userAgents.randomUserAgent());
+    for (const sample of uaSamples) {
+      expect(sample.userAgent).toBe(userAgents.defaultUserAgent);
+      expect(sample.userAgent).toContain('Windows NT 10.0');
+      expect(sample.secChUaPlatform).toBe('"Windows"');
+    }
+
+    const markAsReadAllFactory = req(
+      'ws3-fca/src/deltas/apis/messaging/markAsReadAll.js'
+    ) as (defaultFuncs: unknown, api: unknown, ctx: unknown) => () => Promise<void>;
+    const postSpy = vi.fn(async () => ({ statusCode: 200, body: '{}' }));
+    const markFn = markAsReadAllFactory(
+      { post: postSpy },
+      {},
+      { globalOptions: { autoMarkRead: false }, jar: {} }
+    );
+    await markFn();
+    expect(postSpy).not.toHaveBeenCalled();
+
+    const clients = req('ws3-fca/src/utils/clients.js') as {
+      parseAndCheckLogin(ctx: unknown, http: unknown): (data: unknown) => Promise<unknown>;
+    };
+    const parser = clients.parseAndCheckLogin({}, {});
+    await expect(
+      parser({
+        statusCode: 200,
+        body:
+          'for (;;);' +
+          JSON.stringify({
+            error: 1545012,
+            errorSummary: 'Action Blocked',
+            errorDescription: 'Thread blocked or removed'
+          }),
+        request: {
+          method: 'POST',
+          uri: new URL('https://www.facebook.com/messaging/send/')
+        }
+      })
+    ).rejects.toThrow(/Thread blocked or removed/);
+  });
 });
 
 describe('SessionManager (MQTT)', () => {
@@ -1484,6 +1567,56 @@ describe('SessionManager (MQTT)', () => {
     expect(await pendingConnect).toBe(false);
     await pendingStop;
     expect(sm.getStatus()).toBe('STOPPED');
+  });
+
+  it('tracks getLastError / getLastErrorAt across transient/auth failures and clears upon active session', async () => {
+    let shouldFail = true;
+    const client = createMockClient();
+    const transport: MessengerTransport = {
+      connect: vi.fn(async () => {
+        if (shouldFail) {
+          const err = new Error('Failed to get sequence ID');
+          (err as unknown as { originalError: unknown }).originalError = {
+            errorDescription: 'Sequence ID endpoint blocked temporarily'
+          };
+          throw err;
+        }
+        return client;
+      })
+    };
+
+    const sm = new SessionManager({
+      db,
+      transport,
+      envAppState: JSON.stringify(makeValidC3CCookies('100001234567890')),
+      reconnectDelaysMs: [20],
+      logger: createMemoryLogger()
+    });
+
+    expect(sm.getLastError()).toBeNull();
+    expect(sm.getLastErrorAt()).toBeNull();
+
+    // 1. Failed connect records readable error
+    expect(await sm.startHeadlessSession()).toBe(false);
+    expect(sm.getStatus()).toBe('STOPPED');
+    expect(sm.getLastError()).toContain('Sequence ID endpoint blocked temporarily');
+    expect(sm.getLastErrorAt()).toBeTypeOf('number');
+
+    // 2. Successful connect clears previous error
+    shouldFail = false;
+    expect(await sm.startHeadlessSession()).toBe(true);
+    expect(sm.getStatus()).toBe('MONITORING');
+    expect(sm.getLastError()).toBeNull();
+    expect(sm.getLastErrorAt()).toBeNull();
+
+    // 3. Stream error records exact disconnect reason (e.g. Connection refused)
+    sm.handleStreamError(new Error('Connection refused'));
+    expect(sm.getStatus()).toBe('STOPPED');
+    expect(sm.getLastError()).toContain('Connection refused');
+    expect(sm.getLastErrorAt()).toBeTypeOf('number');
+
+    await sm.stop();
+    expect(sm.getLastError()).toBeNull();
   });
 });
 

@@ -10,6 +10,7 @@ import type { CacheCleaner } from '../storage/cache-cleaner.js';
 import type { AppDatabase } from '../storage/database.js';
 import type { MediaDownloader } from './media-downloader.js';
 import {
+  formatErrorDetail,
   isGenericFacebookName,
   type MessengerApiClient,
   type MqttIncomingEvent
@@ -191,7 +192,7 @@ export class MqttBotEngine implements EventMessageSender {
         await client.sendMessage(threadId, messagePayload);
         return { sent: true };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = formatErrorDetail(err);
         return { sent: false, error: message };
       } finally {
         this.lastSentAtByThread.set(threadId, Date.now());
@@ -646,7 +647,7 @@ export class MqttBotEngine implements EventMessageSender {
       sent = true;
     } catch (err) {
       sent = false;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = formatErrorDetail(err);
       this.logger?.warn('Failed to resend unsent message', {
         threadId: event.threadId,
         messageId: event.messageId,

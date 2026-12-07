@@ -64,6 +64,8 @@ export interface OverviewData {
   listeningEnabled: boolean;
   hasAdminPassword: boolean;
   hasAppState: boolean;
+  lastError?: string | null;
+  lastErrorAt?: number | null;
   storageMode: StorageMode;
   dbCounts: DbRowCounts;
   monitoredGroupsCount: number;
@@ -166,6 +168,8 @@ export function saveSessionAppState(appStateJson: string): Promise<{
   botName: string | null;
   botSenderKey: string | null;
   hasAppState: boolean;
+  lastError?: string | null;
+  lastErrorAt?: number | null;
 }> {
   return apiRequest('/api/session/appstate', {
     method: 'POST',
@@ -181,7 +185,12 @@ export function clearSessionAppState(): Promise<{
   return apiRequest('/api/session/appstate', { method: 'DELETE' });
 }
 
-export function startHeadlessSession(): Promise<{ ok: boolean; status: RuntimeStatus }> {
+export function startHeadlessSession(): Promise<{
+  ok: boolean;
+  status: RuntimeStatus;
+  lastError?: string | null;
+  lastErrorAt?: number | null;
+}> {
   return apiRequest('/api/session/start-headless', { method: 'POST', body: '{}' });
 }
 

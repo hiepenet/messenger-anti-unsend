@@ -1827,4 +1827,64 @@ describe('MqttBotEngine', () => {
       fs.rmSync(cookieTempDir, { recursive: true, force: true });
     }
   });
+
+  it('formats plain-object and opaque Error("[object Object]") sendMessage failures cleanly without [object Object]', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'au-errfmt-'));
+    const db = await AppDatabase.open(':memory:');
+    await db.upsertGroups([
+      {
+        threadId: 'grp-err',
+        threadUrl: 'https://www.messenger.com/t/grp-err',
+        name: 'Nhóm Lỗi',
+        avatarUrl: null,
+        isGroup: true
+      }
+    ]);
+    await db.setGroupMonitored('grp-err', true);
+
+    const fakeClient: MessengerApiClient = {
+      getCurrentUserId: () => '10001',
+      getUserInfo: async () => ({ '20001': { name: 'Tester' } }),
+      getThreadList: async () => [],
+      sendMessage: vi.fn(async () => {
+        throw { error: 1545012, errorDescription: 'Not a member of thread' };
+      }),
+      getAppState: () => [
+        { key: 'c_user', value: '10001', domain: '.facebook.com', path: '/' },
+        { key: 'xs', value: 'xs_ok', domain: '.facebook.com', path: '/' }
+      ],
+      listen: () => () => {},
+      disconnect: async () => {}
+    };
+    const sm = new SessionManager({
+      db,
+      transport: { connect: async () => fakeClient },
+      envAppState: JSON.stringify([
+        { key: 'c_user', value: '10001', domain: '.facebook.com', path: '/' },
+        { key: 'xs', value: 'xs_ok', domain: '.facebook.com', path: '/' }
+      ])
+    });
+    const engine = new MqttBotEngine({
+      db,
+      sessionManager: sm,
+      downloader: new MediaDownloader({ mediaCacheDir: path.join(tmp, 'cache') }),
+      actionLock: new TabActionLock(),
+      minSendDelayMs: 0
+    });
+
+    try {
+      await sm.startHeadlessSession();
+      engine.start();
+      const res = await engine.sendMessageToGroup('grp-err', { text: 'Test event' });
+      expect(res.sent).toBe(false);
+      expect(res.error).toContain('Not a member of thread');
+      expect(res.error).toContain('1545012');
+      expect(res.error).not.toContain('[object Object]');
+    } finally {
+      await engine.stop();
+      await sm.stop();
+      db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

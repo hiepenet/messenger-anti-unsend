@@ -70,7 +70,7 @@ export interface MessengerTransport {
 }
 
 const FATAL_AUTH_ERROR_RE =
-  /not logged in|checkpoint|login|account locked|1357001|1357004|session expired|invalid appstate|error retrieving userid|blocked by facebook|logging in from an unknown location/i;
+  /not logged in|checkpoint|account locked|facebook blocked the login|wrong password \/ email|no cookie or credentials found|1357001|1357004|session expired|invalid appstate|error retrieving userid|blocked by facebook|logging in from an unknown location|please log in|you must log in/i;
 const WS3_GET_SEQ_ID_WRAPPER_RE = /failed to get sequence id[\s\S]*invalid appstate/i;
 const FATAL_AUTH_ERROR_CODES = new Set([1357001, 1357004]);
 const NUMERIC_UID_RE = /^[1-9]\d*$/;
@@ -295,4 +295,91 @@ function inspectErrorForFatalAuth(
 
 export function isFatalFacebookAuthError(err: unknown): boolean {
   return inspectErrorForFatalAuth(err, new Set<object>(), 0);
+}
+
+function formatErrorDetailRecursive(
+  err: unknown,
+  visited: Set<object>,
+  depth: number
+): string {
+  if (err == null) {
+    return 'Lỗi không xác định';
+  }
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : 'Lỗi không xác định';
+  }
+  if (typeof err === 'number' || typeof err === 'boolean') {
+    return String(err);
+  }
+  if (typeof err !== 'object') {
+    return String(err);
+  }
+  if (visited.has(err) || depth > 4) {
+    return '';
+  }
+  visited.add(err);
+
+  const obj = err as Record<string, unknown>;
+  const parts: string[] = [];
+
+  const msgCandidate =
+    err instanceof Error && typeof err.message === 'string' ? err.message.trim() : '';
+  const hasUsefulErrorMsg = Boolean(msgCandidate && msgCandidate !== '[object Object]');
+  if (hasUsefulErrorMsg) {
+    parts.push(msgCandidate);
+  }
+
+  for (const key of ['errorDescription', 'errorSummary', 'message', 'detail', 'error', 'type'] as const) {
+    const val = obj[key];
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed && trimmed !== '[object Object]' && !parts.includes(trimmed)) {
+        parts.push(trimmed);
+      }
+    } else if (typeof val === 'number' && Number.isFinite(val)) {
+      const tag = `mã ${val}`;
+      if (!parts.some((p) => p.includes(String(val)))) {
+        parts.push(tag);
+      }
+    }
+  }
+
+  for (const codeKey of ['code', 'statusCode', 'subcode'] as const) {
+    const val = obj[codeKey];
+    if ((typeof val === 'string' && val.trim()) || (typeof val === 'number' && Number.isFinite(val))) {
+      const str = String(val).trim();
+      if (!parts.some((p) => p.includes(str))) {
+        parts.push(`${codeKey}: ${str}`);
+      }
+    }
+  }
+
+  for (const nestedKey of ['originalError', 'cause', 'detail', 'error'] as const) {
+    const nested = obj[nestedKey];
+    if (nested && typeof nested === 'object') {
+      const nestedText = formatErrorDetailRecursive(nested, visited, depth + 1).trim();
+      if (nestedText && !parts.some((p) => p.includes(nestedText))) {
+        parts.push(`Chi tiết: ${nestedText}`);
+      }
+    }
+  }
+
+  if (parts.length > 0) {
+    return parts.join(' — ');
+  }
+
+  try {
+    const json = JSON.stringify(obj);
+    if (json && json !== '{}') {
+      return json;
+    }
+  } catch {
+    // Ignore circular serialization failures
+  }
+  return 'Lỗi không xác định từ Facebook Messenger';
+}
+
+export function formatErrorDetail(err: unknown): string {
+  return formatErrorDetailRecursive(err, new Set<object>(), 0) || 'Lỗi không xác định từ Facebook Messenger';
 }

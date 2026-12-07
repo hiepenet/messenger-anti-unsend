@@ -173,6 +173,8 @@ export const App: React.FC = () => {
                   ...prev,
                   status: event.status,
                   tabStatuses: event.tabStatuses,
+                  lastError: event.lastError !== undefined ? event.lastError : prev.lastError,
+                  lastErrorAt: event.lastErrorAt !== undefined ? event.lastErrorAt : prev.lastErrorAt,
                   activeTabsCount: Object.values(event.tabStatuses).filter(
                     (s) => s === 'listening' || s === 'loading'
                   ).length
@@ -314,6 +316,11 @@ export const App: React.FC = () => {
                 CAPTCHA/checkpoint). Vui lòng xuất Cookie (AppState) mới từ trình duyệt và cập nhật
                 lại tại đây.
               </p>
+              {overview?.lastError && (
+                <p className="mt-1.5 rounded bg-rose-100/80 px-2.5 py-1 font-mono text-xs text-rose-900">
+                  Chi tiết lỗi: {overview.lastError}
+                </p>
+              )}
             </div>
             <button
               type="button"
