@@ -164,8 +164,14 @@ export interface Ws3FcaApi {
   defaultFuncs?: Ws3FcaDefaultFuncs;
 }
 
+export type Ws3FcaLoginCredentials = {
+  appState?: unknown;
+  email?: string;
+  password?: string;
+};
+
 export type Ws3FcaLoginFn = (
-  credentials: { appState: unknown },
+  credentials: Ws3FcaLoginCredentials,
   options: Ws3FcaLoginOptions,
   callback: (err: unknown, api?: Ws3FcaApi) => void
 ) => unknown;

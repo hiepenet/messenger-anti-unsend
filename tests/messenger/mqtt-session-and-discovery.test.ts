@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppDatabase } from '../../src/storage/database.js';
 import type { AppLogger, RuntimeStatus } from '../../src/shared/types.js';
 import {
+  buildAppStateFromQuickFields,
   formatErrorDetail,
   isFatalFacebookAuthError,
   normalizeAppStateInput,
@@ -1748,5 +1749,278 @@ describe('GroupDiscoveryService', () => {
     expect(discovery.getLastScanSummary()).toEqual({ discoveredCount: 0, groupCount: 0 });
     expect(groups).toHaveLength(1);
     expect(groups[0].name).toBe('Saved Group');
+  });
+});
+
+describe('Multi-format cookie parsing & buildAppStateFromQuickFields', () => {
+  it('parses raw HTTP Cookie header string and preserves = padding inside values (Review Focus #1)', () => {
+    const raw =
+      'Cookie: datr=ab==; c_user=1000555666777; xs=44%3Axyz=123==; sb=sb_tok; fr=0abc=def==; wd=1920x953';
+    const res = normalizeAppStateInput(raw);
+    expect(res.cUserId).toBe('1000555666777');
+    expect(res.cookies).toEqual(
+      expect.arrayContaining([
+        { key: 'datr', value: 'ab==', domain: '.facebook.com', path: '/' },
+        { key: 'c_user', value: '1000555666777', domain: '.facebook.com', path: '/' },
+        { key: 'xs', value: '44%3Axyz=123==', domain: '.facebook.com', path: '/' },
+        { key: 'sb', value: 'sb_tok', domain: '.facebook.com', path: '/' },
+        { key: 'fr', value: '0abc=def==', domain: '.facebook.com', path: '/' }
+      ])
+    );
+
+    // Also supports raw header without leading "Cookie:" prefix
+    const withoutPrefix = normalizeAppStateInput('c_user=1000555666778; xs=44%3Anoprefix=99==');
+    expect(withoutPrefix.cUserId).toBe('1000555666778');
+    expect(withoutPrefix.cookies.find((c) => c.key === 'xs')?.value).toBe('44%3Anoprefix=99==');
+  });
+
+  it('parses Netscape cookies.txt including #HttpOnly_.facebook.com lines while ignoring comments (Review Focus #2)', () => {
+    const netscape = [
+      '# Netscape HTTP Cookie File',
+      '# https://curl.se/docs/http-cookies.html',
+      '',
+      '.facebook.com\tTRUE\t/\tTRUE\t1799999999\tc_user\t1000888777666',
+      '#HttpOnly_.facebook.com\tTRUE\t/\tTRUE\t1799999999\txs\t29%3AhttpOnlyXs%3D%3D',
+      '#HttpOnly_.messenger.com\tTRUE\t/chat\tTRUE\t1799999999\tdatr\tdatr_netscape'
+    ].join('\n');
+
+    const res = normalizeAppStateInput(netscape);
+    expect(res.cUserId).toBe('1000888777666');
+    expect(res.cookies).toEqual([
+      { key: 'c_user', value: '1000888777666', domain: '.facebook.com', path: '/' },
+      { key: 'xs', value: '29%3AhttpOnlyXs%3D%3D', domain: '.facebook.com', path: '/' },
+      { key: 'datr', value: 'datr_netscape', domain: '.messenger.com', path: '/chat' }
+    ]);
+  });
+
+  it('builds normalized cookies via buildAppStateFromQuickFields and rejects invalid c_user or empty xs', () => {
+    const built = buildAppStateFromQuickFields({
+      cUser: ' 1000123987654 ',
+      xs: ' xs_quick_val== ',
+      datr: ' datr_q ',
+      sb: '   ',
+      fr: ' fr_q=1== '
+    });
+    expect(built.cUserId).toBe('1000123987654');
+    expect(built.cookies).toEqual([
+      { key: 'c_user', value: '1000123987654', domain: '.facebook.com', path: '/' },
+      { key: 'xs', value: 'xs_quick_val==', domain: '.facebook.com', path: '/' },
+      { key: 'datr', value: 'datr_q', domain: '.facebook.com', path: '/' },
+      { key: 'fr', value: 'fr_q=1==', domain: '.facebook.com', path: '/' }
+    ]);
+
+    expect(() => buildAppStateFromQuickFields({ cUser: '', xs: 'ok' })).toThrow(/c_user/);
+    expect(() => buildAppStateFromQuickFields({ cUser: '0', xs: 'ok' })).toThrow(/c_user/);
+    expect(() => buildAppStateFromQuickFields({ cUser: 'abc', xs: 'ok' })).toThrow(/c_user/);
+    expect(() => buildAppStateFromQuickFields({ cUser: '1000123', xs: '   ' })).toThrow(/xs/);
+  });
+});
+
+describe('Ws3FcaTransport.connectWithCredentials & SessionManager.connectWithCredentials', () => {
+  it('invokes ws3-fca login with { email, password } and translates Wrong password / email into Vietnamese', async () => {
+    const capturedCreds: unknown[] = [];
+    const okTransport = new Ws3FcaTransport({
+      login: (creds, _opts, cb) => {
+        capturedCreds.push(creds);
+        cb(null, {
+          getCurrentUserID: () => '1000333222111',
+          getAppState: () => makeValidC3CCookies('1000333222111', 'xs_from_login'),
+          getUserInfo: async () => ({ '1000333222111': { name: 'Clone Cred' } }),
+          getThreadList: async () => [],
+          sendMessage: async () => ({ messageID: 'm1' }),
+          listenMqtt: () => () => {}
+        });
+      }
+    });
+
+    const client = await okTransport.connectWithCredentials({
+      email: 'bot@example.com',
+      password: '  spaced pass  '
+    });
+    expect(capturedCreds[0]).toEqual({
+      email: 'bot@example.com',
+      password: '  spaced pass  '
+    });
+    expect(client.getCurrentUserId()).toBe('1000333222111');
+
+    const badTransport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => {
+        cb(new Error('Wrong password / email'));
+      }
+    });
+    let capturedErr: unknown;
+    try {
+      await badTransport.connectWithCredentials({ email: 'bot@example.com', password: 'bad' });
+    } catch (err) {
+      capturedErr = err;
+    }
+    expect(capturedErr).toBeInstanceOf(Error);
+    expect((capturedErr as Error).message).toMatch(/sai email\/mật khẩu[\s\S]*2FA\/checkpoint/i);
+    expect(isFatalFacebookAuthError(capturedErr)).toBe(true);
+  });
+
+  it('preserves active MONITORING session on failed credential login, recovers from AUTH_REQUIRED on valid login, clears stale groups on UID switch, and never logs or stores password (Review Focus #3 & #4)', async () => {
+    const db = await AppDatabase.open(':memory:');
+    const logger = createMemoryLogger();
+    const activeClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000111111111'),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000111111111', 'xs_active_1'))
+    });
+    const newAccountClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000222222222'),
+      getUserInfo: vi.fn(async () => ({ '1000222222222': { name: 'Tài Khoản Mới' } })),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000222222222', 'xs_new_2'))
+    });
+
+    const connectWithCredentialsMock = vi.fn<
+      (creds: { email: string; password: string }) => Promise<MessengerApiClient>
+    >();
+    const transport: MessengerTransport = {
+      connect: vi.fn(async () => activeClient),
+      connectWithCredentials: connectWithCredentialsMock
+    };
+
+    const manager = new SessionManager({ db, transport, logger });
+
+    try {
+      await manager.connectWithAppState(
+        JSON.stringify(makeValidC3CCookies('1000111111111', 'xs_active_1'))
+      );
+      await db.upsertGroups([
+        {
+          threadId: 'g-old',
+          threadUrl: 'https://www.messenger.com/t/g-old',
+          name: 'Nhóm Cũ',
+          avatarUrl: null
+        }
+      ]);
+      expect(manager.getStatus()).toBe('MONITORING');
+
+      // Empty email / empty password rejected before touching session
+      await expect(manager.connectWithCredentials('   ', 'secret')).rejects.toThrow(/Email/i);
+      await expect(manager.connectWithCredentials('user@example.com', '')).rejects.toThrow(/mật khẩu/i);
+
+      // Failed credential login while MONITORING leaves activeClient, status, lastError, and cookies untouched
+      const secretPw = '  my super secret pw  ';
+      connectWithCredentialsMock.mockRejectedValueOnce(
+        new Error(
+          'Đăng nhập Facebook thất bại: sai email/mật khẩu, tài khoản bật 2FA/checkpoint, hoặc bị chặn từ IP server.'
+        )
+      );
+      await expect(
+        manager.connectWithCredentials('  user@example.com  ', secretPw)
+      ).rejects.toThrow(/2FA\/checkpoint/);
+
+      expect(connectWithCredentialsMock).toHaveBeenCalledWith({
+        email: 'user@example.com',
+        password: secretPw
+      });
+      expect(activeClient.disconnect).not.toHaveBeenCalled();
+      expect(manager.getClient()).toBe(activeClient);
+      expect(manager.getStatus()).toBe('MONITORING');
+      expect(manager.getLastError()).toBeNull();
+      expect(manager.getLastErrorAt()).toBeNull();
+      expect(db.getFbAppStateJson()).toContain('1000111111111');
+      expect(db.listGroups()).toHaveLength(1);
+
+      // Simulate fatal stream error -> AUTH_REQUIRED (intentionallyStopped = true), then recover via valid credentials
+      manager.handleStreamError(new Error('Session expired'));
+      expect(manager.getStatus()).toBe('AUTH_REQUIRED');
+      expect(manager.getLastError()).toContain('Session expired');
+
+      connectWithCredentialsMock.mockResolvedValueOnce(newAccountClient);
+      const ok = await manager.connectWithCredentials('newbot@example.com', secretPw);
+      expect(ok).toBe(true);
+      expect(manager.getStatus()).toBe('MONITORING');
+      expect(manager.getClient()).toBe(newAccountClient);
+      expect(manager.getLastError()).toBeNull();
+      expect(manager.getLastErrorAt()).toBeNull();
+      expect(db.getFbAppStateJson()).toContain('xs_new_2');
+      expect(db.getSettings().botSenderKey).toBe('1000222222222');
+      expect(db.getSettings().botName).toBe('Tài Khoản Mới');
+      expect(db.listGroups()).toHaveLength(0); // Cleared on account switch
+
+      const serializedLogs = JSON.stringify({
+        info: (logger.info as ReturnType<typeof vi.fn>).mock.calls,
+        warn: (logger.warn as ReturnType<typeof vi.fn>).mock.calls,
+        error: (logger.error as ReturnType<typeof vi.fn>).mock.calls,
+        dbAppState: db.getFbAppStateJson(),
+        dbSettings: db.getSettings()
+      });
+      expect(serializedLogs).not.toContain(secretPw.trim());
+      expect(serializedLogs).not.toContain('newbot@example.com');
+    } finally {
+      await manager.stop();
+      db.close();
+    }
+  });
+
+  it('rejects invalid client.getAppState() from credential login without disconnecting active client and honors stop() mid-flight via stopEpoch', async () => {
+    const db = await AppDatabase.open(':memory:');
+    const logger = createMemoryLogger();
+    const activeClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000111111111'),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000111111111', 'xs_active_keep'))
+    });
+    const invalidAppStateClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000444444444'),
+      getAppState: vi.fn(() => [{ key: 'c_user', value: '1000444444444', domain: '.facebook.com', path: '/' }]) // missing xs
+    });
+    const midFlightClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000555555555'),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000555555555', 'xs_should_not_persist'))
+    });
+
+    let resolveMidFlight!: (client: MessengerApiClient) => void;
+    const connectWithCredentialsMock = vi
+      .fn<(creds: { email: string; password: string }) => Promise<MessengerApiClient>>()
+      .mockResolvedValueOnce(invalidAppStateClient)
+      .mockImplementationOnce(
+        () =>
+          new Promise<MessengerApiClient>((resolve) => {
+            resolveMidFlight = resolve;
+          })
+      );
+
+    const transport: MessengerTransport = {
+      connect: vi.fn(async () => activeClient),
+      connectWithCredentials: connectWithCredentialsMock
+    };
+
+    const manager = new SessionManager({ db, transport, logger });
+
+    try {
+      await manager.connectWithAppState(
+        JSON.stringify(makeValidC3CCookies('1000111111111', 'xs_active_keep'))
+      );
+      expect(manager.getStatus()).toBe('MONITORING');
+
+      // 1. Invalid client.getAppState() rejects, disconnects the invalid new client, and preserves activeClient + DB
+      await expect(
+        manager.connectWithCredentials('badstate@example.com', 'pass123')
+      ).rejects.toThrow(/xs/);
+      expect(invalidAppStateClient.disconnect).toHaveBeenCalledTimes(1);
+      expect(activeClient.disconnect).not.toHaveBeenCalled();
+      expect(manager.getClient()).toBe(activeClient);
+      expect(manager.getStatus()).toBe('MONITORING');
+      expect(manager.getLastError()).toBeNull();
+      expect(db.getFbAppStateJson()).toContain('xs_active_keep');
+
+      // 2. stop() called mid-flight cancels credential login cleanly without attaching or persisting cookies
+      const pendingLogin = manager.connectWithCredentials('midflight@example.com', 'pass123');
+      await vi.waitFor(() => expect(connectWithCredentialsMock).toHaveBeenCalledTimes(2));
+      const pendingStop = manager.stop();
+      resolveMidFlight(midFlightClient);
+
+      expect(await pendingLogin).toBe(false);
+      await pendingStop;
+      expect(midFlightClient.disconnect).toHaveBeenCalledTimes(1);
+      expect(manager.getClient()).toBeNull();
+      expect(manager.getStatus()).toBe('STOPPED');
+      expect(db.getFbAppStateJson()).not.toContain('xs_should_not_persist');
+    } finally {
+      await manager.stop();
+      db.close();
+    }
   });
 });

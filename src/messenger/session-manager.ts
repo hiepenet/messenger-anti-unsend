@@ -54,6 +54,7 @@ export class SessionManager {
   private cookiePersistTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempt = 0;
   private intentionallyStopped = false;
+  private stopEpoch = 0;
   private lastError: string | null = null;
   private lastErrorAt: number | null = null;
 
@@ -113,6 +114,102 @@ export class SessionManager {
     return this.startHeadlessSession();
   }
 
+  async connectWithCredentials(rawEmail: string, rawPassword: string): Promise<boolean> {
+    const email = typeof rawEmail === 'string' ? rawEmail.trim() : '';
+    if (!email) {
+      throw new Error('Vui lòng nhập Email hoặc SĐT Facebook.');
+    }
+    if (typeof rawPassword !== 'string' || rawPassword.length === 0) {
+      throw new Error('Vui lòng nhập mật khẩu Facebook.');
+    }
+
+    return this.runExclusiveTransition(async () => {
+      if (typeof this.transport.connectWithCredentials !== 'function') {
+        throw new Error('Transport hiện tại chưa hỗ trợ đăng nhập bằng tài khoản/mật khẩu.');
+      }
+
+      const epochAtStart = this.stopEpoch;
+
+      let client: MessengerApiClient;
+      try {
+        client = await this.transport.connectWithCredentials({
+          email,
+          password: rawPassword
+        });
+      } catch (err) {
+        // Non-destructive: preserve existing active client, status, lastError, and saved cookies
+        throw new Error(formatErrorDetail(err));
+      }
+
+      if (this.stopEpoch !== epochAtStart) {
+        await client.disconnect().catch(() => {});
+        return false;
+      }
+
+      let cookies: FcaCookieEntry[];
+      let cUserId: string;
+      try {
+        const rawState = client.getAppState();
+        const normalized = normalizeAppStateInput(JSON.stringify(rawState));
+        cookies = normalized.cookies;
+        cUserId = normalized.cUserId;
+      } catch (err) {
+        await client.disconnect().catch(() => {});
+        throw new Error(
+          `Đăng nhập thành công nhưng không trích xuất được Cookie hợp lệ: ${formatErrorDetail(err)}`
+        );
+      }
+
+      if (this.stopEpoch !== epochAtStart) {
+        await client.disconnect().catch(() => {});
+        return false;
+      }
+
+      this.intentionallyStopped = false;
+      this.cancelReconnectTimer();
+      await this.disconnectClientOnly();
+
+      const uid = client.getCurrentUserId().trim() || cUserId;
+      await this.resolveAndPersistBotIdentity(client, uid);
+
+      if (this.stopEpoch !== epochAtStart) {
+        await client.disconnect().catch(() => {});
+        return false;
+      }
+
+      await this.db.setFbAppStateJson(JSON.stringify(cookies));
+
+      if (this.stopEpoch !== epochAtStart) {
+        await client.disconnect().catch(() => {});
+        return false;
+      }
+
+      this.intentionallyStopped = false;
+      this.cancelReconnectTimer();
+      this.client = client;
+      this.reconnectAttempt = 0;
+      this.clearLastError();
+      this.startCookiePersistTimer();
+
+      const nextStatus: RuntimeStatus = this.db.getSettings().listeningEnabled
+        ? 'MONITORING'
+        : 'PAUSED';
+      const statusChanged = this.status !== nextStatus;
+      this.status = nextStatus;
+
+      this.emitClientListeners(client);
+      if (statusChanged) {
+        this.emitStatusListeners(nextStatus);
+      }
+
+      this.logger?.info('Headless MQTT session active via credential login', {
+        status: nextStatus,
+        uid
+      });
+      return true;
+    });
+  }
+
   async startHeadlessSession(): Promise<boolean> {
     return this.startHeadlessSessionInternal(false);
   }
@@ -159,6 +256,7 @@ export class SessionManager {
   }
 
   async clearAppStateAndStop(): Promise<void> {
+    this.stopEpoch += 1;
     this.intentionallyStopped = true;
     this.cancelReconnectTimer();
     this.reconnectAttempt = 0;
@@ -186,6 +284,7 @@ export class SessionManager {
   }
 
   async stop(): Promise<void> {
+    this.stopEpoch += 1;
     this.intentionallyStopped = true;
     this.cancelReconnectTimer();
     this.reconnectAttempt = 0;

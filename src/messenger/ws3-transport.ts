@@ -8,6 +8,7 @@ import type {
   Ws3FcaDefaultFuncs,
   Ws3FcaHttpResponse,
   Ws3FcaListenHandle,
+  Ws3FcaLoginCredentials,
   Ws3FcaLoginFn,
   Ws3FcaLoginOptions,
   Ws3FcaModule,
@@ -46,6 +47,9 @@ const DEFAULT_LOGIN_OPTIONS: Ws3FcaLoginOptions = {
 };
 
 const WS3_FCA_INTERNAL_CACHE_RE = /[\\/]node_modules[\\/]ws3-fca[\\/](?:module|src)[\\/]/i;
+const WRONG_CREDENTIALS_ERROR_RE = /wrong password \/ email/i;
+const WRONG_CREDENTIALS_VI_MESSAGE =
+  'Đăng nhập Facebook thất bại: sai email/mật khẩu, tài khoản bật 2FA/checkpoint, hoặc bị chặn từ IP server. Nên dùng tab Cookie nếu tài khoản có 2FA.';
 
 const SUPPORTED_ATTACHMENT_KINDS = new Set<MqttAttachmentKind>([
   'photo',
@@ -1392,7 +1396,32 @@ export class Ws3FcaTransport implements MessengerTransport {
   }
 
   async connect(appState: FcaCookieEntry[]): Promise<MessengerApiClient> {
+    return this.invokeLogin({ appState });
+  }
+
+  async connectWithCredentials(credentials: {
+    email: string;
+    password: string;
+  }): Promise<MessengerApiClient> {
+    return this.invokeLogin(
+      { email: credentials.email, password: credentials.password },
+      (err) => {
+        const normalized = toError(err);
+        if (WRONG_CREDENTIALS_ERROR_RE.test(normalized.message)) {
+          return new Error(WRONG_CREDENTIALS_VI_MESSAGE);
+        }
+        return normalized;
+      }
+    );
+  }
+
+  private invokeLogin(
+    credentials: Ws3FcaLoginCredentials,
+    transformError?: (err: unknown) => Error
+  ): Promise<MessengerApiClient> {
     const loginFn = this.resolveLoginFn();
+    const mapError = (err: unknown): Error =>
+      transformError ? transformError(err) : toError(err);
 
     return new Promise<MessengerApiClient>((resolve, reject) => {
       let settled = false;
@@ -1402,7 +1431,9 @@ export class Ws3FcaTransport implements MessengerTransport {
         settled = true;
         if (err || !api) {
           reject(
-            toError(err ?? new Error('Đăng nhập Facebook thất bại (không nhận được API client).'))
+            mapError(
+              err ?? new Error('Đăng nhập Facebook thất bại (không nhận được API client).')
+            )
           );
           return;
         }
@@ -1410,18 +1441,18 @@ export class Ws3FcaTransport implements MessengerTransport {
       };
 
       try {
-        const maybePromise = loginFn({ appState }, DEFAULT_LOGIN_OPTIONS, onComplete);
+        const maybePromise = loginFn(credentials, DEFAULT_LOGIN_OPTIONS, onComplete);
         if (isPromiseLike<unknown>(maybePromise)) {
           maybePromise.then(undefined, (err) => {
             if (settled) return;
             settled = true;
-            reject(toError(err));
+            reject(mapError(err));
           });
         }
       } catch (err) {
         if (!settled) {
           settled = true;
-          reject(toError(err));
+          reject(mapError(err));
         }
       }
     });

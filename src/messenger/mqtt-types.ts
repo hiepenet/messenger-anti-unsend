@@ -1,3 +1,7 @@
+import type { QuickCookieInput } from '../shared/types.js';
+
+export type { QuickCookieInput };
+
 export interface FcaCookieEntry {
   key: string;
   value: string;
@@ -67,6 +71,10 @@ export interface MessengerApiClient {
 
 export interface MessengerTransport {
   connect(appState: FcaCookieEntry[]): Promise<MessengerApiClient>;
+  connectWithCredentials?(credentials: {
+    email: string;
+    password: string;
+  }): Promise<MessengerApiClient>;
 }
 
 const FATAL_AUTH_ERROR_RE =
@@ -75,6 +83,9 @@ const WS3_GET_SEQ_ID_WRAPPER_RE = /failed to get sequence id[\s\S]*invalid appst
 const FATAL_AUTH_ERROR_CODES = new Set([1357001, 1357004]);
 const NUMERIC_UID_RE = /^[1-9]\d*$/;
 const BASE64_FORMAT_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const HTTP_COOKIE_KEY_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const NETSCAPE_HTTP_ONLY_PREFIX_RE = /^#HttpOnly_/i;
+const COOKIE_HEADER_PREFIX_RE = /^cookie\s*:\s*/i;
 const GENERIC_FACEBOOK_NAME_RE = /^(?:facebook|facebook user|messenger|unknown)$/i;
 
 export function isGenericFacebookName(name: string | null | undefined): boolean {
@@ -139,66 +150,10 @@ export function normalizeFcaCookieEntry(raw: unknown): FcaCookieEntry | null {
   return entry;
 }
 
-function parseRawCookieJson(trimmed: string): unknown {
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      throw new Error('AppState cookie JSON không hợp lệ. Vui lòng kiểm tra lại dữ liệu đã dán.');
-    }
-  }
-
-  const compact = trimmed.replace(/\s+/g, '');
-  if (!BASE64_FORMAT_RE.test(compact)) {
-    throw new Error('AppState cookie không đúng định dạng JSON hoặc Base64 hợp lệ.');
-  }
-
-  const normalizedB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
-  try {
-    const decoded = Buffer.from(normalizedB64, 'base64').toString('utf8').trim();
-    if (!decoded.startsWith('[') && !decoded.startsWith('{')) {
-      throw new Error('Decoded payload is not JSON');
-    }
-    return JSON.parse(decoded);
-  } catch {
-    throw new Error('AppState cookie không đúng định dạng JSON hoặc Base64 hợp lệ.');
-  }
-}
-
-export function normalizeAppStateInput(rawInput: string): {
+function validateNormalizedCookies(cookies: FcaCookieEntry[]): {
   cookies: FcaCookieEntry[];
   cUserId: string;
 } {
-  if (typeof rawInput !== 'string' || !rawInput.trim()) {
-    throw new Error('AppState cookie không được để trống.');
-  }
-
-  const parsed = parseRawCookieJson(rawInput.trim());
-
-  let rawEntries: unknown[];
-  if (Array.isArray(parsed)) {
-    rawEntries = parsed;
-  } else if (parsed && typeof parsed === 'object') {
-    const obj = parsed as Record<string, unknown>;
-    if (Array.isArray(obj.cookies)) {
-      rawEntries = obj.cookies;
-    } else if (Array.isArray(obj.appState)) {
-      rawEntries = obj.appState;
-    } else {
-      throw new Error(
-        'AppState cookie phải là mảng JSON hoặc object có chứa trường cookies / appState.'
-      );
-    }
-  } else {
-    throw new Error(
-      'AppState cookie phải là mảng JSON hoặc object có chứa trường cookies / appState.'
-    );
-  }
-
-  const cookies = rawEntries
-    .map(normalizeFcaCookieEntry)
-    .filter((item): item is FcaCookieEntry => item !== null);
-
   if (cookies.length === 0) {
     throw new Error('AppState không chứa cookie hợp lệ nào.');
   }
@@ -221,6 +176,195 @@ export function normalizeAppStateInput(rawInput: string): {
   }
 
   return { cookies, cUserId };
+}
+
+export function buildAppStateFromQuickFields(input: QuickCookieInput): {
+  cookies: FcaCookieEntry[];
+  cUserId: string;
+} {
+  const cUser = typeof input?.cUser === 'string' ? input.cUser.trim() : '';
+  const xs = typeof input?.xs === 'string' ? input.xs.trim() : '';
+  if (!cUser) {
+    throw new Error('AppState thiếu cookie c_user (UID tài khoản Facebook).');
+  }
+
+  const cookies: FcaCookieEntry[] = [
+    { key: 'c_user', value: cUser, domain: '.facebook.com', path: '/' }
+  ];
+  if (xs) {
+    cookies.push({ key: 'xs', value: xs, domain: '.facebook.com', path: '/' });
+  }
+
+  const optionalPairs: Array<[string, string | undefined]> = [
+    ['datr', input?.datr],
+    ['sb', input?.sb],
+    ['fr', input?.fr]
+  ];
+  for (const [key, rawValue] of optionalPairs) {
+    const value = typeof rawValue === 'string' ? rawValue.trim() : '';
+    if (value) {
+      cookies.push({ key, value, domain: '.facebook.com', path: '/' });
+    }
+  }
+
+  return validateNormalizedCookies(cookies);
+}
+
+function extractJsonCookieEntries(parsed: unknown): FcaCookieEntry[] {
+  let rawEntries: unknown[];
+  if (Array.isArray(parsed)) {
+    rawEntries = parsed;
+  } else if (parsed && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    if (Array.isArray(obj.cookies)) {
+      rawEntries = obj.cookies;
+    } else if (Array.isArray(obj.appState)) {
+      rawEntries = obj.appState;
+    } else {
+      throw new Error(
+        'AppState cookie phải là mảng JSON hoặc object có chứa trường cookies / appState.'
+      );
+    }
+  } else {
+    throw new Error(
+      'AppState cookie phải là mảng JSON hoặc object có chứa trường cookies / appState.'
+    );
+  }
+
+  return rawEntries
+    .map(normalizeFcaCookieEntry)
+    .filter((item): item is FcaCookieEntry => item !== null);
+}
+
+function tryParseBase64Json(trimmed: string): unknown | undefined {
+  const compact = trimmed.replace(/\s+/g, '');
+  if (!BASE64_FORMAT_RE.test(compact)) {
+    return undefined;
+  }
+
+  const normalizedB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
+  try {
+    const decoded = Buffer.from(normalizedB64, 'base64').toString('utf8').trim();
+    if (!decoded.startsWith('[') && !decoded.startsWith('{')) {
+      return undefined;
+    }
+    return JSON.parse(decoded);
+  } catch {
+    return undefined;
+  }
+}
+
+function tryParseNetscapeCookies(raw: string): FcaCookieEntry[] | null {
+  const lines = raw.split(/\r?\n/);
+  const cookies: FcaCookieEntry[] = [];
+
+  for (const line of lines) {
+    const trimmedStart = line.trimStart();
+    if (!trimmedStart) {
+      continue;
+    }
+    let working = trimmedStart;
+    if (working.startsWith('#')) {
+      if (NETSCAPE_HTTP_ONLY_PREFIX_RE.test(working)) {
+        working = working.replace(NETSCAPE_HTTP_ONLY_PREFIX_RE, '');
+      } else {
+        continue;
+      }
+    }
+    const cols = working.split('\t');
+    if (cols.length < 7) {
+      continue;
+    }
+    const key = cols[5]?.trim() ?? '';
+    if (!key) {
+      continue;
+    }
+    const value = cols.slice(6).join('\t').trim();
+    const cleanDomain = cols[0]?.trim() || '.facebook.com';
+    const cookiePath = cols[2]?.trim() || '/';
+    cookies.push({
+      key,
+      value,
+      domain: cleanDomain,
+      path: cookiePath
+    });
+  }
+
+  return cookies.length > 0 ? cookies : null;
+}
+
+function tryParseRawCookieHeader(trimmed: string): FcaCookieEntry[] | null {
+  const body = trimmed.replace(COOKIE_HEADER_PREFIX_RE, '');
+  const segments = body.split(/[;\r\n]+/);
+  const cookies: FcaCookieEntry[] = [];
+
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) {
+      continue;
+    }
+    const eqIdx = seg.indexOf('=');
+    if (eqIdx <= 0) {
+      continue;
+    }
+    const key = seg.slice(0, eqIdx).trim();
+    if (!HTTP_COOKIE_KEY_RE.test(key)) {
+      continue;
+    }
+    const value = seg.slice(eqIdx + 1).trim();
+    cookies.push({
+      key,
+      value,
+      domain: '.facebook.com',
+      path: '/'
+    });
+  }
+
+  return cookies.length > 0 ? cookies : null;
+}
+
+export function normalizeAppStateInput(rawInput: string): {
+  cookies: FcaCookieEntry[];
+  cUserId: string;
+} {
+  if (typeof rawInput !== 'string' || !rawInput.trim()) {
+    throw new Error('AppState cookie không được để trống.');
+  }
+
+  const trimmed = rawInput.trim();
+
+  // 1. JSON array or wrapper object
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error('AppState cookie JSON không hợp lệ. Vui lòng kiểm tra lại dữ liệu đã dán.');
+    }
+    return validateNormalizedCookies(extractJsonCookieEntries(parsed));
+  }
+
+  // 2. Base64-encoded JSON
+  const b64Parsed = tryParseBase64Json(trimmed);
+  if (b64Parsed !== undefined) {
+    return validateNormalizedCookies(extractJsonCookieEntries(b64Parsed));
+  }
+
+  // 3. Netscape cookies.txt (including #HttpOnly_ lines)
+  const netscapeCookies = tryParseNetscapeCookies(rawInput);
+  if (netscapeCookies) {
+    return validateNormalizedCookies(netscapeCookies);
+  }
+
+  // 4. Raw HTTP Cookie: header string
+  const headerCookies = tryParseRawCookieHeader(trimmed);
+  if (headerCookies) {
+    return validateNormalizedCookies(headerCookies);
+  }
+
+  throw new Error(
+    'AppState cookie không đúng định dạng hỗ trợ (JSON, Base64, Cookie header hoặc cookies.txt).'
+  );
 }
 
 function inspectErrorForFatalAuth(

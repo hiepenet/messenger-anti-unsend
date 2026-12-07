@@ -146,6 +146,14 @@ export interface DbRowCounts {
   eventDeliveries: number;
 }
 
+export interface QuickCookieInput {
+  cUser: string;
+  xs: string;
+  datr?: string;
+  sb?: string;
+  fr?: string;
+}
+
 export type WsServerEvent =
   | {
       type: 'state_updated';
