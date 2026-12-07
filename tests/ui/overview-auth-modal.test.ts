@@ -360,4 +360,68 @@ describe('Session auth API helpers & OverviewView 3-tab auth modal', () => {
     expect(emailInput.value).toBe('');
     expect(onAppStateModalOpenChange).toHaveBeenCalledWith(false);
   });
+
+  it('clears sensitive inputs and resets to default Quick tab when controlled appStateModalOpen closes and reopens externally', async () => {
+    const props = {
+      overview: baseOverview,
+      onSaveAppState: vi.fn(async () => ({
+        ok: true,
+        status: 'MONITORING' as const,
+        botName: 'Bot',
+        botSenderKey: '10001',
+        hasAppState: true
+      })),
+      onLoginWithCredentials: vi.fn(async () => ({
+        ok: true,
+        status: 'MONITORING' as const,
+        botName: 'Bot',
+        botSenderKey: '10001',
+        hasAppState: true
+      })),
+      onClearAppState: async () => {},
+      onStartHeadless: async () => ({ ok: true, status: 'MONITORING' as const }),
+      onTogglePause: async () => {},
+      onClearCache: async () => ({ deletedMessages: 0, freedBytes: 0 }),
+      onNavigateGroups: () => {}
+    };
+
+    await act(async () => {
+      root.render(React.createElement(OverviewView, { ...props, appStateModalOpen: true }));
+    });
+
+    // Switch to Tab 3 and type credentials
+    const tabsOpen1 = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    await act(async () => {
+      tabsOpen1[2]!.click();
+    });
+    const email1 = container.querySelector<HTMLInputElement>('#fb-cred-email-input')!;
+    const pw1 = container.querySelector<HTMLInputElement>('#fb-cred-password-input')!;
+    await act(async () => {
+      setNativeValue(email1, 'secret@example.com');
+      setNativeValue(pw1, 'MyPassword123');
+    });
+    expect(pw1.value).toBe('MyPassword123');
+
+    // Parent closes modal externally (without clicking Hủy or ×)
+    await act(async () => {
+      root.render(React.createElement(OverviewView, { ...props, appStateModalOpen: false }));
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+    // Parent reopens modal externally (e.g., via App.tsx AUTH_REQUIRED red banner)
+    await act(async () => {
+      root.render(React.createElement(OverviewView, { ...props, appStateModalOpen: true }));
+    });
+
+    const tabsOpen2 = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabsOpen2[0]!.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('#quick-c-user-input')).not.toBeNull();
+
+    // Switching back to Tab 3 confirms password/email were wiped on external close
+    await act(async () => {
+      tabsOpen2[2]!.click();
+    });
+    expect(container.querySelector<HTMLInputElement>('#fb-cred-email-input')!.value).toBe('');
+    expect(container.querySelector<HTMLInputElement>('#fb-cred-password-input')!.value).toBe('');
+  });
 });

@@ -53,6 +53,7 @@ export class SessionManager {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private cookiePersistTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempt = 0;
+  private reconnectEpoch = 0;
   private intentionallyStopped = false;
   private stopEpoch = 0;
   private lastError: string | null = null;
@@ -296,9 +297,16 @@ export class SessionManager {
     });
   }
 
-  private async startHeadlessSessionInternal(isReconnect: boolean): Promise<boolean> {
+  private async startHeadlessSessionInternal(
+    isReconnect: boolean,
+    expectedReconnectEpoch?: number
+  ): Promise<boolean> {
     return this.runExclusiveTransition(async () => {
-      if (isReconnect && this.intentionallyStopped) {
+      if (
+        isReconnect &&
+        (this.intentionallyStopped ||
+          (expectedReconnectEpoch !== undefined && expectedReconnectEpoch !== this.reconnectEpoch))
+      ) {
         return false;
       }
 
@@ -474,17 +482,19 @@ export class SessionManager {
     const idx = Math.min(this.reconnectAttempt, this.reconnectDelaysMs.length - 1);
     const delayMs = this.reconnectDelaysMs[idx] ?? 5_000;
     this.reconnectAttempt += 1;
+    const scheduledEpoch = this.reconnectEpoch;
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.intentionallyStopped) {
-        void this.startHeadlessSessionInternal(true);
+      if (!this.intentionallyStopped && scheduledEpoch === this.reconnectEpoch) {
+        void this.startHeadlessSessionInternal(true, scheduledEpoch);
       }
     }, delayMs);
     this.reconnectTimer.unref?.();
   }
 
   private cancelReconnectTimer(): void {
+    this.reconnectEpoch += 1;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

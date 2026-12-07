@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { OverviewData, SaveAppStatePayload, SessionAuthResponse } from '../api';
 import type { RuntimeStatus } from '../../shared/types';
 
@@ -160,6 +160,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       fileInputRef.current.value = '';
     }
   };
+
+  useEffect(() => {
+    if (!appStateModalOpen) {
+      resetAuthModalFields();
+      setAuthModalTab('quick');
+    }
+  }, [appStateModalOpen]);
 
   const setAppStateModalOpen = (open: boolean) => {
     if (!open) {

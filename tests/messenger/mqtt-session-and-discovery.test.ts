@@ -2023,4 +2023,92 @@ describe('Ws3FcaTransport.connectWithCredentials & SessionManager.connectWithCre
       db.close();
     }
   });
+
+  it('filters out non-Facebook/Messenger domains when parsing Netscape cookies.txt', () => {
+    const allSitesNetscape = [
+      '# Netscape HTTP Cookie File',
+      '.google.com\tTRUE\t/\tTRUE\t1799999999\tSID\tgoogle_secret_session',
+      '#HttpOnly_github.com\tFALSE\t/\tTRUE\t1799999999\t_gh_sess\tgithub_secret_session',
+      'evilfacebook.com\tFALSE\t/\tTRUE\t1799999999\txs\tevil_xs_spoof',
+      '.facebook.com\tTRUE\t/\tTRUE\t1799999999\tc_user\t1000888777666',
+      '#HttpOnly_.facebook.com\tTRUE\t/\tTRUE\t1799999999\txs\t29%3ArealFbXs%3D%3D',
+      '#HttpOnly_.messenger.com\tTRUE\t/\tTRUE\t1799999999\tdatr\treal_messenger_datr'
+    ].join('\n');
+
+    const res = normalizeAppStateInput(allSitesNetscape);
+    expect(res.cUserId).toBe('1000888777666');
+    expect(res.cookies).toEqual([
+      { key: 'c_user', value: '1000888777666', domain: '.facebook.com', path: '/' },
+      { key: 'xs', value: '29%3ArealFbXs%3D%3D', domain: '.facebook.com', path: '/' },
+      { key: 'datr', value: 'real_messenger_datr', domain: '.messenger.com', path: '/' }
+    ]);
+
+    const onlyThirdParty = [
+      '# Netscape HTTP Cookie File',
+      '.google.com\tTRUE\t/\tTRUE\t1799999999\tc_user\t1000111222333',
+      '.google.com\tTRUE\t/\tTRUE\t1799999999\txs\tnot_facebook_xs'
+    ].join('\n');
+    expect(() => normalizeAppStateInput(onlyThirdParty)).toThrow(/AppState|JSON|Base64/i);
+  });
+
+  it('ignores stale auto-reconnect timers that fire during an in-flight connectWithCredentials()', async () => {
+    const db = await AppDatabase.open(':memory:');
+    const logger = createMemoryLogger();
+    const initialClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000111111111'),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000111111111', 'xs_initial'))
+    });
+    const credClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000999888777'),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000999888777', 'xs_cred_fresh'))
+    });
+
+    let resolveCredLogin!: (client: MessengerApiClient) => void;
+    const connectMock = vi.fn(async () => initialClient);
+    const connectWithCredentialsMock = vi.fn(
+      () =>
+        new Promise<MessengerApiClient>((resolve) => {
+          resolveCredLogin = resolve;
+        })
+    );
+
+    const manager = new SessionManager({
+      db,
+      transport: {
+        connect: connectMock,
+        connectWithCredentials: connectWithCredentialsMock
+      },
+      logger,
+      reconnectDelaysMs: [25]
+    });
+
+    try {
+      await manager.connectWithAppState(
+        JSON.stringify(makeValidC3CCookies('1000111111111', 'xs_initial'))
+      );
+      expect(connectMock).toHaveBeenCalledTimes(1);
+
+      // Transient error puts SessionManager into STOPPED and schedules 25ms reconnect
+      manager.handleStreamError(new Error('ECONNRESET'));
+      expect(manager.getStatus()).toBe('STOPPED');
+
+      // Start credential login before reconnect fires; wait > 45ms so reconnect timer fires and queues on transitionChain
+      const pendingCred = manager.connectWithCredentials('fresh@example.com', 'pass123');
+      await new Promise((r) => setTimeout(r, 60));
+
+      resolveCredLogin(credClient);
+      expect(await pendingCred).toBe(true);
+
+      // Flush queued transitions to ensure stale reconnect does NOT tear down credClient or call transport.connect again
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(connectMock).toHaveBeenCalledTimes(1);
+      expect(credClient.disconnect).not.toHaveBeenCalled();
+      expect(manager.getClient()).toBe(credClient);
+      expect(manager.getStatus()).toBe('MONITORING');
+    } finally {
+      await manager.stop();
+      db.close();
+    }
+  });
 });

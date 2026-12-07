@@ -85,6 +85,7 @@ const NUMERIC_UID_RE = /^[1-9]\d*$/;
 const BASE64_FORMAT_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
 const HTTP_COOKIE_KEY_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const NETSCAPE_HTTP_ONLY_PREFIX_RE = /^#HttpOnly_/i;
+const NETSCAPE_FACEBOOK_DOMAIN_RE = /^(?:\.?(?:facebook|messenger)\.com|.*\.(?:facebook|messenger)\.com)$/i;
 const COOKIE_HEADER_PREFIX_RE = /^cookie\s*:\s*/i;
 const GENERIC_FACEBOOK_NAME_RE = /^(?:facebook|facebook user|messenger|unknown)$/i;
 
@@ -257,6 +258,7 @@ function tryParseBase64Json(trimmed: string): unknown | undefined {
 function tryParseNetscapeCookies(raw: string): FcaCookieEntry[] | null {
   const lines = raw.split(/\r?\n/);
   const cookies: FcaCookieEntry[] = [];
+  let seenNetscapeRows = 0;
 
   for (const line of lines) {
     const trimmedStart = line.trimStart();
@@ -275,12 +277,17 @@ function tryParseNetscapeCookies(raw: string): FcaCookieEntry[] | null {
     if (cols.length < 7) {
       continue;
     }
+    seenNetscapeRows += 1;
+    const rawDomain = cols[0]?.trim() ?? '';
+    if (rawDomain && !NETSCAPE_FACEBOOK_DOMAIN_RE.test(rawDomain)) {
+      continue;
+    }
     const key = cols[5]?.trim() ?? '';
     if (!key) {
       continue;
     }
     const value = cols.slice(6).join('\t').trim();
-    const cleanDomain = cols[0]?.trim() || '.facebook.com';
+    const cleanDomain = rawDomain || '.facebook.com';
     const cookiePath = cols[2]?.trim() || '/';
     cookies.push({
       key,
@@ -288,6 +295,12 @@ function tryParseNetscapeCookies(raw: string): FcaCookieEntry[] | null {
       domain: cleanDomain,
       path: cookiePath
     });
+  }
+
+  if (seenNetscapeRows > 0 && cookies.length === 0) {
+    throw new Error(
+      'AppState không chứa cookie Facebook/Messenger hợp lệ nào trong tệp cookies.txt.'
+    );
   }
 
   return cookies.length > 0 ? cookies : null;
