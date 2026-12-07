@@ -2093,4 +2093,243 @@ describe('createAppServer REST + WebSocket integration', () => {
       lastErrorAt: 1_796_580_000_000
     });
   });
+
+  it('accepts quickCookies and raw Cookie header string on POST /api/session/appstate', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    const quickRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: {
+        quickCookies: {
+          cUser: '1000777666555',
+          xs: 'xs_quick_token==',
+          datr: 'datr_quick'
+        }
+      }
+    });
+    expect(quickRes.statusCode).toBe(200);
+    expect(quickRes.json()).toMatchObject({
+      ok: true,
+      status: 'MONITORING',
+      botSenderKey: '1000777666555',
+      hasAppState: true
+    });
+    expect(db.getFbAppStateJson()).toContain('xs_quick_token==');
+    expect(db.getFbAppStateJson()).toContain('datr_quick');
+
+    const badQuickRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: {
+        quickCookies: { cUser: 'invalid-uid', xs: 'xs_val' }
+      }
+    });
+    expect(badQuickRes.statusCode).toBe(400);
+    expect(String(badQuickRes.json().error)).toMatch(/c_user/);
+
+    const nonObjectQuickRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: {
+        quickCookies: 'bad'
+      }
+    });
+    expect(nonObjectQuickRes.statusCode).toBe(400);
+    expect(String(nonObjectQuickRes.json().error).length).toBeGreaterThan(0);
+
+    const arrayQuickRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: {
+        quickCookies: ['not-an-object']
+      }
+    });
+    expect(arrayQuickRes.statusCode).toBe(400);
+
+    const headerRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/appstate',
+      payload: {
+        appStateJson: 'Cookie: c_user=1000444333222; xs=44%3Aheader_xs=='
+      }
+    });
+    expect(headerRes.statusCode).toBe(200);
+    expect(headerRes.json().botSenderKey).toBe('1000444333222');
+    expect(db.getFbAppStateJson()).toContain('44%3Aheader_xs==');
+  });
+
+  it('handles POST /api/session/credentials with 200 + broadcasts on success, 400 without broadcasts on failure, adminPassword protection, and zero password leakage (Review Focus #4)', async () => {
+    const rawPassword = '  MySecret#Pass!2026  ';
+    const rawEmail = 'clone@example.com';
+    const adminPassword = 'admin-secret-cred-test';
+    await db.updateSettings({ adminPassword });
+
+    const connectCredsMock = vi.fn<
+      (creds: { email: string; password: string }) => Promise<MessengerApiClient>
+    >();
+    const realSessionManager = new SessionManager({
+      db,
+      transport: {
+        connect: vi.fn(async () => createFakeMessengerClient('1000111000111', 'Old Bot')),
+        connectWithCredentials: connectCredsMock
+      }
+    });
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager: realSessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    const address = await server.listen(0, '127.0.0.1');
+    const port = Number(new URL(address).port);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const wsEvents: WsServerEvent[] = [];
+    ws.on('message', (raw: WebSocket.RawData) => {
+      wsEvents.push(JSON.parse(raw.toString()) as WsServerEvent);
+    });
+
+    try {
+      // Wait for initial WS state_updated snapshot, then clear to observe only subsequent broadcasts
+      await vi.waitFor(() => {
+        expect(wsEvents.some((e) => e.type === 'state_updated')).toBe(true);
+      });
+      wsEvents.length = 0;
+
+      // Protected by adminPassword from external IPs
+      const unauthCredRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/session/credentials',
+        remoteAddress: '203.0.113.10',
+        payload: { email: rawEmail, password: rawPassword }
+      });
+      expect(unauthCredRes.statusCode).toBe(401);
+      expect(connectCredsMock).not.toHaveBeenCalled();
+
+      // Validation errors -> 400, no syncTabs, no WS broadcasts
+      const missingEmailRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/session/credentials',
+        payload: { email: '  ', password: rawPassword }
+      });
+      expect(missingEmailRes.statusCode).toBe(400);
+
+      const missingPasswordRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/session/credentials',
+        payload: { email: rawEmail, password: '' }
+      });
+      expect(missingPasswordRes.statusCode).toBe(400);
+      expect(watcherPool.syncTabs).not.toHaveBeenCalled();
+      expect(wsEvents).toHaveLength(0);
+
+      // Oversized payload > 16 KB -> 413
+      const oversizedRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/session/credentials',
+        payload: { email: rawEmail, password: 'x'.repeat(20 * 1024) }
+      });
+      expect(oversizedRes.statusCode).toBe(413);
+
+      // Failed FB login -> 400, no syncTabs, no WS broadcasts, password + email redacted even if upstream echoed them
+      connectCredsMock.mockRejectedValueOnce(
+        new Error(`Wrong password / email (${rawPassword}) for ${rawEmail} [${rawPassword.trim()}]`)
+      );
+      const failRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/session/credentials',
+        payload: { email: `  ${rawEmail}  `, password: rawPassword }
+      });
+      expect(failRes.statusCode).toBe(400);
+      expect(connectCredsMock).toHaveBeenCalledWith({
+        email: rawEmail,
+        password: rawPassword
+      });
+      expect(watcherPool.syncTabs).not.toHaveBeenCalled();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(wsEvents).toHaveLength(0);
+
+      const serializedFail = JSON.stringify(failRes.json());
+      expect(serializedFail).not.toContain(rawPassword);
+      expect(serializedFail).not.toContain(rawPassword.trim());
+      expect(serializedFail).not.toContain(rawEmail);
+      expect(serializedFail).toContain('[REDACTED]');
+      expect(realSessionManager.getLastError()).toBeNull();
+      expect(db.getFbAppStateJson()).not.toContain(rawPassword);
+      expect(db.getFbAppStateJson()).not.toContain(rawPassword.trim());
+      expect(JSON.stringify(db.getSettings())).not.toContain(rawPassword.trim());
+
+      // Successful FB login -> 200, syncTabs called, WS state_updated & groups_updated emitted, zero secret leakage
+      connectCredsMock.mockResolvedValueOnce(
+        createFakeMessengerClient('1000999111222', 'Bot Đăng Nhập Trực Tiếp')
+      );
+      const okRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/session/credentials',
+        payload: { email: `  ${rawEmail}  `, password: rawPassword }
+      });
+      expect(okRes.statusCode).toBe(200);
+      expect(okRes.json()).toEqual({
+        ok: true,
+        status: 'MONITORING',
+        botName: 'Bot Đăng Nhập Trực Tiếp',
+        botSenderKey: '1000999111222',
+        hasAppState: true,
+        lastError: null,
+        lastErrorAt: null
+      });
+      expect(watcherPool.syncTabs).toHaveBeenCalledTimes(1);
+
+      await vi.waitFor(() => {
+        expect(wsEvents.some((e) => e.type === 'state_updated' && e.status === 'MONITORING')).toBe(
+          true
+        );
+        expect(wsEvents.some((e) => e.type === 'groups_updated')).toBe(true);
+      });
+
+      for (const serialized of [
+        JSON.stringify(okRes.json()),
+        JSON.stringify(wsEvents),
+        db.getFbAppStateJson(),
+        JSON.stringify(db.getSettings())
+      ]) {
+        expect(serialized).not.toContain(rawPassword);
+        expect(serialized).not.toContain(rawPassword.trim());
+        expect(serialized).not.toContain(rawEmail);
+      }
+      expect(JSON.stringify(okRes.json())).not.toContain('refreshed_xs_secret');
+      expect(JSON.stringify(wsEvents)).not.toContain('refreshed_xs_secret');
+    } finally {
+      ws.terminate();
+      await realSessionManager.stop();
+    }
+  });
+
+  it('returns 400 on POST /api/session/credentials when sessionManager does not support credential login', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    const res = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/credentials',
+      payload: { email: 'user@example.com', password: 'secret' }
+    });
+    expect(res.statusCode).toBe(400);
+    expect(String(res.json().error)).toContain('chưa hỗ trợ');
+    expect(watcherPool.syncTabs).not.toHaveBeenCalled();
+  });
 });

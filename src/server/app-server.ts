@@ -13,6 +13,7 @@ import type {
   EventTargetScope,
   GroupRecord,
   IgnoreMatchType,
+  QuickCookieInput,
   RuntimeStatus,
   WsServerEvent
 } from '../shared/types.js';
@@ -20,7 +21,7 @@ import type { CacheCleaner } from '../storage/cache-cleaner.js';
 import type { AppDatabase } from '../storage/database.js';
 import { computeNextRunAtUtc7 } from '../core/event-formatter.js';
 import { isLikelyProfileUrlOrUid, normalizeSenderKey } from '../core/ignore-filter.js';
-import type { MessengerApiClient } from '../messenger/mqtt-types.js';
+import { buildAppStateFromQuickFields, type MessengerApiClient } from '../messenger/mqtt-types.js';
 import { isAuthorizedRequest, isLoopbackAddress } from './auth-middleware.js';
 
 export interface SessionController {
@@ -30,6 +31,7 @@ export interface SessionController {
   getLastError?(): string | null;
   getLastErrorAt?(): number | null;
   connectWithAppState(rawAppState: string): Promise<boolean>;
+  connectWithCredentials?(email: string, password: string): Promise<boolean>;
   clearAppStateAndStop(): Promise<void>;
   startHeadlessSession(): Promise<boolean>;
   pauseMonitoring(): Promise<void> | void;
@@ -99,6 +101,41 @@ function asBodyRecord(body: unknown): Record<string, unknown> {
     return body as Record<string, unknown>;
   }
   return {};
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function scrubCredentialSecrets(message: string, email: string, password: string): string {
+  let sanitized = message;
+  const trimmedPassword = password.trim();
+
+  const candidates: Array<{ value: string; caseInsensitive: boolean }> = [];
+  if (password.length > 0 && !(trimmedPassword.length === 0 && password.length <= 1)) {
+    candidates.push({ value: password, caseInsensitive: false });
+  }
+  if (trimmedPassword.length > 0 && trimmedPassword !== password) {
+    candidates.push({ value: trimmedPassword, caseInsensitive: false });
+  }
+  if (email.length > 0) {
+    candidates.push({ value: email, caseInsensitive: true });
+  }
+
+  candidates.sort((a, b) => b.value.length - a.value.length);
+
+  for (const candidate of candidates) {
+    if (candidate.caseInsensitive) {
+      sanitized = sanitized.replace(
+        new RegExp(escapeRegExp(candidate.value), 'gi'),
+        () => '[REDACTED]'
+      );
+    } else {
+      sanitized = sanitized.split(candidate.value).join('[REDACTED]');
+    }
+  }
+
+  return sanitized;
 }
 
 function parsePositiveEventId(rawId: string): number {
@@ -667,16 +704,50 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     };
   });
 
-  fastify.post<{ Body?: { appStateJson?: unknown } }>(
+  fastify.post<{ Body?: { appStateJson?: unknown; quickCookies?: unknown } }>(
     '/api/session/appstate',
     { bodyLimit: 256 * 1024 },
     async (request, reply) => {
       const body = asBodyRecord(request.body);
-      const rawAppState = typeof body.appStateJson === 'string' ? body.appStateJson.trim() : '';
-      if (!rawAppState) {
-        return reply.code(400).send({
-          error: 'Vui lòng nhập chuỗi Cookie (AppState) Facebook hợp lệ'
-        });
+      let rawAppState = '';
+
+      if (body.quickCookies !== undefined) {
+        if (
+          !body.quickCookies ||
+          typeof body.quickCookies !== 'object' ||
+          Array.isArray(body.quickCookies)
+        ) {
+          return reply.code(400).send({
+            error: 'Dữ liệu quickCookies không hợp lệ'
+          });
+        }
+
+        const quick = body.quickCookies as Record<string, unknown>;
+        const quickInput: QuickCookieInput = {
+          cUser: typeof quick.cUser === 'string' ? quick.cUser : '',
+          xs: typeof quick.xs === 'string' ? quick.xs : '',
+          ...(typeof quick.datr === 'string' ? { datr: quick.datr } : {}),
+          ...(typeof quick.sb === 'string' ? { sb: quick.sb } : {}),
+          ...(typeof quick.fr === 'string' ? { fr: quick.fr } : {})
+        };
+
+        try {
+          const { cookies } = buildAppStateFromQuickFields(quickInput);
+          rawAppState = JSON.stringify(cookies);
+        } catch (err) {
+          const message =
+            err instanceof Error && err.message.trim().length > 0
+              ? err.message
+              : 'Dữ liệu Cookie nhanh (c_user / xs) không hợp lệ';
+          return reply.code(400).send({ error: message });
+        }
+      } else {
+        rawAppState = typeof body.appStateJson === 'string' ? body.appStateJson.trim() : '';
+        if (!rawAppState) {
+          return reply.code(400).send({
+            error: 'Vui lòng nhập chuỗi Cookie (AppState) Facebook hợp lệ'
+          });
+        }
       }
 
       try {
@@ -700,6 +771,52 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
             ? err.message
             : 'Không thể kết nối MQTT với Cookie (AppState) đã cung cấp';
         return reply.code(400).send({ error: message });
+      }
+    }
+  );
+
+  fastify.post<{ Body?: { email?: unknown; password?: unknown } }>(
+    '/api/session/credentials',
+    { bodyLimit: 16 * 1024 },
+    async (request, reply) => {
+      const body = asBodyRecord(request.body);
+      const email = typeof body.email === 'string' ? body.email.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (!email || password.length === 0) {
+        return reply.code(400).send({
+          error: 'Vui lòng nhập đầy đủ Email/SĐT và mật khẩu Facebook.'
+        });
+      }
+
+      if (typeof deps.sessionManager.connectWithCredentials !== 'function') {
+        return reply.code(400).send({
+          error: 'Máy chủ chưa hỗ trợ đăng nhập bằng tài khoản/mật khẩu.'
+        });
+      }
+
+      try {
+        const ok = await deps.sessionManager.connectWithCredentials(email, password);
+        await deps.watcherPool.syncTabs();
+        await broadcastState();
+        broadcast({ type: 'groups_updated', groups: deps.db.listGroups() });
+        const settings = deps.db.getSettings();
+        return {
+          ok,
+          status: deps.sessionManager.getStatus(),
+          botName: settings.botName,
+          botSenderKey: settings.botSenderKey,
+          hasAppState: deps.sessionManager.hasConfiguredAppState(),
+          lastError: deps.sessionManager.getLastError?.() ?? null,
+          lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null
+        };
+      } catch (err) {
+        const rawMessage =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : 'Đăng nhập Facebook bằng tài khoản/mật khẩu thất bại';
+        const safeMessage = scrubCredentialSecrets(rawMessage, email, password);
+        return reply.code(400).send({ error: safeMessage });
       }
     }
   );
