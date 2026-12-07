@@ -26,6 +26,7 @@ import {
   fetchRecentSenders,
   fetchSettings,
   fetchUnsendLogs,
+  loginWithCredentials,
   saveSessionAppState,
   saveSettings,
   scanMessengerGroups,
@@ -330,7 +331,7 @@ export const App: React.FC = () => {
               }}
               className="shrink-0 cursor-pointer rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700"
             >
-              Nhập / Đổi Cookie (AppState)
+              Kết nối lại tài khoản Facebook
             </button>
           </div>
         )}
@@ -340,8 +341,13 @@ export const App: React.FC = () => {
             overview={overview}
             appStateModalOpen={appStateModalOpen}
             onAppStateModalOpenChange={setAppStateModalOpen}
-            onSaveAppState={async (appStateJson) => {
-              const res = await saveSessionAppState(appStateJson);
+            onSaveAppState={async (payload) => {
+              const res = await saveSessionAppState(payload);
+              await loadAllData();
+              return res;
+            }}
+            onLoginWithCredentials={async (email, password) => {
+              const res = await loginWithCredentials(email, password);
               await loadAllData();
               return res;
             }}

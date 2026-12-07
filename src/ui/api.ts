@@ -7,6 +7,7 @@ import type {
   GroupRecord,
   IgnoredUserRule,
   IgnoreMatchType,
+  QuickCookieInput,
   RecentSender,
   RuntimeStatus,
   ScheduledEvent,
@@ -14,6 +15,25 @@ import type {
   UnsendLogEntry,
   WsServerEvent
 } from '../shared/types';
+
+export type { QuickCookieInput } from '../shared/types';
+
+export interface SessionAuthResponse {
+  ok: boolean;
+  status: RuntimeStatus;
+  botName: string | null;
+  botSenderKey: string | null;
+  hasAppState: boolean;
+  lastError?: string | null;
+  lastErrorAt?: number | null;
+}
+
+export type SaveAppStatePayload =
+  | string
+  | {
+      appStateJson?: string;
+      quickCookies?: QuickCookieInput;
+    };
 
 export interface EventUploadPayload {
   fileName: string;
@@ -162,18 +182,23 @@ export function fetchOverview(): Promise<OverviewData> {
   return apiRequest<OverviewData>('/api/overview');
 }
 
-export function saveSessionAppState(appStateJson: string): Promise<{
-  ok: boolean;
-  status: RuntimeStatus;
-  botName: string | null;
-  botSenderKey: string | null;
-  hasAppState: boolean;
-  lastError?: string | null;
-  lastErrorAt?: number | null;
-}> {
-  return apiRequest('/api/session/appstate', {
+export function saveSessionAppState(
+  payload: SaveAppStatePayload
+): Promise<SessionAuthResponse> {
+  const body = typeof payload === 'string' ? { appStateJson: payload } : payload;
+  return apiRequest<SessionAuthResponse>('/api/session/appstate', {
     method: 'POST',
-    body: JSON.stringify({ appStateJson })
+    body: JSON.stringify(body)
+  });
+}
+
+export function loginWithCredentials(
+  email: string,
+  password: string
+): Promise<SessionAuthResponse> {
+  return apiRequest<SessionAuthResponse>('/api/session/credentials', {
+    method: 'POST',
+    body: JSON.stringify({ email, password })
   });
 }
 

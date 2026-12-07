@@ -1,0 +1,363 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  loginWithCredentials,
+  saveSessionAppState,
+  type OverviewData,
+  type SaveAppStatePayload,
+  type SessionAuthResponse
+} from '../../src/ui/api';
+import { OverviewView } from '../../src/ui/views/OverviewView';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const baseOverview: OverviewData = {
+  status: 'STOPPED',
+  botName: null,
+  botSenderKey: null,
+  listeningEnabled: true,
+  hasAdminPassword: false,
+  hasAppState: false,
+  lastError: null,
+  lastErrorAt: null,
+  storageMode: 'local',
+  dbCounts: { cachedMessages: 0, unsendLogs: 0, eventDeliveries: 0 },
+  monitoredGroupsCount: 0,
+  totalGroupsCount: 0,
+  activeTabsCount: 0,
+  tabStatuses: {},
+  memoryRssBytes: 50 * 1024 * 1024,
+  memoryRssMb: 50,
+  cache: { totalBytes: 0, messageCount: 0, maxCacheSizeMb: 500, cacheTtlHours: 24 }
+};
+
+function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  setter?.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+async function selectFile(input: HTMLInputElement, file: File): Promise<void> {
+  await act(async () => {
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+}
+
+describe('Session auth API helpers & OverviewView 3-tab auth modal', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('serializes string and quickCookies in saveSessionAppState and posts credentials in loginWithCredentials', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          status: 'MONITORING',
+          botName: 'Bot',
+          botSenderKey: '10001',
+          hasAppState: true
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await saveSessionAppState('Cookie: c_user=10001; xs=abc');
+    const call0 = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(call0[0]).toBe('/api/session/appstate');
+    expect(JSON.parse(String(call0[1].body))).toEqual({
+      appStateJson: 'Cookie: c_user=10001; xs=abc'
+    });
+
+    await saveSessionAppState({ quickCookies: { cUser: '10001', xs: 'abc==' } });
+    const call1 = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(call1[0]).toBe('/api/session/appstate');
+    expect(JSON.parse(String(call1[1].body))).toEqual({
+      quickCookies: { cUser: '10001', xs: 'abc==' }
+    });
+
+    await loginWithCredentials('bot@example.com', '  pass 123  ');
+    const call2 = fetchMock.mock.calls[2] as unknown as [string, RequestInit];
+    expect(call2[0]).toBe('/api/session/credentials');
+    expect(JSON.parse(String(call2[1].body))).toEqual({
+      email: 'bot@example.com',
+      password: '  pass 123  '
+    });
+  });
+
+  it('opens with 3 tabs defaulting to Quick c_user & xs and submits only non-empty optional fields', async () => {
+    const onSaveAppState = vi.fn<(payload: SaveAppStatePayload) => Promise<SessionAuthResponse>>(
+      async () => ({
+        ok: true,
+        status: 'MONITORING',
+        botName: 'Quick Bot',
+        botSenderKey: '1000999',
+        hasAppState: true
+      })
+    );
+
+    await act(async () => {
+      root.render(
+        React.createElement(OverviewView, {
+          overview: baseOverview,
+          appStateModalOpen: true,
+          onSaveAppState,
+          onLoginWithCredentials: vi.fn(),
+          onClearAppState: async () => {},
+          onStartHeadless: async () => ({ ok: true, status: 'MONITORING' as const }),
+          onTogglePause: async () => {},
+          onClearCache: async () => ({ deletedMessages: 0, freedBytes: 0 }),
+          onNavigateGroups: () => {}
+        })
+      );
+    });
+
+    expect(container.textContent).toContain('Kết nối tài khoản phụ Facebook');
+
+    const tablist = container.querySelector('[role="tablist"]');
+    expect(tablist).not.toBeNull();
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs).toHaveLength(3);
+    expect(tabs[0]!.textContent).toContain('Nhập nhanh (c_user & xs)');
+    expect(tabs[0]!.getAttribute('aria-selected')).toBe('true');
+    expect(tabs[1]!.textContent).toContain('Dán Cookie / Tải tệp');
+    expect(tabs[2]!.textContent).toContain('Tài khoản & Mật khẩu');
+    expect(container.textContent).toContain('F12');
+
+    // Submit with only required fields (optional datr whitespace-only, sb empty)
+    const cUserInput = container.querySelector<HTMLInputElement>('#quick-c-user-input')!;
+    const xsInput = container.querySelector<HTMLInputElement>('#quick-xs-input')!;
+    const datrInput = container.querySelector<HTMLInputElement>('#quick-datr-input')!;
+    const sbInput = container.querySelector<HTMLInputElement>('#quick-sb-input')!;
+    expect(cUserInput).not.toBeNull();
+    expect(xsInput).not.toBeNull();
+    expect(datrInput).not.toBeNull();
+    expect(sbInput).not.toBeNull();
+
+    await act(async () => {
+      setNativeValue(cUserInput, ' 1000999 ');
+      setNativeValue(xsInput, ' xs_tok== ');
+      setNativeValue(datrInput, '   ');
+      setNativeValue(sbInput, '');
+    });
+    await act(async () => {
+      container
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSaveAppState).toHaveBeenNthCalledWith(1, {
+      quickCookies: { cUser: '1000999', xs: 'xs_tok==' }
+    });
+
+    // Submit with optional datr & sb populated
+    await act(async () => {
+      setNativeValue(cUserInput, '1000999');
+      setNativeValue(xsInput, 'xs_tok==');
+      setNativeValue(datrInput, ' datr_opt ');
+      setNativeValue(sbInput, ' sb_opt ');
+    });
+    await act(async () => {
+      container
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSaveAppState).toHaveBeenNthCalledWith(2, {
+      quickCookies: {
+        cUser: '1000999',
+        xs: 'xs_tok==',
+        datr: 'datr_opt',
+        sb: 'sb_opt'
+      }
+    });
+  });
+
+  it('rejects > 256 KB cookie files on Tab 2 without populating or submitting, and loads/submits valid .txt files (Review Focus #5)', async () => {
+    const onSaveAppState = vi.fn<(payload: SaveAppStatePayload) => Promise<SessionAuthResponse>>(
+      async () => ({
+        ok: true,
+        status: 'MONITORING',
+        botName: 'File Bot',
+        botSenderKey: '1000777',
+        hasAppState: true
+      })
+    );
+
+    await act(async () => {
+      root.render(
+        React.createElement(OverviewView, {
+          overview: baseOverview,
+          appStateModalOpen: true,
+          onSaveAppState,
+          onLoginWithCredentials: vi.fn(),
+          onClearAppState: async () => {},
+          onStartHeadless: async () => ({ ok: true, status: 'MONITORING' as const }),
+          onTogglePause: async () => {},
+          onClearCache: async () => ({ deletedMessages: 0, freedBytes: 0 }),
+          onNavigateGroups: () => {}
+        })
+      );
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    await act(async () => {
+      tabs[1]!.click();
+    });
+
+    const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const textarea = container.querySelector<HTMLTextAreaElement>('#appstate-json-input')!;
+    expect(fileInput).not.toBeNull();
+    expect(textarea).not.toBeNull();
+
+    // Oversized file (262,145 bytes > 256 KB) -> Vietnamese 256 KB alert, textarea stays empty, not submitted
+    const bigFile = new File([new Uint8Array(256 * 1024 + 1)], 'huge.txt', {
+      type: 'text/plain'
+    });
+    await selectFile(fileInput, bigFile);
+    expect(container.querySelector('[role="alert"]')?.textContent).toMatch(/256\s*KB/i);
+    expect(textarea.value).toBe('');
+    expect(onSaveAppState).not.toHaveBeenCalled();
+
+    // Valid .txt file -> populates #appstate-json-input and submits to onSaveAppState
+    const rawCookieContent = 'Cookie: c_user=1000777; xs=44%3Afrom_file==';
+    const validFile = new File([rawCookieContent], 'cookies.txt', { type: 'text/plain' });
+    await selectFile(fileInput, validFile);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(textarea.value).toBe(rawCookieContent);
+
+    await act(async () => {
+      container
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSaveAppState).toHaveBeenCalledWith(rawCookieContent);
+    expect(textarea.value).toBe('');
+  });
+
+  it('shows 2FA/Render warning on Tab 3, preserves password spaces, keeps modal open on 400 error, and clears password on close and success (Review Focus #5)', async () => {
+    const onAppStateModalOpenChange = vi.fn<(open: boolean) => void>();
+    const onLoginWithCredentials = vi.fn<
+      (email: string, password: string) => Promise<SessionAuthResponse>
+    >();
+
+    await act(async () => {
+      root.render(
+        React.createElement(OverviewView, {
+          overview: baseOverview,
+          appStateModalOpen: true,
+          onAppStateModalOpenChange,
+          onSaveAppState: vi.fn(),
+          onLoginWithCredentials,
+          onClearAppState: async () => {},
+          onStartHeadless: async () => ({ ok: true, status: 'MONITORING' as const }),
+          onTogglePause: async () => {},
+          onClearCache: async () => ({ deletedMessages: 0, freedBytes: 0 }),
+          onNavigateGroups: () => {}
+        })
+      );
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    await act(async () => {
+      tabs[2]!.click();
+    });
+
+    expect(container.textContent).toMatch(/2FA/i);
+    expect(container.textContent).toMatch(/checkpoint/i);
+    expect(container.textContent).toMatch(/Render/i);
+
+    const emailInput = container.querySelector<HTMLInputElement>('#fb-cred-email-input')!;
+    const pwInput = container.querySelector<HTMLInputElement>('#fb-cred-password-input')!;
+    expect(emailInput).not.toBeNull();
+    expect(pwInput).not.toBeNull();
+    expect(pwInput.type).toBe('password');
+    expect(pwInput.autocomplete).toBe('off');
+
+    // HTTP 400 error keeps modal open, displays error in [role="alert"], preserves password spaces
+    onLoginWithCredentials.mockRejectedValueOnce(new Error('Sai mật khẩu hoặc bật 2FA'));
+    await act(async () => {
+      setNativeValue(emailInput, '  clone@example.com  ');
+      setNativeValue(pwInput, '  spaced secret  ');
+    });
+    await act(async () => {
+      container
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onLoginWithCredentials).toHaveBeenCalledWith('clone@example.com', '  spaced secret  ');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Sai mật khẩu hoặc bật 2FA'
+    );
+    expect(onAppStateModalOpenChange).not.toHaveBeenCalledWith(false);
+
+    // Closing via Hủy clears password and error
+    const cancelBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Hủy'
+    )!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    expect(onAppStateModalOpenChange).toHaveBeenCalledWith(false);
+    expect(pwInput.value).toBe('');
+    expect(emailInput.value).toBe('');
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    // Closing via × button clears password too
+    onAppStateModalOpenChange.mockClear();
+    await act(async () => {
+      setNativeValue(emailInput, 'clone@example.com');
+      setNativeValue(pwInput, '  close via x  ');
+    });
+    const closeXBtn = container.querySelector<HTMLButtonElement>('button[aria-label*="Đóng"]')!;
+    await act(async () => {
+      closeXBtn.click();
+    });
+    expect(onAppStateModalOpenChange).toHaveBeenCalledWith(false);
+    expect(pwInput.value).toBe('');
+
+    // Successful login clears password and requests modal close
+    onAppStateModalOpenChange.mockClear();
+    onLoginWithCredentials.mockResolvedValueOnce({
+      ok: true,
+      status: 'MONITORING',
+      botName: 'Cred Bot',
+      botSenderKey: '1000888',
+      hasAppState: true
+    });
+    await act(async () => {
+      setNativeValue(emailInput, '  clone@example.com  ');
+      setNativeValue(pwInput, '  spaced secret  ');
+    });
+    await act(async () => {
+      container
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onLoginWithCredentials).toHaveBeenLastCalledWith(
+      'clone@example.com',
+      '  spaced secret  '
+    );
+    expect(pwInput.value).toBe('');
+    expect(emailInput.value).toBe('');
+    expect(onAppStateModalOpenChange).toHaveBeenCalledWith(false);
+  });
+});

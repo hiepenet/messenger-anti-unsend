@@ -1,20 +1,13 @@
-import React, { useState } from 'react';
-import type { OverviewData } from '../api';
+import React, { useRef, useState } from 'react';
+import type { OverviewData, SaveAppStatePayload, SessionAuthResponse } from '../api';
 import type { RuntimeStatus } from '../../shared/types';
 
 interface OverviewViewProps {
   overview: OverviewData | null;
   appStateModalOpen?: boolean;
   onAppStateModalOpenChange?: (open: boolean) => void;
-  onSaveAppState: (appStateJson: string) => Promise<{
-    ok: boolean;
-    status: RuntimeStatus;
-    botName: string | null;
-    botSenderKey: string | null;
-    hasAppState: boolean;
-    lastError?: string | null;
-    lastErrorAt?: number | null;
-  }>;
+  onSaveAppState: (payload: SaveAppStatePayload) => Promise<SessionAuthResponse>;
+  onLoginWithCredentials?: (email: string, password: string) => Promise<SessionAuthResponse>;
   onClearAppState: () => Promise<void>;
   onStartHeadless: () => Promise<{
     ok: boolean;
@@ -30,6 +23,27 @@ interface OverviewViewProps {
 const MAX_CACHED_MESSAGES_CAP = 3000;
 const MAX_UNSEND_LOGS_CAP = 1000;
 const MAX_EVENT_DELIVERIES_CAP = 2000;
+const MAX_COOKIE_FILE_BYTES = 256 * 1024;
+
+type AuthModalTab = 'quick' | 'paste' | 'credentials';
+
+const AUTH_MODAL_TABS: ReadonlyArray<{ id: AuthModalTab; label: string }> = [
+  { id: 'quick', label: 'Nhập nhanh (c_user & xs)' },
+  { id: 'paste', label: 'Dán Cookie / Tải tệp' },
+  { id: 'credentials', label: 'Tài khoản & Mật khẩu' }
+];
+
+async function readFileAsText(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return file.text();
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Không thể đọc nội dung tệp Cookie.'));
+    reader.readAsText(file);
+  });
+}
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 MB';
@@ -93,7 +107,7 @@ function getStatusMeta(status: RuntimeStatus): {
       return {
         label: 'Chưa kết nối MQTT',
         description:
-          'Bấm "Nhập / Đổi Cookie (AppState)" để dán cookie tài khoản phụ, hoặc bấm "Kết nối lại MQTT" nếu đã lưu sẵn Cookie.',
+          'Bấm "Kết nối tài khoản Facebook" để nhập nhanh c_user & xs, dán/tải tệp Cookie hoặc đăng nhập trực tiếp, hoặc bấm "Kết nối lại MQTT" nếu đã lưu sẵn Cookie.',
         badgeClass: 'bg-slate-100 text-slate-700 ring-1 ring-slate-500/20'
       };
   }
@@ -104,6 +118,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   appStateModalOpen: controlledModalOpen,
   onAppStateModalOpenChange,
   onSaveAppState,
+  onLoginWithCredentials,
   onClearAppState,
   onStartHeadless,
   onTogglePause,
@@ -115,21 +130,91 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     null
   );
   const [internalModalOpen, setInternalModalOpen] = useState(false);
+  const [authModalTab, setAuthModalTab] = useState<AuthModalTab>('quick');
+  const [quickCUser, setQuickCUser] = useState('');
+  const [quickXs, setQuickXs] = useState('');
+  const [quickDatr, setQuickDatr] = useState('');
+  const [quickSb, setQuickSb] = useState('');
   const [appStateInput, setAppStateInput] = useState('');
+  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [credEmail, setCredEmail] = useState('');
+  const [credPassword, setCredPassword] = useState('');
   const [appStateError, setAppStateError] = useState<string | null>(null);
   const [savingAppState, setSavingAppState] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isModalControlled = controlledModalOpen !== undefined;
   const appStateModalOpen = isModalControlled ? controlledModalOpen : internalModalOpen;
-  const setAppStateModalOpen = (open: boolean) => {
+
+  const resetAuthModalFields = () => {
+    setQuickCUser('');
+    setQuickXs('');
+    setQuickDatr('');
+    setQuickSb('');
+    setAppStateInput('');
+    setUploadedFileName(null);
+    setCredEmail('');
+    setCredPassword('');
     setAppStateError(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const setAppStateModalOpen = (open: boolean) => {
     if (!open) {
-      setAppStateInput('');
+      resetAuthModalFields();
+    } else {
+      setAppStateError(null);
+      setAuthModalTab('quick');
     }
     if (!isModalControlled) {
       setInternalModalOpen(open);
     }
     onAppStateModalOpenChange?.(open);
+  };
+
+  const handleSelectAuthTab = (tab: AuthModalTab) => {
+    if (savingAppState) return;
+    setAuthModalTab(tab);
+    setAppStateError(null);
+  };
+
+  const handleCookieFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setAppStateError(null);
+    if (file.size > MAX_COOKIE_FILE_BYTES) {
+      setUploadedFileName(null);
+      setAppStateError(
+        'Tệp Cookie vượt quá giới hạn 256 KB. Vui lòng chọn đúng tệp .json hoặc .txt xuất từ trình duyệt.'
+      );
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      return;
+    }
+
+    try {
+      const content = await readFileAsText(file);
+      if (!content.trim()) {
+        setUploadedFileName(null);
+        setAppStateError('Tệp Cookie trống. Vui lòng kiểm tra lại nội dung tệp.');
+        return;
+      }
+      setAppStateInput(content);
+      setUploadedFileName(file.name);
+    } catch (err) {
+      setUploadedFileName(null);
+      setAppStateError(
+        err instanceof Error ? err.message : 'Không thể đọc nội dung tệp Cookie đã chọn.'
+      );
+    } finally {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
   };
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
@@ -147,11 +232,109 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     }
   };
 
-  const handleSaveAppStateSubmit = async (e: React.FormEvent) => {
+  const handleAuthModalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = appStateInput.trim();
-    if (!trimmed) {
-      setAppStateError('Vui lòng dán dữ liệu JSON hoặc Base64 Cookie (AppState).');
+
+    if (authModalTab === 'quick') {
+      const cUser = quickCUser.trim();
+      const xs = quickXs.trim();
+      if (!cUser || !xs) {
+        setAppStateError('Vui lòng nhập đầy đủ cả c_user (UID số) và xs.');
+        return;
+      }
+
+      const datr = quickDatr.trim();
+      const sb = quickSb.trim();
+      setSavingAppState(true);
+      setAppStateError(null);
+      setFeedback(null);
+      try {
+        const res = await onSaveAppState({
+          quickCookies: {
+            cUser,
+            xs,
+            ...(datr ? { datr } : {}),
+            ...(sb ? { sb } : {})
+          }
+        });
+        if (!res.ok) {
+          const detailSuffix = res.lastError ? ` (Chi tiết: ${res.lastError})` : '';
+          setAppStateError(
+            res.status === 'AUTH_REQUIRED'
+              ? `Facebook từ chối Cookie này hoặc tài khoản đang bị checkpoint. Hãy kiểm tra lại trên trình duyệt rồi lấy c_user & xs mới.${detailSuffix}`
+              : `Không thể kết nối Messenger MQTT bằng Cookie này.${detailSuffix}`
+          );
+          return;
+        }
+
+        resetAuthModalFields();
+        setAppStateModalOpen(false);
+        setFeedback({
+          type: 'success',
+          text: res.botName
+            ? `Đã lưu Cookie và kết nối MQTT thành công (${res.botName}).`
+            : 'Đã lưu Cookie (AppState) và kết nối Messenger MQTT thành công.'
+        });
+      } catch (err) {
+        setAppStateError(
+          err instanceof Error ? err.message : 'Không thể lưu Cookie (AppState) và kết nối MQTT'
+        );
+      } finally {
+        setSavingAppState(false);
+      }
+      return;
+    }
+
+    if (authModalTab === 'paste') {
+      const trimmed = appStateInput.trim();
+      if (!trimmed) {
+        setAppStateError(
+          'Vui lòng dán dữ liệu Cookie (JSON, Base64, Cookie header hoặc cookies.txt) hoặc tải tệp.'
+        );
+        return;
+      }
+
+      setSavingAppState(true);
+      setAppStateError(null);
+      setFeedback(null);
+      try {
+        const res = await onSaveAppState(trimmed);
+        if (!res.ok) {
+          const detailSuffix = res.lastError ? ` (Chi tiết: ${res.lastError})` : '';
+          setAppStateError(
+            res.status === 'AUTH_REQUIRED'
+              ? `Facebook từ chối Cookie này hoặc tài khoản đang bị checkpoint. Hãy kiểm tra lại trên trình duyệt rồi xuất Cookie mới.${detailSuffix}`
+              : `Không thể kết nối Messenger MQTT bằng Cookie này.${detailSuffix}`
+          );
+          return;
+        }
+
+        resetAuthModalFields();
+        setAppStateModalOpen(false);
+        setFeedback({
+          type: 'success',
+          text: res.botName
+            ? `Đã lưu Cookie và kết nối MQTT thành công (${res.botName}).`
+            : 'Đã lưu Cookie (AppState) và kết nối Messenger MQTT thành công.'
+        });
+      } catch (err) {
+        setAppStateError(
+          err instanceof Error ? err.message : 'Không thể lưu Cookie (AppState) và kết nối MQTT'
+        );
+      } finally {
+        setSavingAppState(false);
+      }
+      return;
+    }
+
+    // Tab 3: Facebook credentials (trim email only, NEVER trim password)
+    const email = credEmail.trim();
+    if (!email || credPassword.length === 0) {
+      setAppStateError('Vui lòng nhập đầy đủ Email/SĐT và mật khẩu Facebook.');
+      return;
+    }
+    if (!onLoginWithCredentials) {
+      setAppStateError('Máy chủ chưa bật tính năng đăng nhập bằng tài khoản/mật khẩu.');
       return;
     }
 
@@ -159,29 +342,25 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     setAppStateError(null);
     setFeedback(null);
     try {
-      const res = await onSaveAppState(trimmed);
+      const res = await onLoginWithCredentials(email, credPassword);
       if (!res.ok) {
         const detailSuffix = res.lastError ? ` (Chi tiết: ${res.lastError})` : '';
         setAppStateError(
-          res.status === 'AUTH_REQUIRED'
-            ? `Facebook từ chối Cookie này hoặc tài khoản đang bị checkpoint. Hãy kiểm tra lại trên trình duyệt rồi xuất Cookie mới.${detailSuffix}`
-            : `Không thể kết nối Messenger MQTT bằng Cookie này.${detailSuffix}`
+          `Đăng nhập Facebook không thành công. Hãy kiểm tra lại thông tin hoặc chuyển sang tab Cookie.${detailSuffix}`
         );
         return;
       }
 
-      setAppStateInput('');
+      resetAuthModalFields();
       setAppStateModalOpen(false);
       setFeedback({
         type: 'success',
         text: res.botName
-          ? `Đã lưu Cookie và kết nối MQTT thành công (${res.botName}).`
-          : 'Đã lưu Cookie (AppState) và kết nối Messenger MQTT thành công.'
+          ? `Đã đăng nhập Facebook và kết nối MQTT thành công (${res.botName}).`
+          : 'Đã đăng nhập Facebook và kết nối Messenger MQTT thành công.'
       });
     } catch (err) {
-      setAppStateError(
-        err instanceof Error ? err.message : 'Không thể lưu Cookie (AppState) và kết nối MQTT'
-      );
+      setAppStateError(err instanceof Error ? err.message : 'Đăng nhập Facebook thất bại');
     } finally {
       setSavingAppState(false);
     }
@@ -289,12 +468,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               type="button"
               disabled={busyAction !== null}
               onClick={() => {
-                setAppStateError(null);
                 setAppStateModalOpen(true);
               }}
               className="cursor-pointer rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              Nhập / Đổi Cookie (AppState)
+              Kết nối tài khoản Facebook
             </button>
 
             <button
@@ -572,7 +750,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </section>
 
-      {/* AppState Cookie Input Modal */}
+      {/* 3-Tab Facebook Authentication Modal */}
       {appStateModalOpen && (
         <div
           role="dialog"
@@ -580,74 +758,295 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           aria-labelledby="appstate-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
         >
-          <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 id="appstate-modal-title" className="text-lg font-semibold text-slate-900">
-                  Nhập / Đổi Cookie (AppState) Facebook
+                  Kết nối tài khoản phụ Facebook
                 </h3>
                 <p className="mt-1 text-xs text-slate-600">
-                  Hỗ trợ trực tiếp JSON từ <strong>Cookie-Editor</strong> (<code>name/value</code>),{' '}
-                  <strong>C3C FbState</strong> (<code>key/value</code>) hoặc chuỗi Base64.
+                  Chọn phương thức phù hợp nhất: nhập nhanh <code>c_user</code> &amp;{' '}
+                  <code>xs</code>, dán/tải tệp Cookie đa định dạng, hoặc đăng nhập bằng tài khoản
+                  &amp; mật khẩu.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setAppStateModalOpen(false)}
                 disabled={savingAppState}
-                aria-label="Đóng hộp thoại Cookie"
+                aria-label="Đóng hộp thoại kết nối Facebook"
                 className="cursor-pointer rounded-lg px-2 py-1 text-sm text-slate-500 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50"
               >
                 &times;
               </button>
             </div>
 
-            <ol className="space-y-1.5 rounded-xl border border-blue-200 bg-blue-50/70 p-4 text-xs leading-relaxed text-blue-950">
-              <li>
-                <strong>Bước 1:</strong> Đăng nhập tài khoản Facebook phụ trên trình duyệt (
-                <code>facebook.com</code> hoặc <code>messenger.com</code>).
-              </li>
-              <li>
-                <strong>Bước 2:</strong> Mở tiện ích <strong>Cookie-Editor</strong> (chọn{' '}
-                <em>Export &rarr; Export as JSON</em>) hoặc tiện ích <strong>C3C FbState</strong>{' '}
-                (chọn <em>Export AppState</em>) để sao chép toàn bộ cookie.
-              </li>
-              <li>
-                <strong>Bước 3:</strong> Dán dữ liệu vào ô bên dưới rồi bấm{' '}
-                <strong>&ldquo;Lưu &amp; Kết nối MQTT&rdquo;</strong>. Cookie sẽ được lưu kín trong
-                CSDL và không hiển thị lại ra giao diện.
-              </li>
-            </ol>
+            {/* 3-Tab Switcher */}
+            <div
+              role="tablist"
+              aria-label="Phương thức kết nối Facebook"
+              className="grid grid-cols-1 gap-1.5 rounded-xl border border-slate-200 bg-slate-100/80 p-1 sm:grid-cols-3"
+            >
+              {AUTH_MODAL_TABS.map((tab) => {
+                const isSelected = authModalTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    id={`auth-tab-${tab.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    aria-controls={`auth-panel-${tab.id}`}
+                    disabled={savingAppState}
+                    onClick={() => handleSelectAuthTab(tab.id)}
+                    className={`cursor-pointer rounded-lg px-3 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                      isSelected
+                        ? 'bg-white text-blue-700 shadow-xs ring-1 ring-slate-200/80'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
 
             {appStateError && (
               <div
                 role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-relaxed text-rose-700"
               >
                 {appStateError}
               </div>
             )}
 
-            <form onSubmit={handleSaveAppStateSubmit} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="appstate-json-input"
-                  className="mb-1.5 block text-xs font-medium text-slate-700"
-                >
-                  Dữ liệu Cookie (AppState JSON hoặc Base64)
-                </label>
-                <textarea
-                  id="appstate-json-input"
-                  rows={7}
-                  required
-                  value={appStateInput}
-                  onChange={(e) => setAppStateInput(e.target.value)}
-                  placeholder='[{"name":"c_user","value":"1000...","domain":".facebook.com","path":"/"},{"name":"xs","value":"...","domain":".facebook.com","path":"/"}]'
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                />
-              </div>
+            <form
+              onSubmit={handleAuthModalSubmit}
+              className="space-y-4"
+              role="tabpanel"
+              id={`auth-panel-${authModalTab}`}
+              aria-labelledby={`auth-tab-${authModalTab}`}
+            >
+              {authModalTab === 'quick' && (
+                <div className="space-y-4">
+                  <ol className="space-y-1.5 rounded-xl border border-blue-200 bg-blue-50/70 p-4 text-xs leading-relaxed text-blue-950">
+                    <li>
+                      <strong>Bước 1:</strong> Mở <code>https://www.facebook.com</code> đã đăng nhập
+                      tài khoản phụ, nhấn <strong>F12</strong> &rarr; <strong>Application</strong>{' '}
+                      &rarr; <strong>Cookies</strong> &rarr; <code>https://www.facebook.com</code>.
+                    </li>
+                    <li>
+                      <strong>Bước 2:</strong> Sao chép giá trị (cột <em>Value</em>) của 2 dòng{' '}
+                      <code>c_user</code> và <code>xs</code> dán vào bên dưới (có thể điền thêm{' '}
+                      <code>datr</code> và <code>sb</code> để phiên ổn định hơn).
+                    </li>
+                    <li>
+                      <strong>Bước 3:</strong> Bấm{' '}
+                      <strong>&ldquo;Lưu &amp; Kết nối MQTT&rdquo;</strong>. Cookie sẽ được lưu kín
+                      trong CSDL và không hiển thị lại ra giao diện.
+                    </li>
+                  </ol>
 
-              <div className="flex flex-wrap items-center justify-end gap-2.5">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="quick-c-user-input"
+                        className="mb-1 block text-xs font-medium text-slate-700"
+                      >
+                        c_user (UID số) <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        id="quick-c-user-input"
+                        type="text"
+                        required
+                        autoComplete="off"
+                        value={quickCUser}
+                        onChange={(e) => setQuickCUser(e.target.value)}
+                        placeholder="100012345678901"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="quick-xs-input"
+                        className="mb-1 block text-xs font-medium text-slate-700"
+                      >
+                        xs <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        id="quick-xs-input"
+                        type="text"
+                        required
+                        autoComplete="off"
+                        value={quickXs}
+                        onChange={(e) => setQuickXs(e.target.value)}
+                        placeholder="44%3A..."
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="quick-datr-input"
+                        className="mb-1 block text-xs font-medium text-slate-700"
+                      >
+                        datr <span className="font-normal text-slate-400">(tùy chọn)</span>
+                      </label>
+                      <input
+                        id="quick-datr-input"
+                        type="text"
+                        autoComplete="off"
+                        value={quickDatr}
+                        onChange={(e) => setQuickDatr(e.target.value)}
+                        placeholder="Tùy chọn (tăng ổn định)"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="quick-sb-input"
+                        className="mb-1 block text-xs font-medium text-slate-700"
+                      >
+                        sb <span className="font-normal text-slate-400">(tùy chọn)</span>
+                      </label>
+                      <input
+                        id="quick-sb-input"
+                        type="text"
+                        autoComplete="off"
+                        value={quickSb}
+                        onChange={(e) => setQuickSb(e.target.value)}
+                        placeholder="Tùy chọn (tăng ổn định)"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {authModalTab === 'paste' && (
+                <div className="space-y-3.5">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs text-slate-700 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-slate-800">
+                          Tải nhanh từ tệp Cookie (.json hoặc .txt)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500">
+                          Hỗ trợ tệp xuất từ Cookie-Editor, C3C FbState, Netscape{' '}
+                          <code>cookies.txt</code> hoặc chuỗi <code>Cookie:</code> (tối đa 256 KB).
+                        </p>
+                      </div>
+                      <label
+                        htmlFor="cookie-file-upload"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100"
+                      >
+                        Chọn tệp (.json / .txt)
+                      </label>
+                      <input
+                        ref={fileInputRef}
+                        id="cookie-file-upload"
+                        type="file"
+                        accept=".json,.txt"
+                        disabled={savingAppState}
+                        onChange={(e) => {
+                          void handleCookieFileChange(e);
+                        }}
+                        className="sr-only"
+                      />
+                    </div>
+                    {uploadedFileName && (
+                      <p className="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-600/15">
+                        Đã nạp tệp: <code>{uploadedFileName}</code>
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="appstate-json-input"
+                      className="mb-1.5 block text-xs font-medium text-slate-700"
+                    >
+                      Dữ liệu Cookie đa định dạng (Cookie-Editor JSON, C3C FbState, Base64, chuỗi{' '}
+                      <code>c_user=...; xs=...</code> hoặc Netscape <code>cookies.txt</code>)
+                    </label>
+                    <textarea
+                      id="appstate-json-input"
+                      rows={6}
+                      required
+                      value={appStateInput}
+                      onChange={(e) => setAppStateInput(e.target.value)}
+                      placeholder={'Cookie: c_user=1000...; xs=44%3A...; datr=...\nhoặc [{"name":"c_user","value":"1000..."}, ...]'}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {authModalTab === 'credentials' && (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-950 space-y-1">
+                    <p className="font-semibold text-amber-900">
+                      Lưu ý quan trọng về bảo mật &amp; 2FA / checkpoint
+                    </p>
+                    <p>
+                      Đăng nhập trực tiếp từ IP máy chủ (như Render) dễ bị Facebook chặn{' '}
+                      <strong>checkpoint</strong> hoặc từ chối nếu tài khoản đang bật{' '}
+                      <strong>2FA</strong>. Nếu tài khoản bật 2FA hoặc đăng nhập bị lỗi, vui lòng
+                      chuyển sang tab <strong>Nhập nhanh (c_user &amp; xs)</strong> hoặc{' '}
+                      <strong>Dán Cookie / Tải tệp</strong>.
+                    </p>
+                    <p className="text-amber-800">
+                      Hệ thống chỉ lấy và lưu <strong>Cookie phiên</strong> sau khi đăng nhập thành
+                      công — <strong>không bao giờ lưu mật khẩu</strong> vào cơ sở dữ liệu hay nhật
+                      ký.
+                    </p>
+                  </div>
+
+                  <div className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="fb-cred-email-input"
+                        className="mb-1 block text-xs font-medium text-slate-700"
+                      >
+                        Email hoặc SĐT Facebook <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        id="fb-cred-email-input"
+                        type="text"
+                        required
+                        autoComplete="off"
+                        value={credEmail}
+                        onChange={(e) => setCredEmail(e.target.value)}
+                        placeholder="email@example.com hoặc số điện thoại"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="fb-cred-password-input"
+                        className="mb-1 block text-xs font-medium text-slate-700"
+                      >
+                        Mật khẩu <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        id="fb-cred-password-input"
+                        type="password"
+                        required
+                        autoComplete="off"
+                        value={credPassword}
+                        onChange={(e) => setCredPassword(e.target.value)}
+                        placeholder="Nhập mật khẩu tài khoản phụ..."
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
                 <button
                   type="button"
                   disabled={savingAppState}
@@ -658,10 +1057,23 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={savingAppState || !appStateInput.trim()}
+                  disabled={
+                    savingAppState ||
+                    (authModalTab === 'quick'
+                      ? !quickCUser.trim() || !quickXs.trim()
+                      : authModalTab === 'paste'
+                        ? !appStateInput.trim()
+                        : !credEmail.trim() || credPassword.length === 0)
+                  }
                   className="cursor-pointer rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {savingAppState ? 'Đang lưu & Kết nối MQTT...' : 'Lưu & Kết nối MQTT'}
+                  {savingAppState
+                    ? authModalTab === 'credentials'
+                      ? 'Đang đăng nhập Facebook...'
+                      : 'Đang lưu & Kết nối MQTT...'
+                    : authModalTab === 'credentials'
+                      ? 'Đăng nhập & Kết nối MQTT'
+                      : 'Lưu & Kết nối MQTT'}
                 </button>
               </div>
             </form>
