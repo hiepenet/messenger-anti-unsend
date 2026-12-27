@@ -12,6 +12,7 @@ import type {
 import {
   addIgnoreRule,
   addManualGroup,
+  cancelBrowserLogin,
   clearMediaCache,
   clearSessionAppState,
   clearUnmonitoredGroups,
@@ -32,6 +33,7 @@ import {
   scanMessengerGroups,
   sendEventNow,
   setGroupMonitored,
+  startBrowserLogin,
   startHeadlessSession,
   toggleEvent,
   togglePauseSession,
@@ -221,6 +223,17 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleStartBrowserLogin = useCallback(async (options?: { freshLogin?: boolean }) => {
+    const res = await startBrowserLogin(options);
+    await loadAllData();
+    return res;
+  }, [loadAllData]);
+
+  const handleCancelBrowserLogin = useCallback(async () => {
+    await cancelBrowserLogin();
+    await loadAllData();
+  }, [loadAllData]);
+
   const currentStatus: RuntimeStatus = overview?.status ?? 'STOPPED';
   const monitoredCount = groups.filter((g) => g.isMonitored).length;
   const upcomingEventsCount = events.filter((e) => e.enabled && e.nextRunAt !== null).length;
@@ -351,6 +364,8 @@ export const App: React.FC = () => {
               await loadAllData();
               return res;
             }}
+            onStartBrowserLogin={handleStartBrowserLogin}
+            onCancelBrowserLogin={handleCancelBrowserLogin}
             onClearAppState={async () => {
               await clearSessionAppState();
               await loadAllData();

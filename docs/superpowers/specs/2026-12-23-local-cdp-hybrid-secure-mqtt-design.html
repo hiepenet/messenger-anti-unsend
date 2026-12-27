@@ -1,0 +1,951 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Thiết kế Hybrid Cục bộ: Chrome/Edge CDP + MQTT An toàn</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      --doc-bg: var(--background, #f8fafc);
+      --doc-surface: var(--card, #ffffff);
+      --doc-subtle: var(--sidebar, #f1f5f9);
+      --doc-border: var(--border, #e2e8f0);
+      --doc-card-border: var(--card-border, #e2e8f0);
+      --doc-text: var(--foreground, #0f172a);
+      --doc-muted: var(--muted-foreground, #475569);
+      --doc-accent: var(--primary, #2563eb);
+      --doc-accent-fg: var(--primary-foreground, #ffffff);
+      --doc-link: var(--link, #2563eb);
+      --doc-success: var(--success, #16a34a);
+      --doc-warning: var(--warning, #d97706);
+      --doc-error: var(--error, #dc2626);
+      --doc-code-bg: var(--content, #f1f5f9);
+      --doc-code-fg: var(--code-foreground, #0f172a);
+      --doc-radius: 10px;
+      --doc-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --doc-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+      margin: 0;
+      padding: 0;
+      background: var(--doc-bg);
+      color: var(--doc-text);
+      font-family: var(--doc-font);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      body {
+        --doc-bg: var(--background, #0b1120);
+        --doc-surface: var(--card, #111827);
+        --doc-subtle: var(--sidebar, #1e293b);
+        --doc-border: var(--border, #334155);
+        --doc-card-border: var(--card-border, #334155);
+        --doc-text: var(--foreground, #f1f5f9);
+        --doc-muted: var(--muted-foreground, #94a3b8);
+        --doc-accent: var(--primary, #60a5fa);
+        --doc-accent-fg: var(--primary-foreground, #0b1120);
+        --doc-link: var(--link, #60a5fa);
+        --doc-success: var(--success, #4ade80);
+        --doc-warning: var(--warning, #fbbf24);
+        --doc-error: var(--error, #f87171);
+        --doc-code-bg: var(--content, #1e293b);
+        --doc-code-fg: var(--code-foreground, #e2e8f0);
+      }
+    }
+
+    a { color: var(--doc-link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .shell {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 24px;
+    }
+
+    @media (min-width: 1024px) {
+      .shell {
+        grid-template-columns: 240px minmax(0, 1fr);
+        padding: 32px 28px 72px;
+        gap: 32px;
+        align-items: start;
+      }
+    }
+
+    .toc-desktop { display: none; }
+
+    @media (min-width: 1024px) {
+      .toc-desktop {
+        display: block;
+        position: sticky;
+        top: 24px;
+        background: var(--doc-surface);
+        border: 1px solid var(--doc-card-border);
+        border-radius: var(--doc-radius);
+        padding: 16px;
+        max-height: calc(100vh - 48px);
+        overflow-y: auto;
+      }
+      .toc-mobile { display: none; }
+    }
+
+    .toc-mobile {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 12px 16px;
+    }
+
+    .toc-mobile summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--doc-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .toc-title {
+      margin: 0 0 10px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--doc-muted);
+    }
+
+    .toc-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .toc-list a {
+      display: block;
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--doc-muted);
+      line-height: 1.4;
+    }
+
+    .toc-list a:hover {
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+      text-decoration: none;
+    }
+
+    .content { min-width: 0; display: flex; flex-direction: column; gap: 24px; }
+
+    .doc-header {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 24px;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+    }
+
+    .badge--accent {
+      background: color-mix(in srgb, var(--doc-accent) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-accent) 35%, transparent);
+      color: var(--doc-accent);
+    }
+
+    .badge--success {
+      background: color-mix(in srgb, var(--doc-success) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-success) 35%, transparent);
+      color: var(--doc-success);
+    }
+
+    .badge--warn {
+      background: color-mix(in srgb, var(--doc-warning) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-warning) 35%, transparent);
+      color: var(--doc-warning);
+    }
+
+    h1 {
+      margin: 0 0 10px;
+      font-size: 25px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--doc-muted);
+      font-size: 15px;
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--doc-border);
+    }
+
+    .meta-item dt {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      margin-bottom: 2px;
+    }
+
+    .meta-item dd { margin: 0; font-size: 14px; font-weight: 500; }
+
+    .section {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 22px 24px;
+      scroll-margin-top: 20px;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 19px;
+      line-height: 1.3;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--doc-border);
+    }
+
+    h3 {
+      margin: 18px 0 8px;
+      font-size: 16px;
+      line-height: 1.35;
+    }
+
+    p { margin: 0 0 12px; }
+    p:last-child { margin-bottom: 0; }
+    ul, ol { margin: 0 0 12px; padding-left: 22px; }
+    li { margin-bottom: 6px; }
+    li:last-child { margin-bottom: 0; }
+
+    .callout {
+      border-left: 4px solid var(--doc-accent);
+      background: color-mix(in srgb, var(--doc-accent) 8%, var(--doc-surface));
+      border-radius: 0 8px 8px 0;
+      padding: 12px 16px;
+      margin: 14px 0;
+      font-size: 14px;
+    }
+
+    .callout--tip {
+      border-left-color: var(--doc-success);
+      background: color-mix(in srgb, var(--doc-success) 8%, var(--doc-surface));
+    }
+
+    .callout--warn {
+      border-left-color: var(--doc-warning);
+      background: color-mix(in srgb, var(--doc-warning) 10%, var(--doc-surface));
+    }
+
+    .callout--danger {
+      border-left-color: var(--doc-error);
+      background: color-mix(in srgb, var(--doc-error) 10%, var(--doc-surface));
+    }
+
+    .callout-title {
+      font-weight: 700;
+      margin-bottom: 4px;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin: 14px 0;
+    }
+
+    .mini-card {
+      background: var(--doc-subtle);
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+
+    .mini-card--picked {
+      border-color: var(--doc-accent);
+      background: color-mix(in srgb, var(--doc-accent) 6%, var(--doc-surface));
+    }
+
+    .mini-card h3 { margin: 0 0 8px; font-size: 15px; }
+
+    .table-wrap { overflow-x: auto; margin: 14px 0; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--doc-border);
+      vertical-align: top;
+    }
+
+    th {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      background: var(--doc-subtle);
+    }
+
+    code {
+      font-family: var(--doc-mono);
+      font-size: 0.88em;
+      background: var(--doc-code-bg);
+      color: var(--doc-code-fg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      word-break: break-word;
+    }
+
+    .code-block {
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      overflow: hidden;
+      margin: 12px 0;
+      background: var(--doc-code-bg);
+    }
+
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      font-family: var(--doc-mono);
+      font-size: 12px;
+      color: var(--doc-muted);
+    }
+
+    .copy-btn {
+      background: transparent;
+      border: 1px solid var(--doc-border);
+      color: var(--doc-text);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      font-family: var(--doc-font);
+    }
+
+    .copy-btn:hover { background: var(--doc-surface); }
+
+    pre {
+      margin: 0;
+      padding: 12px 14px;
+      overflow-x: auto;
+      font-family: var(--doc-mono);
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--doc-code-fg);
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      font-size: inherit;
+      word-break: normal;
+    }
+
+    .diagram-box {
+      overflow-x: auto;
+      padding: 16px;
+      margin: 14px 0;
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      background: var(--doc-subtle);
+      text-align: center;
+    }
+
+    .diagram-box svg { max-width: 100%; height: auto; }
+
+    .module-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 20px 0 8px;
+    }
+
+    .module-head h3 { margin: 0; }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--doc-mono);
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+    }
+
+    .pill--create {
+      border-color: color-mix(in srgb, var(--doc-success) 45%, transparent);
+      color: var(--doc-success);
+    }
+
+    .pill--modify {
+      border-color: color-mix(in srgb, var(--doc-warning) 45%, transparent);
+      color: var(--doc-warning);
+    }
+
+    @media print {
+      body { background: #ffffff; color: #000000; font-size: 12pt; }
+      .shell { display: block; padding: 0; max-width: none; }
+      .toc-desktop, .toc-mobile, .copy-btn { display: none !important; }
+      .doc-header, .section { border: 1px solid #cbd5e1; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="toc-desktop" aria-label="Mục lục">
+      <div class="toc-title">Mục lục</div>
+      <ul class="toc-list">
+        <li><a href="#intent">1. Mục tiêu &amp; Lý do</a></li>
+        <li><a href="#goals">2. Phạm vi &amp; Điều kiện thất bại</a></li>
+        <li><a href="#approaches">3. Các phương án đã cân nhắc</a></li>
+        <li><a href="#architecture">4. Kiến trúc &amp; Luồng dữ liệu</a></li>
+        <li><a href="#detailed-design">5. Thiết kế chi tiết module</a></li>
+        <li><a href="#errors">6. Xử lý lỗi &amp; Edge cases</a></li>
+        <li><a href="#decisions">7. Quyết định &amp; Rủi ro còn lại</a></li>
+        <li><a href="#testing">8. Chiến lược kiểm thử</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <details class="toc-mobile">
+        <summary>Mục lục</summary>
+        <ul class="toc-list">
+          <li><a href="#intent">1. Mục tiêu &amp; Lý do</a></li>
+          <li><a href="#goals">2. Phạm vi &amp; Điều kiện thất bại</a></li>
+          <li><a href="#approaches">3. Các phương án đã cân nhắc</a></li>
+          <li><a href="#architecture">4. Kiến trúc &amp; Luồng dữ liệu</a></li>
+          <li><a href="#detailed-design">5. Thiết kế chi tiết module</a></li>
+          <li><a href="#errors">6. Xử lý lỗi &amp; Edge cases</a></li>
+          <li><a href="#decisions">7. Quyết định &amp; Rủi ro còn lại</a></li>
+          <li><a href="#testing">8. Chiến lược kiểm thử</a></li>
+        </ul>
+      </details>
+
+      <header class="doc-header">
+        <div class="meta-row">
+          <span class="badge badge--accent">Thiết kế kỹ thuật</span>
+          <span class="badge badge--warn">Chờ duyệt</span>
+          <span class="badge">2026-12-23</span>
+        </div>
+        <h1>Hybrid Cục bộ: Chrome/Edge CDP + MQTT An toàn</h1>
+        <p class="subtitle">
+          Giữ nguyên kết nối MQTT (<code>ws3-fca</code>) nhẹ RAM (~50 MB), chuyển toàn bộ phiên Facebook về IP dân cư cục bộ,
+          dùng Chrome/Edge thật qua CDP trực tiếp (<code>ws</code>) để đăng nhập/làm mới cookie rồi tự đóng,
+          đồng thời siết mã hoá secret và xác thực Dashboard/WebSocket.
+        </p>
+        <dl class="meta-grid">
+          <div class="meta-item"><dt>Dự án</dt><dd><code>d:\messenger-anti-unsend</code></dd></div>
+          <div class="meta-item"><dt>Stack hiện có</dt><dd>Node.js 22 ESM, TypeScript, Fastify 5, React 19, <code>ws</code>, <code>ws3-fca</code>, libSQL</dd></div>
+          <div class="meta-item"><dt>Dependency mới</dt><dd>Không có (0 package mới)</dd></div>
+          <div class="meta-item"><dt>Phụ thuộc trình duyệt</dt><dd>Microsoft Edge / Google Chrome cài sẵn trên máy</dd></div>
+        </dl>
+      </header>
+
+      <section id="intent" class="section">
+        <h2>1. Mục tiêu &amp; Lý do</h2>
+        <p>
+          Kiến trúc hiện tại kết nối <code>ws3-fca</code> trực tiếp từ IP datacenter (Render), cho phép gửi email/mật khẩu
+          qua <code>POST /api/session/credentials</code>, lưu cookie phiên (<code>__fbAppStateJson</code>) và mật khẩu quản trị
+          (<code>adminPassword</code>) dạng plaintext trong SQLite/Turso, lệch User-Agent giữa
+          <code>ws3-transport.ts</code> (<code>Chrome/131</code>) và <code>media-downloader.ts</code> (<code>Chrome/133</code>),
+          reconnect theo chu kỳ cố định không có jitter, và truyền mật khẩu quản trị thô qua query string <code>/ws?token=...</code>.
+        </p>
+        <p>
+          Người dùng đã chọn <strong>Mức 2 (Hybrid cục bộ)</strong> và <strong>Hướng 1 (Chrome/Edge có sẵn + CDP trực tiếp qua <code>ws</code>)</strong>
+          để đạt mức chống quét và bảo mật cao nhất mà vẫn giữ nguyên engine MQTT hiện tại, không cài thêm Playwright và không giữ trình duyệt mở nền tốn RAM.
+        </p>
+        <div class="callout callout--warn">
+          <div class="callout-title">Giới hạn cần nói thẳng</div>
+          Thư viện không chính thức <code>ws3-fca</code> không thể bảo đảm 0% rủi ro checkpoint/khoá tài khoản.
+          Luôn dùng <strong>tài khoản phụ riêng bật 2FA</strong> và không chạy chung một cookie <code>xs</code> song song trên nhiều thiết bị hoặc nhiều IP.
+        </div>
+      </section>
+
+      <section id="goals" class="section">
+        <h2>2. Phạm vi &amp; Điều kiện thất bại</h2>
+        <div class="card-grid">
+          <div class="mini-card">
+            <h3>Mục tiêu (Goals)</h3>
+            <ul>
+              <li>Mở Edge/Chrome thật với profile bền vững <code>data/browser-profile</code> để người dùng đăng nhập thủ công (hỗ trợ 2FA/checkpoint tự nhiên).</li>
+              <li>Trích xuất đủ cookie (gồm cả <code>HttpOnly</code> như <code>xs</code>, <code>datr</code>, <code>sb</code>, <code>fr</code>) cùng đúng <code>userAgent</code> và <code>sec-ch-ua</code> qua CDP, sau đó đóng trình duyệt ngay để giải phóng RAM.</li>
+              <li>Chạy MQTT (<code>ws3-fca</code>) và <code>MediaDownloader</code> trên cùng IP nhà với cùng bộ fingerprint vừa trích xuất.</li>
+              <li>Mã hoá <code>__fbAppStateJson</code> + fingerprint bằng <code>AES-256-GCM</code>; hash <code>adminPassword</code> bằng <code>crypto.scrypt</code>.</li>
+              <li>Tắt <code>POST /api/session/credentials</code> mặc định; đổi auth WebSocket sang session cookie <code>HttpOnly</code> + vé một lần (TTL 30 giây); thêm rate limit đăng nhập quản trị.</li>
+              <li>Thêm jitter ngẫu nhiên <code>±25%</code> và giới hạn số lần reconnect liên tiếp trong <code>SessionManager</code>.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h3>Ngoài phạm vi (Non-Goals)</h3>
+            <ul>
+              <li>Không viết lại engine anti-unsend/gửi tin bằng Playwright hay tự động đọc DOM Messenger.</li>
+              <li>Không hỗ trợ tự động vượt CAPTCHA hoặc giải 2FA.</li>
+              <li>Không hỗ trợ tin nhắn E2EE-only (<code>/e2ee/t/...</code>) vốn không đi qua MQTT thường.</li>
+              <li>Không gỡ bỏ khả năng chạy với Turso (chỉ chuyển mặc định sang local <code>data/app.db</code>; khi dùng Turso dữ liệu AppState vẫn được mã hoá trước khi rời máy).</li>
+              <li>Không tích hợp sẵn Tailscale/Cloudflare Tunnel daemon vào app (chỉ giữ bind <code>127.0.0.1</code> sạch để tunnel bên ngoài trỏ vào).</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Điều kiện thất bại (Anti-Goals)</h3>
+        <ul>
+          <li>Mở trình duyệt kèm cờ tự động hoá (<code>--enable-automation</code> hoặc để <code>navigator.webdriver === true</code>).</li>
+          <li>Lưu <code>__fbAppStateJson</code>, <code>browserProfile</code>, hoặc <code>adminPassword</code> dạng plaintext trong bảng <code>settings</code> mới.</li>
+          <li>Cho phép gọi <code>POST /api/session/browser-login</code> từ địa chỉ không phải loopback (<code>127.0.0.1</code> / <code>::1</code>).</li>
+          <li>Truyền mật khẩu quản trị thô qua URL query string (<code>/ws?token=...</code>) hoặc lưu trong <code>localStorage</code>.</li>
+          <li>Bỏ sót trình duyệt Chrome/Edge chạy ngầm sau khi lấy cookie xong hoặc khi người dùng bấm Huỷ.</li>
+          <li>Làm gãy session MQTT đang chạy ổn khi người dùng huỷ hoặc đóng cửa sổ đăng nhập trình duyệt giữa chừng.</li>
+        </ul>
+      </section>
+
+      <section id="approaches" class="section">
+        <h2>3. Các phương án đã cân nhắc</h2>
+        <div class="card-grid">
+          <div class="mini-card">
+            <h3>Mức 1: Giữ Render + siết MQTT</h3>
+            <p>Chỉ mã hoá cookie, bỏ credential login, đồng bộ UA và thêm jitter nhưng vẫn chạy trên IP datacenter.</p>
+            <ul>
+              <li><strong>Ưu điểm:</strong> Chi phí $0, không cần bật máy nhà.</li>
+              <li><strong>Nhược điểm:</strong> Vẫn dễ bị Facebook quét vì IP datacenter và lệch IP lúc đăng nhập vs lúc chạy MQTT.</li>
+            </ul>
+          </div>
+          <div class="mini-card mini-card--picked">
+            <h3>Mức 2 + Hướng 1 (Đã chọn)</h3>
+            <p>Chrome/Edge cài sẵn + CDP trực tiếp qua <code>ws</code> để đăng nhập/làm mới cookie rồi tự đóng; MQTT chạy ngay tại máy nhà.</p>
+            <ul>
+              <li><strong>Ưu điểm:</strong> 0 dependency mới; không gắn cờ webdriver; cùng IP dân cư; đồng bộ thật UA &amp; <code>sec-ch-ua</code>; RAM lúc chạy chỉ ~50 MB.</li>
+              <li><strong>Nhược điểm:</strong> Tự viết ~180–220 dòng CDP client + unit test mock; cần máy bật khi muốn giám sát.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h3>Mức 2 + Hướng 2: <code>playwright-core</code></h3>
+            <p>Cài <code>playwright-core</code> để điều khiển Edge/Chrome qua <code>channel: 'msedge' | 'chrome'</code>.</p>
+            <ul>
+              <li><strong>Ưu điểm:</strong> API cấp cao, ít code CDP hơn.</li>
+              <li><strong>Nhược điểm:</strong> Thêm package nặng và mặc định bật cờ automation, dễ để lộ dấu vết bot hơn CDP thuần.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture" class="section">
+        <h2>4. Kiến trúc &amp; Luồng dữ liệu</h2>
+        <div class="diagram-box" aria-label="Sơ đồ kiến trúc Hybrid cục bộ">
+          <svg viewBox="0 0 820 340" width="820" height="340" role="img" aria-label="Luồng kết nối từ Dashboard cục bộ qua Edge/Chrome CDP đến SessionManager, SecretCrypto, SQLite và Facebook MQTT">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"></path>
+              </marker>
+            </defs>
+
+            <g style="color: var(--doc-muted); font-family: var(--doc-font); font-size: 12px;">
+              <!-- Outer residential boundary -->
+              <rect x="14" y="14" width="592" height="312" rx="12" fill="none" stroke="var(--doc-border)" stroke-dasharray="6 5" stroke-width="1.5"></rect>
+              <text x="28" y="34" fill="var(--doc-muted)" font-weight="700" font-size="12">MÁY CÁ NHÂN / MINI-PC (127.0.0.1 — CÙNG 1 IP DÂN CƯ)</text>
+
+              <!-- Dashboard Box -->
+              <rect x="34" y="58" width="165" height="68" rx="8" fill="var(--doc-surface)" stroke="var(--doc-accent)" stroke-width="1.6"></rect>
+              <text x="116" y="84" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="13">React Dashboard</text>
+              <text x="116" y="103" text-anchor="middle" fill="var(--doc-muted)" font-size="12">HttpOnly Cookie + WS Ticket</text>
+
+              <!-- App Server Box -->
+              <rect x="234" y="58" width="175" height="68" rx="8" fill="var(--doc-surface)" stroke="var(--doc-border)" stroke-width="1.5"></rect>
+              <text x="321" y="84" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="13">Fastify AppServer</text>
+              <text x="321" y="103" text-anchor="middle" fill="var(--doc-muted)" font-size="12">Rate limit + Loopback guard</text>
+
+              <!-- Real Browser Box -->
+              <rect x="34" y="176" width="175" height="84" rx="8" fill="var(--doc-surface)" stroke="var(--doc-success)" stroke-width="1.6"></rect>
+              <text x="121" y="202" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="13">Edge / Chrome thật</text>
+              <text x="121" y="220" text-anchor="middle" fill="var(--doc-muted)" font-size="12">data/browser-profile</text>
+              <text x="121" y="238" text-anchor="middle" fill="var(--doc-success)" font-weight="600" font-size="12">Tắt ngay sau khi lấy cookie</text>
+
+              <!-- SessionManager + CDP -->
+              <rect x="238" y="176" width="171" height="84" rx="8" fill="var(--doc-surface)" stroke="var(--doc-accent)" stroke-width="1.6"></rect>
+              <text x="323" y="202" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="13">SessionManager</text>
+              <text x="323" y="220" text-anchor="middle" fill="var(--doc-muted)" font-size="12">CDP Extractor (ws)</text>
+              <text x="323" y="238" text-anchor="middle" fill="var(--doc-muted)" font-size="12">Backoff ±25% jitter</text>
+
+              <!-- SecretCrypto + SQLite -->
+              <rect x="434" y="58" width="152" height="68" rx="8" fill="var(--doc-surface)" stroke="var(--doc-warning)" stroke-width="1.6"></rect>
+              <text x="510" y="84" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="13">SecretCrypto</text>
+              <text x="510" y="103" text-anchor="middle" fill="var(--doc-muted)" font-size="12">AES-256-GCM + scrypt</text>
+
+              <rect x="434" y="148" width="152" height="58" rx="8" fill="var(--doc-surface)" stroke="var(--doc-border)" stroke-width="1.5"></rect>
+              <text x="510" y="174" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="13">data/app.db</text>
+              <text x="510" y="192" text-anchor="middle" fill="var(--doc-muted)" font-size="12">SQLite (encrypted blob)</text>
+
+              <!-- MQTT + MediaDownloader -->
+              <rect x="434" y="228" width="152" height="78" rx="8" fill="var(--doc-surface)" stroke="var(--doc-accent)" stroke-width="1.6"></rect>
+              <text x="510" y="254" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="13">ws3-fca + Media</text>
+              <text x="510" y="272" text-anchor="middle" fill="var(--doc-muted)" font-size="12">Cùng UA &amp; sec-ch-ua</text>
+              <text x="510" y="290" text-anchor="middle" fill="var(--doc-muted)" font-size="12">~50 MB RAM</text>
+
+              <!-- Facebook -->
+              <rect x="646" y="168" width="156" height="106" rx="10" fill="var(--doc-surface)" stroke="var(--doc-border)" stroke-width="1.8"></rect>
+              <text x="724" y="206" text-anchor="middle" fill="var(--doc-text)" font-weight="700" font-size="14">Facebook</text>
+              <text x="724" y="226" text-anchor="middle" fill="var(--doc-muted)" font-size="12">MQTT + HTTPS CDN</text>
+              <text x="724" y="246" text-anchor="middle" fill="var(--doc-muted)" font-size="12">Thấy 1 IP &amp; 1 UA nhất quán</text>
+
+              <!-- Arrows -->
+              <line x1="199" y1="92" x2="234" y2="92" stroke="var(--doc-muted)" stroke-width="1.6" marker-end="url(#arrow)"></line>
+              <line x1="321" y1="126" x2="321" y2="176" stroke="var(--doc-muted)" stroke-width="1.6" marker-end="url(#arrow)"></line>
+              <line x1="238" y1="218" x2="209" y2="218" stroke="var(--doc-success)" stroke-width="1.6" marker-end="url(#arrow)"></line>
+              <line x1="209" y1="234" x2="238" y2="234" stroke="var(--doc-accent)" stroke-width="1.6" marker-end="url(#arrow)"></line>
+              <text x="223" y="208" text-anchor="middle" fill="var(--doc-muted)" font-size="12">CDP</text>
+
+              <line x1="409" y1="92" x2="434" y2="92" stroke="var(--doc-warning)" stroke-width="1.6" marker-end="url(#arrow)"></line>
+              <line x1="510" y1="126" x2="510" y2="148" stroke="var(--doc-warning)" stroke-width="1.6" marker-end="url(#arrow)"></line>
+              <line x1="409" y1="202" x2="434" y2="178" stroke="var(--doc-muted)" stroke-width="1.4" marker-end="url(#arrow)"></line>
+              <line x1="409" y1="242" x2="434" y2="262" stroke="var(--doc-accent)" stroke-width="1.6" marker-end="url(#arrow)"></line>
+              <line x1="586" y1="262" x2="646" y2="232" stroke="var(--doc-accent)" stroke-width="1.8" marker-end="url(#arrow)"></line>
+
+              <!-- Key file callout -->
+              <rect x="34" y="278" width="175" height="34" rx="6" fill="var(--doc-bg)" stroke="var(--doc-warning)" stroke-width="1.2"></rect>
+              <text x="121" y="300" text-anchor="middle" fill="var(--doc-warning)" font-size="12" font-weight="600">env / data/.secret.key</text>
+              <line x1="209" y1="295" x2="434" y2="295" stroke="none"></line>
+            </g>
+          </svg>
+        </div>
+
+        <p><strong>Luồng đăng nhập / làm mới cookie (khi chưa có session hoặc bị <code>AUTH_REQUIRED</code>):</strong></p>
+        <ol>
+          <li>Người dùng mở Dashboard trên <code>http://127.0.0.1:3789</code> và bấm <strong>Đăng nhập bằng trình duyệt thật</strong>.</li>
+          <li><code>AppServer</code> kiểm tra request đến từ loopback, chuyển trạng thái sang <code>LOGIN_OPEN</code> và gọi <code>LocalCdpCookieExtractor</code>.</li>
+          <li><code>LocalCdpCookieExtractor</code> khởi chạy Edge/Chrome thật với <code>data/browser-profile</code> và <code>--remote-debugging-port=0</code>, đọc cổng thật từ file <code>DevToolsActivePort</code> rồi kết nối WebSocket CDP tới <code>127.0.0.1:&lt;port&gt;</code>.</li>
+          <li>Người dùng tự đăng nhập Facebook (kể cả 2FA/checkpoint) ngay trong cửa sổ trình duyệt thật.</li>
+          <li>Extractor thăm dò <code>Network.getCookies</code> mỗi 1,5 giây; khi phát hiện đủ <code>c_user</code> (số hợp lệ) và <code>xs</code> (khác rỗng) cho <code>.facebook.com</code> và URL đã rời trang đăng nhập/checkpoint, extractor lấy thêm <code>BrowserProfile</code> (<code>userAgent</code> + Client Hints từ <code>navigator.userAgentData.getHighEntropyValues</code>).</li>
+          <li>Extractor gọi <code>Browser.close</code> (chờ tối đa 3 giây, sau đó mới terminate process nếu kẹt) để giải phóng RAM hoàn toàn.</li>
+          <li><code>SessionManager</code> mã hoá <code>{ cookies, browserProfile }</code> bằng <code>SecretCrypto</code> (<code>AES-256-GCM</code>), lưu vào <code>data/app.db</code>, cập nhật cùng <code>browserProfile</code> cho cả <code>Ws3FcaTransport</code> lẫn <code>MediaDownloader</code>, rồi kết nối MQTT.</li>
+        </ol>
+      </section>
+
+      <section id="detailed-design" class="section">
+        <h2>5. Thiết kế chi tiết module</h2>
+
+        <div class="module-head">
+          <h3>M1. <code>SecretCrypto</code> — Mã hoá AppState &amp; Hash mật khẩu</h3>
+          <span class="pill pill--create">CREATE src/security/secret-crypto.ts</span>
+        </div>
+        <p>Tách riêng logic mật mã để cả <code>AppDatabase</code>, <code>AppServer</code> và test đều dùng chung, không lộ khoá trong DB/Turso.</p>
+        <div class="code-block">
+          <div class="code-bar"><span>TypeScript — interface</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>export interface EncryptedEnvelope {
+  v: 1;
+  alg: 'aes-256-gcm';
+  iv: string;  // base64, 12 bytes random
+  tag: string; // base64, 16 bytes auth tag
+  ct: string;  // base64 ciphertext
+}
+
+export function loadOrCreateMasterKey(params: {
+  envKey?: string;
+  keyFilePath: string;
+}): Buffer; // 32 bytes; ưu tiên env APPSTATE_ENCRYPTION_KEY (hex/base64), fallback tạo data/.secret.key (mode 0o600)
+
+export function encryptSecret(plaintext: string, key: Buffer): string; // JSON string của EncryptedEnvelope
+export function decryptSecret(stored: string, key: Buffer): {
+  plaintext: string;
+  wasLegacyPlaintext: boolean;
+};
+
+export function hashAdminPassword(password: string): string; // format: scrypt$N$r$p$&lt;saltB64&gt;$&lt;hashB64&gt;
+export function verifyAdminPassword(password: string, stored: string): boolean; // timingSafeEqual</code></pre>
+        </div>
+        <ul>
+          <li><strong>Di chuyển dữ liệu cũ an toàn:</strong> Nếu DB còn <code>__fbAppStateJson</code> dạng plaintext (mảng JSON cookie) hoặc <code>adminPassword</code> chưa có tiền tố <code>scrypt$</code>, <code>AppDatabase.open()</code> đọc được giá trị cũ, đánh dấu migration và ghi đè lại dạng đã mã hoá/hash ngay khi khởi động.</li>
+          <li><strong>Khoá <code>data/.secret.key</code>:</strong> Nằm trong <code>data/</code> (đã có trong <code>.gitignore</code>), <strong>không</strong> lưu trong SQLite/Turso. Nếu người dùng bật <code>TURSO_DATABASE_URL</code>, bắt buộc ưu tiên <code>APPSTATE_ENCRYPTION_KEY</code> qua biến môi trường.</li>
+          <li><strong>Chuẩn hoá bundle lưu trữ:</strong> Key <code>__fbAppStateJson</code> lưu JSON đã mã hoá của <code>PersistedSessionBundle { cookies: FcaCookieEntry[]; browserProfile?: BrowserProfile }</code>. Vẫn parse được định dạng cũ <code>FcaCookieEntry[]</code> để tương thích ngược.</li>
+        </ul>
+
+        <div class="module-head">
+          <h3>M2. <code>LocalCdpCookieExtractor</code> — Đăng nhập bằng Edge/Chrome thật</h3>
+          <span class="pill pill--create">CREATE src/messenger/browser-cookie-login.ts</span>
+        </div>
+        <p>Tái sử dụng <code>findAppBrowserExecutable()</code> từ <code>src/desktop/windows-shell.ts</code> và package <code>ws</code> đã có sẵn. Tuyệt đối không cài Playwright và không truyền <code>--enable-automation</code>.</p>
+        <div class="code-block">
+          <div class="code-bar"><span>TypeScript — interface</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>export interface BrowserProfile {
+  userAgent: string;
+  secChUa: string;
+  secChUaFullVersionList: string;
+  secChUaPlatform: string;
+  secChUaPlatformVersion: string;
+  capturedAt: number;
+}
+
+export interface BrowserLoginResult {
+  cookies: FcaCookieEntry[];
+  cUserId: string;
+  browserProfile: BrowserProfile;
+}
+
+export interface BrowserCookieLoginOptions {
+  profileDir: string;             // &lt;dataDir&gt;/browser-profile
+  executablePath?: string;        // mặc định findAppBrowserExecutable()
+  timeoutMs?: number;             // mặc định 5 * 60 * 1000 (5 phút)
+  pollIntervalMs?: number;        // mặc định 1500 ms
+  signal?: AbortSignal;           // huỷ từ Dashboard
+  onProgress?: (stage: 'launching' | 'waiting_login' | 'extracting' | 'closing') =&gt; void;
+}</code></pre>
+        </div>
+        <ul>
+          <li><strong>Cờ khởi chạy tối giản (sạch dấu vết automation):</strong> <code>--user-data-dir=&lt;profileDir&gt;</code>, <code>--remote-debugging-port=0</code>, <code>--no-first-run</code>, <code>--no-default-browser-check</code>, <code>--disable-background-mode</code>, URL <code>https://www.facebook.com/</code>.</li>
+          <li><strong>Xác định cổng CDP an toàn:</strong> Xoá <code>&lt;profileDir&gt;/DevToolsActivePort</code> cũ trước khi spawn; sau khi spawn, chờ file mới xuất hiện (tối đa 15 giây), đọc dòng 1 (port) và kết nối trực tiếp <code>ws://127.0.0.1:&lt;port&gt;&lt;wsPath&gt;</code> (chỉ loopback).</li>
+          <li><strong>Điều kiện xác nhận đăng nhập thành công:</strong>
+            <ul>
+              <li><code>Network.getCookies</code> với <code>urls: ['https://www.facebook.com/', 'https://www.messenger.com/']</code> có đủ cookie <code>c_user</code> (khớp <code>/^[1-9]\d*$/</code>) và <code>xs</code> (khác rỗng).</li>
+              <li><code>Target.getTargets</code> cho thấy tab Facebook không còn ở đường dẫn <code>/login</code>, <code>/checkpoint</code>, <code>/two_step_verification</code> hay <code>/recover</code>.</li>
+              <li>Chờ thêm 1 nhịp poll (~1,5 giây) để Facebook ghi xong các cookie phụ (<code>datr</code>, <code>sb</code>, <code>fr</code>, <code>wd</code>).</li>
+            </ul>
+          </li>
+          <li><strong>Chụp fingerprint thật:</strong> Gọi <code>Runtime.evaluate</code> trên page target để đọc <code>navigator.userAgent</code> và <code>navigator.userAgentData.getHighEntropyValues(['brands', 'fullVersionList', 'platform', 'platformVersion'])</code>. Nếu trình duyệt không trả về Client Hints, suy ra giá trị khớp chính xác với major version trong <code>userAgent</code>.</li>
+          <li><strong>Đóng trình duyệt sạch sẽ:</strong> Luôn chạy trong <code>finally</code>: gửi <code>Browser.close</code> qua CDP, chờ process exit tối đa 3 giây; nếu vẫn còn sống thì gọi <code>child.kill()</code> (trên Windows nếu cần dùng <code>taskkill /PID &lt;pid&gt; /T /F</code>).</li>
+        </ul>
+
+        <div class="module-head">
+          <h3>M3. Đồng bộ <code>BrowserProfile</code> sang <code>Ws3FcaTransport</code> &amp; <code>MediaDownloader</code></h3>
+          <span class="pill pill--modify">MODIFY src/messenger/ws3-transport.ts</span>
+          <span class="pill pill--modify">MODIFY src/messenger/media-downloader.ts</span>
+        </div>
+        <ul>
+          <li>Định nghĩa hàm dùng chung <code>buildFallbackBrowserProfile()</code> (một nguồn duy nhất — bỏ việc <code>ws3-transport.ts</code> hardcode Chrome 131 còn <code>media-downloader.ts</code> hardcode Chrome 133).</li>
+          <li><code>Ws3FcaTransport.connect(cookies, options?: { browserProfile?: BrowserProfile })</code> dùng <code>browserProfile</code> thật khi vá <code>ws3-fca/src/utils/user-agents.js</code> và <code>DEFAULT_LOGIN_OPTIONS.userAgent</code>.</li>
+          <li><code>MediaDownloader.downloadAttachments(..., options?: { cookieHeader?: string; userAgent?: string })</code> nhận đúng <code>browserProfile.userAgent</code> từ <code>MqttBotEngine</code> khi tải ảnh/video/file bằng cookie Facebook.</li>
+          <li>Khi người dùng dán cookie tay (không qua browser-login), dùng cùng 1 <code>DEFAULT_BROWSER_PROFILE</code> cho cả hai nơi để không bao giờ lệch phiên bản Chrome.</li>
+        </ul>
+
+        <div class="module-head">
+          <h3>M4. Reconnect jitter &amp; giới hạn retry trong <code>SessionManager</code></h3>
+          <span class="pill pill--modify">MODIFY src/messenger/session-manager.ts</span>
+        </div>
+        <ul>
+          <li>Đổi backoff sang <code>[5_000, 15_000, 30_000, 60_000, 120_000]</code> ms kèm jitter ngẫu nhiên <code>±25%</code> (ví dụ 60 giây → 45–75 giây).</li>
+          <li>Giới hạn <code>maxReconnectAttempts = 8</code> lần liên tiếp khi lỗi transient; vượt ngưỡng thì dừng ở <code>STOPPED</code>, lưu <code>lastError</code> rõ ràng và chờ người dùng chủ động bấm Kết nối lại hoặc đăng nhập lại (tránh spam kết nối liên tục gây chú ý Facebook).</li>
+          <li>Reset <code>reconnectAttempt = 0</code> ngay khi kết nối MQTT thành công.</li>
+          <li>Thêm <code>startLocalBrowserLogin()</code> và <code>cancelLocalBrowserLogin()</code> sử dụng mutex/<code>AbortController</code> để không mở 2 cửa sổ trình duyệt cùng lúc; giữ nguyên client MQTT đang hoạt động cho tới khi extract + lưu cookie mới thành công (non-destructive).</li>
+        </ul>
+
+        <div class="module-head">
+          <h3>M5. Tắt credential login, siết auth Dashboard &amp; WebSocket</h3>
+          <span class="pill pill--modify">MODIFY src/server/app-server.ts</span>
+          <span class="pill pill--modify">MODIFY src/server/auth-middleware.ts</span>
+          <span class="pill pill--modify">MODIFY src/ui/api.ts</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Thành phần</th>
+                <th>Hiện tại</th>
+                <th>Thiết kế mới</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>POST /api/session/credentials</code></td>
+                <td>Luôn bật, gửi thẳng email/mật khẩu Facebook tới server.</td>
+                <td>Tắt mặc định (<code>ALLOW_CREDENTIAL_LOGIN=false</code>), trả HTTP <code>403</code> kèm hướng dẫn dùng trình duyệt thật.</td>
+              </tr>
+              <tr>
+                <td><code>POST /api/session/browser-login</code> &amp; <code>/cancel</code></td>
+                <td>Chưa có.</td>
+                <td>Chỉ chấp nhận request từ loopback (<code>isLoopbackAddress</code> + trusted <code>Host</code>/<code>Origin</code>) và khi chế độ local bật.</td>
+              </tr>
+              <tr>
+                <td>Auth REST API</td>
+                <td><code>localStorage</code> lưu mật khẩu thô, gửi <code>Bearer &lt;adminPassword&gt;</code>.</td>
+                <td><code>POST /api/auth/verify</code> tạo session ngẫu nhiên 32 byte (lưu RAM, TTL 24 giờ), set cookie <code>au_session=...; HttpOnly; SameSite=Strict; Path=/</code> (thêm <code>Secure</code> nếu HTTPS). Thêm <code>POST /api/auth/logout</code>.</td>
+              </tr>
+              <tr>
+                <td>Auth WebSocket <code>/ws</code></td>
+                <td><code>/ws?token=&lt;adminPassword&gt;</code> (lộ mật khẩu trong URL/log).</td>
+                <td>Ưu tiên cookie <code>au_session</code>; nếu client cần ticket, cấp vé dùng 1 lần qua <code>POST /api/auth/ws-ticket</code> (<code>crypto.randomBytes(24)</code>, TTL 30 giây, xoá ngay sau khi nâng cấp WS). Bỏ nhận <code>adminPassword</code> trực tiếp qua query string.</td>
+              </tr>
+              <tr>
+                <td>Rate limit <code>/api/auth/verify</code></td>
+                <td>Không giới hạn.</td>
+                <td>Giới hạn in-memory: tối đa <strong>5 lần sai / 15 phút / IP</strong>; vượt ngưỡng trả <code>429 Too Many Requests</code> kèm header <code>Retry-After</code>.</td>
+              </tr>
+              <tr>
+                <td>Bind host (<code>src/index.ts</code>)</td>
+                <td>Tự chuyển sang <code>0.0.0.0</code> nếu có <code>adminPassword</code>.</td>
+                <td>Mặc định luôn bind <code>127.0.0.1</code> khi chạy local; chỉ bind <code>0.0.0.0</code> khi <code>isRender</code> hoặc người dùng chủ động đặt <code>HOST=0.0.0.0</code> / <code>PORT</code> cloud.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="module-head">
+          <h3>M6. Cập nhật Dashboard UI</h3>
+          <span class="pill pill--modify">MODIFY src/ui/views/OverviewView.tsx</span>
+          <span class="pill pill--modify">MODIFY src/ui/App.tsx</span>
+        </div>
+        <ul>
+          <li><code>GET /api/overview</code> bổ sung cờ <code>canUseLocalBrowserLogin: boolean</code> và <code>allowCredentialLogin: boolean</code> (không bao giờ trả secret).</li>
+          <li>Khi <code>canUseLocalBrowserLogin</code> bật: modal xác thực đặt tab <strong>Trình duyệt thật (Khuyên dùng)</strong> lên đầu với nút mở cửa sổ đăng nhập, trạng thái từng bước (<code>Đang mở trình duyệt…</code>, <code>Đợi đăng nhập/2FA…</code>, <code>Đang lấy cookie…</code>) và nút <strong>Huỷ</strong>.</li>
+          <li>Tab <strong>Dán Cookie / Nhập nhanh</strong> giữ lại làm dự phòng (cảnh báo nên dùng cùng trình duyệt/cùng mạng).</li>
+          <li>Tab <strong>Tài khoản &amp; Mật khẩu</strong> ẩn mặc định khi <code>allowCredentialLogin === false</code>.</li>
+          <li>Xoá logic lưu <code>au_admin_token</code> thô trong <code>localStorage</code>; chuyển <code>apiRequest()</code> sang <code>credentials: 'same-origin'</code>.</li>
+        </ul>
+
+        <div class="module-head">
+          <h3>M7. Local-first Storage</h3>
+          <span class="pill pill--modify">MODIFY src/index.ts</span>
+          <span class="pill pill--modify">MODIFY src/storage/database.ts</span>
+        </div>
+        <ul>
+          <li>Trên Windows / máy cá nhân, mặc định dùng <code>data/app.db</code> (đã có trong repo) — không cần Turso, không đẩy tin nhắn hay cookie ra cloud.</li>
+          <li>Vẫn hỗ trợ <code>TURSO_DATABASE_URL</code> nếu người dùng cấu hình rõ trong env; khi đó <code>SecretCrypto</code> vẫn mã hoá trước khi gửi lên Turso.</li>
+        </ul>
+      </section>
+
+      <section id="errors" class="section">
+        <h2>6. Xử lý lỗi &amp; Edge cases</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tình huống</th>
+                <th>Hành vi thiết kế</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Không tìm thấy Chrome hoặc Edge trên máy</td>
+                <td><code>POST /api/session/browser-login</code> trả <code>400</code> rõ ràng kèm hướng dẫn cài Edge/Chrome hoặc chỉ đường dẫn qua env <code>BROWSER_EXECUTABLE_PATH</code>; giữ nguyên trạng thái hiện tại.</td>
+              </tr>
+              <tr>
+                <td>Người dùng đóng cửa sổ trình duyệt trước khi đăng nhập xong</td>
+                <td>Bắt sự kiện <code>child.on('exit')</code> và WS close; dọn dẹp sạch, không đổi session cũ đang chạy (nếu không có session cũ thì về <code>AUTH_REQUIRED</code> / <code>STOPPED</code>).</td>
+              </tr>
+              <tr>
+                <td>Profile <code>data/browser-profile</code> đang bị một cửa sổ khác khoá</td>
+                <td>Phát hiện process không tạo được <code>DevToolsActivePort</code> mới hoặc thoát sớm; trả thông báo lỗi tiếng Việt bảo đóng cửa sổ trình duyệt đang dùng profile đó.</td>
+              </tr>
+              <tr>
+                <td>Mất hoặc đổi <code>APPSTATE_ENCRYPTION_KEY</code> / <code>data/.secret.key</code></td>
+                <td><code>decryptSecret</code> ném lỗi rõ ràng (không crash server); <code>SessionManager</code> chuyển sang <code>AUTH_REQUIRED</code> kèm thông báo cần đăng nhập lại bằng trình duyệt thật.</td>
+              </tr>
+              <tr>
+                <td>Vượt giới hạn 8 lần reconnect liên tiếp</td>
+                <td>Dừng lịch reconnect, giữ trạng thái <code>STOPPED</code>, hiển thị cảnh báo và nút Kết nối lại / Đăng nhập lại bằng trình duyệt thật.</td>
+              </tr>
+              <tr>
+                <td>Request mở trình duyệt đến từ IP từ xa (qua tunnel)</td>
+                <td>Từ chối HTTP <code>403</code> (chỉ cho phép gọi <code>browser-login</code> trực tiếp trên máy cục bộ <code>127.0.0.1</code> / <code>::1</code>), tránh kẻ lạ mở cửa sổ trên máy chủ.</td>
+              </tr>
+              <tr>
+                <td>Cookie bị Facebook thu hồi (<code>1357001</code> / <code>checkpoint</code>)</td>
+                <td>Nhận diện qua <code>isFatalFacebookAuthError</code>, ngắt reconnect ngay, chuyển sang <code>AUTH_REQUIRED</code> và hiển thị nút 1 chạm đăng nhập lại bằng trình duyệt thật.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="decisions" class="section">
+        <h2>7. Quyết định &amp; Rủi ro còn lại</h2>
+        <h3>Quyết định của người thiết kế (Builder Calls)</h3>
+        <ul>
+          <li><strong>Dùng <code>--remote-debugging-port=0</code> + đọc <code>DevToolsActivePort</code>:</strong> Tránh xung đột cổng cứng (như 9222) và không phải đoán cổng.</li>
+          <li><strong>Hỗ trợ <code>BROWSER_EXECUTABLE_PATH</code> override:</strong> Cho phép người dùng chọn riêng Chrome hoặc Edge nếu máy cài cả hai hoặc cài ở thư mục khác.</li>
+          <li><strong>Session admin lưu trong RAM (không lưu DB):</strong> Khởi động lại server thì nhập lại mật khẩu quản trị 1 lần; đơn giản, an toàn, không thêm bảng/quota.</li>
+          <li><strong>Chặn <code>browser-login</code> cho remote request kể cả đã đăng nhập admin:</strong> Chỉ cho mở GUI trình duyệt từ máy loopback để giảm bề mặt tấn công nếu lộ tunnel.</li>
+          <li><strong>Mặc định chạy <code>127.0.0.1</code> dù đã đặt <code>adminPassword</code>:</strong> Chỉ mở <code>0.0.0.0</code> khi chạy Render hoặc đặt <code>HOST=0.0.0.0</code> tường minh.</li>
+        </ul>
+
+        <h3>Rủi ro còn lại cần chấp nhận</h3>
+        <ul>
+          <li><code>ws3-fca</code> vẫn là giao thức không chính thức (không có TLS fingerprint 100% giống Chromium khi gửi request HTTPS bằng axios/fetch), nên rủi ro quét chỉ giảm mạnh chứ không bằng 0.</li>
+          <li>Máy cá nhân/mini-PC phải bật để lắng nghe tin nhắn thu hồi theo thời gian thực.</li>
+          <li>Nếu Facebook thay đổi giao thức MQTT delta hoặc cấu trúc cookie, vẫn cần cập nhật <code>ws3-fca</code> patch trong <code>ws3-transport.ts</code>.</li>
+        </ul>
+      </section>
+
+      <section id="testing" class="section">
+        <h2>8. Chiến lược kiểm thử</h2>
+        <ul>
+          <li><strong><code>tests/security/secret-crypto.test.ts</code>:</strong> Test round-trip <code>AES-256-GCM</code>, phát hiện ciphertext/tag bị sửa, migration từ plaintext legacy, tạo khoá <code>data/.secret.key</code>, hash/verify <code>scrypt</code> + constant-time compare.</li>
+          <li><strong><code>tests/messenger/browser-cookie-login.test.ts</code>:</strong> Mock <code>spawn</code>, file <code>DevToolsActivePort</code> và WebSocket CDP server cục bộ bằng <code>ws</code>: test đủ luồng chờ login → bỏ qua URL <code>/checkpoint</code> → trích xuất cookie + <code>BrowserProfile</code> → đóng <code>Browser.close</code>, test timeout, test người dùng bấm Huỷ và test đóng cửa sổ sớm.</li>
+          <li><strong><code>tests/messenger/mqtt-session-and-discovery.test.ts</code>:</strong> Kiểm tra reconnect jitter nằm trong khoảng <code>[0.75x, 1.25x]</code>, dừng sau <code>maxReconnectAttempts</code>, reset counter khi kết nối thành công, và giữ nguyên session cũ nếu <code>browser-login</code> thất bại.</li>
+          <li><strong><code>tests/messenger/media-downloader.test.ts</code> &amp; <code>ws3-transport</code> test:</strong> Xác nhận <code>userAgent</code> được đồng bộ đồng nhất từ <code>BrowserProfile</code> sang cả hai module.</li>
+          <li><strong><code>tests/server/app-server.test.ts</code>:</strong> Kiểm tra <code>POST /api/session/credentials</code> trả <code>403</code> khi mặc định; <code>browser-login</code> chặn non-loopback; cookie <code>HttpOnly</code> + vé WS dùng 1 lần (hết hạn sau 30 giây, dùng lại bị từ chối); rate limit <code>429</code> sau 5 lần sai.</li>
+          <li><strong><code>tests/ui/overview-auth-modal.test.ts</code>:</strong> Kiểm tra hiển thị tab Trình duyệt thật mặc định khi <code>canUseLocalBrowserLogin: true</code> và ẩn tab mật khẩu khi <code>allowCredentialLogin: false</code>.</li>
+        </ul>
+        <div class="callout callout--tip">
+          <div class="callout-title">Bước tiếp theo</div>
+          Sau khi bạn duyệt thiết kế này, mình sẽ lập kế hoạch triển khai chi tiết (file <code>.html</code> theo từng task TDD + lệnh verify) rồi bắt đầu sửa code.
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.closest('.code-block')?.querySelector('code')?.textContent ?? '';
+        try {
+          await navigator.clipboard.writeText(code);
+          const orig = btn.textContent;
+          btn.textContent = 'Đã chép';
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        } catch {
+          btn.textContent = 'Chọn thủ công';
+        }
+      });
+    });
+  </script>
+</body>
+</html>

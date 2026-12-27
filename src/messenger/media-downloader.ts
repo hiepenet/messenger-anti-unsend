@@ -2,18 +2,21 @@ import fs from 'node:fs';
 import fsp, { type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppLogger, MediaType } from '../shared/types.js';
-import type { MqttAttachmentKind, MqttIncomingAttachment } from './mqtt-types.js';
+import {
+  DEFAULT_BROWSER_PROFILE,
+  type MqttAttachmentKind,
+  type MqttIncomingAttachment
+} from './mqtt-types.js';
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAGIC_SNIFF_BYTES = 64;
-const BROWSER_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
 const FACEBOOK_MEDIA_HOST_SUFFIXES = ['facebook.com', 'messenger.com', 'fbsbx.com', 'fbcdn.net'];
 
 export interface DownloadAttachmentsOptions {
   cookieHeader?: string;
+  userAgent?: string;
 }
 
 function isFacebookMediaHost(rawUrl: string): boolean {
@@ -330,6 +333,7 @@ export class MediaDownloader {
     }
 
     const cookieHeader = options?.cookieHeader?.trim() || undefined;
+    const userAgent = options?.userAgent?.trim() || DEFAULT_BROWSER_PROFILE.userAgent;
 
     const outcomes = await Promise.all(
       attachments.map((att, index) => {
@@ -338,7 +342,7 @@ export class MediaDownloader {
         }
         const validUrl = att.url.trim();
         return this.withSemaphore(() =>
-          this.downloadSingle(targetDir, att, validUrl, index, cookieHeader)
+          this.downloadSingle(targetDir, att, validUrl, index, cookieHeader, userAgent)
         );
       })
     );
@@ -369,7 +373,8 @@ export class MediaDownloader {
     attachment: MqttIncomingAttachment,
     url: string,
     index: number,
-    cookieHeader?: string
+    cookieHeader?: string,
+    userAgent: string = DEFAULT_BROWSER_PROFILE.userAgent
   ): Promise<SingleDownloadOutcome> {
     const controller = new AbortController();
     const timeoutHandle = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -381,7 +386,7 @@ export class MediaDownloader {
 
     try {
       const requestHeaders: Record<string, string> = {
-        'User-Agent': BROWSER_USER_AGENT
+        'User-Agent': userAgent
       };
       if (cookieHeader && isFacebookMediaHost(url)) {
         requestHeaders['Cookie'] = cookieHeader;

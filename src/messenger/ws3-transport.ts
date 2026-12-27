@@ -19,21 +19,20 @@ import type {
   Ws3FcaUserInfo
 } from '../types/ws3-fca.js';
 import {
+  DEFAULT_BROWSER_PROFILE,
   formatErrorDetail,
   isGenericFacebookName,
   normalizeFcaCookieEntry,
+  type BrowserProfile,
   type FcaCookieEntry,
   type MessengerApiClient,
   type MessengerTransport,
+  type MessengerTransportConnectOptions,
   type MqttAttachmentKind,
   type MqttIncomingAttachment,
   type MqttIncomingEvent,
   type MqttThreadSummary
 } from './mqtt-types.js';
-
-const FIXED_CHROME_VERSION = '131.0.0.0';
-const FIXED_CHROME_MAJOR = '131';
-const FIXED_WINDOWS_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${FIXED_CHROME_VERSION} Safari/537.36`;
 
 const DEFAULT_LOGIN_OPTIONS: Ws3FcaLoginOptions = {
   listenEvents: true,
@@ -43,7 +42,7 @@ const DEFAULT_LOGIN_OPTIONS: Ws3FcaLoginOptions = {
   autoMarkRead: false,
   online: false,
   autoReconnect: false,
-  userAgent: FIXED_WINDOWS_USER_AGENT
+  userAgent: DEFAULT_BROWSER_PROFILE.userAgent
 };
 
 const WS3_FCA_INTERNAL_CACHE_RE = /[\\/]node_modules[\\/]ws3-fca[\\/](?:module|src)[\\/]/i;
@@ -639,25 +638,20 @@ function generateTimestampRelative(): string {
   return `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-function patchWs3FcaRuntimeModules(require: NodeRequire): void {
-  // 0. Lock a single consistent Windows Chrome User-Agent profile before headers.js loads it,
-  //    avoiding per-request Windows <-> macOS flips on cloud/datacenter IPs.
+function patchWs3FcaRuntimeModules(require: NodeRequire, browserProfile: BrowserProfile): void {
+  // 0. Lock a single consistent Chrome/Edge profile before headers.js loads it,
+  //    avoiding per-request Windows <-> macOS flips or mismatched Client Hints.
   try {
     const userAgentsMod = require('ws3-fca/src/utils/user-agents.js') as Record<string, unknown>;
-    const fixedBrands = [
-      `"Not/A)Brand";v="24"`,
-      `"Chromium";v="${FIXED_CHROME_MAJOR}"`,
-      `"Google Chrome";v="${FIXED_CHROME_MAJOR}"`
-    ];
     const fixedProfile = {
-      userAgent: FIXED_WINDOWS_USER_AGENT,
-      secChUa: fixedBrands.join(', '),
-      secChUaFullVersionList: fixedBrands.map((b) => b.replace(/"$/, `.0.0.0"`)).join(', '),
-      secChUaPlatform: '"Windows"',
-      secChUaPlatformVersion: '"15.0.0"'
+      userAgent: browserProfile.userAgent,
+      secChUa: browserProfile.secChUa,
+      secChUaFullVersionList: browserProfile.secChUaFullVersionList,
+      secChUaPlatform: browserProfile.secChUaPlatform,
+      secChUaPlatformVersion: browserProfile.secChUaPlatformVersion
     };
-    userAgentsMod.defaultUserAgent = FIXED_WINDOWS_USER_AGENT;
-    userAgentsMod.windowsUserAgent = FIXED_WINDOWS_USER_AGENT;
+    userAgentsMod.defaultUserAgent = browserProfile.userAgent;
+    userAgentsMod.windowsUserAgent = browserProfile.userAgent;
     userAgentsMod.randomUserAgent = () => ({ ...fixedProfile });
   } catch {
     // Optional internal path
@@ -1386,6 +1380,29 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
   }
 }
 
+function dedupeCookiesForWs3(appState: FcaCookieEntry[]): FcaCookieEntry[] {
+  if (!Array.isArray(appState)) {
+    return appState;
+  }
+  const byKey = new Map<string, FcaCookieEntry>();
+  for (const entry of appState) {
+    if (!entry || !entry.key) continue;
+    const existing = byKey.get(entry.key);
+    if (!existing) {
+      byKey.set(entry.key, entry);
+      continue;
+    }
+    const entryPrimary = /^\.?facebook\.com$/i.test(entry.domain.trim());
+    const existingPrimary = /^\.?facebook\.com$/i.test(existing.domain.trim());
+    if (entryPrimary && !existingPrimary) {
+      byKey.set(entry.key, entry);
+    } else if (entryPrimary === existingPrimary && !existing.value.trim() && entry.value.trim()) {
+      byKey.set(entry.key, entry);
+    }
+  }
+  return Array.from(byKey.values());
+}
+
 export class Ws3FcaTransport implements MessengerTransport {
   private readonly customLogin?: Ws3FcaLoginFn;
   private readonly logger?: AppLogger;
@@ -1395,8 +1412,15 @@ export class Ws3FcaTransport implements MessengerTransport {
     this.logger = deps?.logger;
   }
 
-  async connect(appState: FcaCookieEntry[]): Promise<MessengerApiClient> {
-    return this.invokeLogin({ appState });
+  async connect(
+    appState: FcaCookieEntry[],
+    options?: MessengerTransportConnectOptions
+  ): Promise<MessengerApiClient> {
+    return this.invokeLogin(
+      { appState: dedupeCookiesForWs3(appState) },
+      undefined,
+      options?.browserProfile
+    );
   }
 
   async connectWithCredentials(credentials: {
@@ -1417,9 +1441,15 @@ export class Ws3FcaTransport implements MessengerTransport {
 
   private invokeLogin(
     credentials: Ws3FcaLoginCredentials,
-    transformError?: (err: unknown) => Error
+    transformError?: (err: unknown) => Error,
+    browserProfile?: BrowserProfile
   ): Promise<MessengerApiClient> {
-    const loginFn = this.resolveLoginFn();
+    const effectiveProfile: BrowserProfile = browserProfile ?? DEFAULT_BROWSER_PROFILE;
+    const loginFn = this.resolveLoginFn(effectiveProfile);
+    const loginOptions: Ws3FcaLoginOptions = {
+      ...DEFAULT_LOGIN_OPTIONS,
+      userAgent: effectiveProfile.userAgent
+    };
     const mapError = (err: unknown): Error =>
       transformError ? transformError(err) : toError(err);
 
@@ -1441,7 +1471,7 @@ export class Ws3FcaTransport implements MessengerTransport {
       };
 
       try {
-        const maybePromise = loginFn(credentials, DEFAULT_LOGIN_OPTIONS, onComplete);
+        const maybePromise = loginFn(credentials, loginOptions, onComplete);
         if (isPromiseLike<unknown>(maybePromise)) {
           maybePromise.then(undefined, (err) => {
             if (settled) return;
@@ -1458,7 +1488,7 @@ export class Ws3FcaTransport implements MessengerTransport {
     });
   }
 
-  private resolveLoginFn(): Ws3FcaLoginFn {
+  private resolveLoginFn(browserProfile: BrowserProfile = DEFAULT_BROWSER_PROFILE): Ws3FcaLoginFn {
     if (this.customLogin) {
       return this.customLogin;
     }
@@ -1469,7 +1499,7 @@ export class Ws3FcaTransport implements MessengerTransport {
         delete require.cache[cacheKey];
       }
     }
-    patchWs3FcaRuntimeModules(require);
+    patchWs3FcaRuntimeModules(require, browserProfile);
     const mod = require('ws3-fca') as Ws3FcaModule;
     const loginFn = mod?.login ?? mod?.default?.login;
     if (typeof loginFn !== 'function') {

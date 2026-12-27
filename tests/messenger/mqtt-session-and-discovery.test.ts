@@ -1161,6 +1161,7 @@ describe('Ws3FcaTransport', () => {
     expect(uploadHeaders.Referer).toBe('https://www.facebook.com/');
   });
 
+
   it('locks ws3-fca user-agent consistently across requests, skips unsolicited markAsReadAll when autoMarkRead is false, and throws descriptive /messaging/send/ errors', async () => {
     const transport = new Ws3FcaTransport();
     (transport as unknown as { resolveLoginFn(): Ws3FcaLoginFn }).resolveLoginFn();
@@ -1358,6 +1359,7 @@ describe('SessionManager (MQTT)', () => {
       transport: { connect: connectMock },
       envAppState: JSON.stringify(makeValidC3CCookies()),
       reconnectDelaysMs: [100, 250, 500],
+      jitterRatio: 0,
       logger: createMemoryLogger()
     });
 
@@ -1494,6 +1496,7 @@ describe('SessionManager (MQTT)', () => {
       transport: { connect: connectMock },
       envAppState: JSON.stringify(makeValidC3CCookies()),
       reconnectDelaysMs: [50, 100],
+      jitterRatio: 0,
       logger: createMemoryLogger()
     });
 
@@ -2106,6 +2109,154 @@ describe('Ws3FcaTransport.connectWithCredentials & SessionManager.connectWithCre
       expect(credClient.disconnect).not.toHaveBeenCalled();
       expect(manager.getClient()).toBe(credClient);
       expect(manager.getStatus()).toBe('MONITORING');
+    } finally {
+      await manager.stop();
+      db.close();
+    }
+  });
+
+  it('applies jitter to reconnect delays and stops after maxReconnectAttempts', async () => {
+    vi.useFakeTimers();
+    const db = await AppDatabase.open(':memory:');
+    const logger = createMemoryLogger();
+    const connectMock = vi.fn(async () => {
+      throw new Error('ECONNRESET');
+    });
+
+    const manager = new SessionManager({
+      db,
+      transport: { connect: connectMock },
+      logger,
+      reconnectDelaysMs: [100, 200],
+      maxReconnectAttempts: 3,
+      jitterRatio: 0.25,
+      randomFn: () => 0.999999 // near +25%
+    });
+
+    try {
+      await db.setFbAppStateJson(JSON.stringify(makeValidC3CCookies()));
+      manager.handleStreamError(new Error('ECONNRESET'));
+
+      // At 100ms, +25% jitter means reconnect hasn't fired yet (~125ms)
+      await vi.advanceTimersByTimeAsync(110);
+      expect(connectMock).toHaveBeenCalledTimes(0);
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(connectMock).toHaveBeenCalledTimes(1);
+
+      // 2nd attempt ~250ms, 3rd attempt ~250ms
+      await vi.advanceTimersByTimeAsync(300);
+      expect(connectMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(connectMock).toHaveBeenCalledTimes(3);
+
+      // Exceeded maxReconnectAttempts=3: no more reconnect attempts scheduled
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(connectMock).toHaveBeenCalledTimes(3);
+      expect(manager.getStatus()).toBe('STOPPED');
+      expect(manager.getLastError()).toMatch(/giới hạn|liên tiếp/i);
+    } finally {
+      await manager.stop();
+      db.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('connects via startLocalBrowserLogin, persists encrypted bundle with BrowserProfile, and preserves active session on cancel/error', async () => {
+    const db = await AppDatabase.open(':memory:');
+    const logger = createMemoryLogger();
+    const activeClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000111111111'),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000111111111', 'xs_old'))
+    });
+    const nextClient = createMockClient({
+      getCurrentUserId: vi.fn(() => '1000222222222'),
+      getAppState: vi.fn(() => makeValidC3CCookies('1000222222222', 'xs_browser'))
+    });
+
+    const browserProfile = {
+      userAgent:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+      secChUa: '"Not/A)Brand";v="24", "Chromium";v="136", "Google Chrome";v="136"',
+      secChUaFullVersionList:
+        '"Not/A)Brand";v="24.0.0.0", "Chromium";v="136.0.0.0", "Google Chrome";v="136.0.0.0"',
+      secChUaPlatform: '"Windows"',
+      secChUaPlatformVersion: '"15.0.0"',
+      capturedAt: 1700000000000
+    };
+
+    const connectMock = vi.fn(async (_cookies: FcaCookieEntry[], _opts?: unknown) => activeClient);
+    let resolveLogin!: (res: {
+      cookies: FcaCookieEntry[];
+      cUserId: string;
+      browserProfile: typeof browserProfile;
+    }) => void;
+    let rejectLogin!: (err: Error) => void;
+    const browserLoginMock = vi.fn(
+      (opts: { signal?: AbortSignal; onProgress?: (s: string) => void }) =>
+        new Promise<{
+          cookies: FcaCookieEntry[];
+          cUserId: string;
+          browserProfile: typeof browserProfile;
+        }>((resolve, reject) => {
+          opts.onProgress?.('waiting_login');
+          resolveLogin = resolve;
+          rejectLogin = reject;
+          opts.signal?.addEventListener('abort', () => {
+            reject(new Error('Đã huỷ đăng nhập bằng trình duyệt.'));
+          });
+        })
+    );
+
+    const statusHistory: RuntimeStatus[] = [];
+    const manager = new SessionManager({
+      db,
+      transport: { connect: connectMock },
+      logger,
+      profileDir: os.tmpdir(),
+      browserLoginFn: browserLoginMock,
+      onStatusChange: (s) => statusHistory.push(s)
+    });
+
+    try {
+      await manager.connectWithAppState(JSON.stringify(makeValidC3CCookies('1000111111111', 'xs_old')));
+      expect(manager.getStatus()).toBe('MONITORING');
+
+      // 1. Cancel while active session exists preserves activeClient and MONITORING
+      const cancelRun = manager.startLocalBrowserLogin();
+      await vi.waitFor(() => expect(browserLoginMock).toHaveBeenCalledTimes(1));
+      expect(manager.getStatus()).toBe('LOGIN_OPEN');
+      expect(manager.getBrowserLoginStage()).toBe('waiting_login');
+
+      // Prevent duplicate concurrent window
+      await expect(manager.startLocalBrowserLogin()).rejects.toThrow(/đang mở/i);
+
+      manager.cancelLocalBrowserLogin();
+      await expect(cancelRun).rejects.toThrow(/huỷ/i);
+      expect(activeClient.disconnect).not.toHaveBeenCalled();
+      expect(manager.getClient()).toBe(activeClient);
+      expect(manager.getStatus()).toBe('MONITORING');
+      expect(manager.getBrowserLoginStage()).toBeNull();
+
+      // 2. Successful browser login persists BrowserProfile and passes it to transport.connect
+      connectMock.mockResolvedValueOnce(nextClient);
+      const okRun = manager.startLocalBrowserLogin();
+      await vi.waitFor(() => expect(browserLoginMock).toHaveBeenCalledTimes(2));
+      resolveLogin({
+        cookies: makeValidC3CCookies('1000222222222', 'xs_browser'),
+        cUserId: '1000222222222',
+        browserProfile
+      });
+      expect(await okRun).toBe(true);
+      expect(manager.getStatus()).toBe('MONITORING');
+      expect(manager.getBrowserProfile()?.userAgent).toBe(browserProfile.userAgent);
+      expect(db.getBrowserProfile()?.userAgent).toBe(browserProfile.userAgent);
+      expect(connectMock).toHaveBeenLastCalledWith(
+        expect.arrayContaining([expect.objectContaining({ key: 'xs', value: 'xs_browser' })]),
+        { browserProfile }
+      );
+      expect(statusHistory).toContain('LOGIN_OPEN');
+      void rejectLogin;
     } finally {
       await manager.stop();
       db.close();

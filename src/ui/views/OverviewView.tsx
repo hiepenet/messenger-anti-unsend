@@ -8,6 +8,8 @@ interface OverviewViewProps {
   onAppStateModalOpenChange?: (open: boolean) => void;
   onSaveAppState: (payload: SaveAppStatePayload) => Promise<SessionAuthResponse>;
   onLoginWithCredentials?: (email: string, password: string) => Promise<SessionAuthResponse>;
+  onStartBrowserLogin?: (options?: { freshLogin?: boolean }) => Promise<SessionAuthResponse>;
+  onCancelBrowserLogin?: () => Promise<void>;
   onClearAppState: () => Promise<void>;
   onStartHeadless: () => Promise<{
     ok: boolean;
@@ -25,13 +27,37 @@ const MAX_UNSEND_LOGS_CAP = 1000;
 const MAX_EVENT_DELIVERIES_CAP = 2000;
 const MAX_COOKIE_FILE_BYTES = 256 * 1024;
 
-type AuthModalTab = 'quick' | 'paste' | 'credentials';
+type AuthModalTab = 'browser' | 'quick' | 'paste' | 'credentials';
 
-const AUTH_MODAL_TABS: ReadonlyArray<{ id: AuthModalTab; label: string }> = [
-  { id: 'quick', label: 'Nhập nhanh (c_user & xs)' },
-  { id: 'paste', label: 'Dán Cookie / Tải tệp' },
-  { id: 'credentials', label: 'Tài khoản & Mật khẩu' }
-];
+function getBrowserLoginStageText(stage?: OverviewData['browserLoginStage']): string {
+  switch (stage) {
+    case 'launching':
+      return 'Đang mở trình duyệt...';
+    case 'waiting_login':
+      return 'Đang chờ bạn đăng nhập Facebook / 2FA trên cửa sổ trình duyệt...';
+    case 'extracting':
+      return 'Đang trích xuất cookie và thông tin trình duyệt...';
+    case 'closing':
+      return 'Đang đóng trình duyệt và kết nối MQTT...';
+    default:
+      return 'Đang chờ bạn đăng nhập Facebook / 2FA trên cửa sổ trình duyệt...';
+  }
+}
+
+function getAvailableAuthTabs(overview: OverviewData | null): Array<{ id: AuthModalTab; label: string }> {
+  const tabs: Array<{ id: AuthModalTab; label: string }> = [];
+  if (overview?.canUseLocalBrowserLogin === true) {
+    tabs.push({ id: 'browser', label: 'Trình duyệt thật (Khuyên dùng)' });
+  }
+  tabs.push(
+    { id: 'quick', label: 'Nhập nhanh (c_user & xs)' },
+    { id: 'paste', label: 'Dán Cookie / Tải tệp' }
+  );
+  if (overview?.allowCredentialLogin === true) {
+    tabs.push({ id: 'credentials', label: 'Tài khoản & Mật khẩu' });
+  }
+  return tabs;
+}
 
 async function readFileAsText(file: File): Promise<string> {
   if (typeof file.text === 'function') {
@@ -83,9 +109,9 @@ function getStatusMeta(status: RuntimeStatus): {
       };
     case 'LOGIN_OPEN':
       return {
-        label: 'Đang cập nhật Cookie (AppState)',
+        label: 'Đang chờ đăng nhập trình duyệt',
         description:
-          'Vui lòng dán chuỗi JSON Cookie (AppState) từ Cookie-Editor hoặc C3C FbState để kết nối phiên Messenger MQTT.',
+          'Cửa sổ trình duyệt đăng nhập Facebook đang mở. Hoàn tất đăng nhập (bao gồm 2FA/checkpoint nếu có) để hệ thống tự lấy cookie và chuyển sang kết nối MQTT.',
         badgeClass: 'bg-blue-50 text-blue-700 ring-1 ring-blue-600/20'
       };
     case 'PAUSED':
@@ -119,18 +145,24 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onAppStateModalOpenChange,
   onSaveAppState,
   onLoginWithCredentials,
+  onStartBrowserLogin,
+  onCancelBrowserLogin,
   onClearAppState,
   onStartHeadless,
   onTogglePause,
   onClearCache,
   onNavigateGroups
 }) => {
+  const availableAuthTabs = getAvailableAuthTabs(overview);
+  const defaultAuthTab: AuthModalTab =
+    overview?.canUseLocalBrowserLogin === true ? 'browser' : 'quick';
+
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
   const [internalModalOpen, setInternalModalOpen] = useState(false);
-  const [authModalTab, setAuthModalTab] = useState<AuthModalTab>('quick');
+  const [authModalTab, setAuthModalTab] = useState<AuthModalTab>(defaultAuthTab);
   const [quickCUser, setQuickCUser] = useState('');
   const [quickXs, setQuickXs] = useState('');
   const [quickDatr, setQuickDatr] = useState('');
@@ -139,12 +171,18 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   const [credEmail, setCredEmail] = useState('');
   const [credPassword, setCredPassword] = useState('');
+  const [freshBrowserLogin, setFreshBrowserLogin] = useState(false);
   const [appStateError, setAppStateError] = useState<string | null>(null);
   const [savingAppState, setSavingAppState] = useState(false);
+  const [cancellingBrowserLogin, setCancellingBrowserLogin] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const wasModalOpenRef = useRef(false);
 
   const isModalControlled = controlledModalOpen !== undefined;
   const appStateModalOpen = isModalControlled ? controlledModalOpen : internalModalOpen;
+  const activeAuthTab: AuthModalTab = availableAuthTabs.some((t) => t.id === authModalTab)
+    ? authModalTab
+    : defaultAuthTab;
 
   const resetAuthModalFields = () => {
     setQuickCUser('');
@@ -155,6 +193,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     setUploadedFileName(null);
     setCredEmail('');
     setCredPassword('');
+    setFreshBrowserLogin(false);
     setAppStateError(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -164,21 +203,49 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   useEffect(() => {
     if (!appStateModalOpen) {
       resetAuthModalFields();
-      setAuthModalTab('quick');
+      setAuthModalTab(defaultAuthTab);
+    } else if (!wasModalOpenRef.current) {
+      setAppStateError(null);
+      setAuthModalTab(defaultAuthTab);
     }
-  }, [appStateModalOpen]);
+    wasModalOpenRef.current = appStateModalOpen;
+  }, [appStateModalOpen, defaultAuthTab]);
 
   const setAppStateModalOpen = (open: boolean) => {
     if (!open) {
       resetAuthModalFields();
     } else {
       setAppStateError(null);
-      setAuthModalTab('quick');
+      setAuthModalTab(defaultAuthTab);
     }
     if (!isModalControlled) {
       setInternalModalOpen(open);
     }
     onAppStateModalOpenChange?.(open);
+  };
+
+  const handleCancelBrowserLoginClick = async () => {
+    if (!onCancelBrowserLogin || cancellingBrowserLogin) return;
+    setCancellingBrowserLogin(true);
+    setAppStateError(null);
+    setFeedback(null);
+    try {
+      await onCancelBrowserLogin();
+      setFeedback({
+        type: 'success',
+        text: 'Đã huỷ phiên đăng nhập trình duyệt.'
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Không thể huỷ phiên đăng nhập trình duyệt.';
+      if (appStateModalOpen) {
+        setAppStateError(msg);
+      } else {
+        setFeedback({ type: 'error', text: msg });
+      }
+    } finally {
+      setCancellingBrowserLogin(false);
+    }
   };
 
   const handleSelectAuthTab = (tab: AuthModalTab) => {
@@ -242,7 +309,48 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const handleAuthModalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (authModalTab === 'quick') {
+    if (activeAuthTab === 'browser') {
+      if (!onStartBrowserLogin) {
+        setAppStateError('Máy chủ chưa bật tính năng đăng nhập bằng trình duyệt cục bộ.');
+        return;
+      }
+
+      setSavingAppState(true);
+      setAppStateError(null);
+      setFeedback(null);
+      try {
+        const res = await onStartBrowserLogin({ freshLogin: freshBrowserLogin });
+        if (!res.ok) {
+          const detailSuffix = res.lastError ? ` (Chi tiết: ${res.lastError})` : '';
+          setAppStateError(
+            res.lastError
+              ? `Đăng nhập bằng trình duyệt chưa hoàn tất.${detailSuffix}`
+              : 'Phiên đăng nhập bằng trình duyệt đã bị huỷ hoặc chưa hoàn tất.'
+          );
+          return;
+        }
+
+        resetAuthModalFields();
+        setAppStateModalOpen(false);
+        setFeedback({
+          type: 'success',
+          text: res.botName
+            ? `Đã lấy cookie từ trình duyệt và kết nối MQTT thành công (${res.botName}).`
+            : 'Đã lấy cookie từ trình duyệt và kết nối Messenger MQTT thành công.'
+        });
+      } catch (err) {
+        setAppStateError(
+          err instanceof Error
+            ? err.message
+            : 'Không thể mở trình duyệt đăng nhập Facebook.'
+        );
+      } finally {
+        setSavingAppState(false);
+      }
+      return;
+    }
+
+    if (activeAuthTab === 'quick') {
       const cUser = quickCUser.trim();
       const xs = quickXs.trim();
       if (!cUser || !xs) {
@@ -292,7 +400,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       return;
     }
 
-    if (authModalTab === 'paste') {
+    if (activeAuthTab === 'paste') {
       const trimmed = appStateInput.trim();
       if (!trimmed) {
         setAppStateError(
@@ -453,6 +561,36 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </span>
               )}
             </div>
+            {overview.status === 'LOGIN_OPEN' && (
+              <div
+                role="status"
+                className="mt-2 flex flex-col gap-2.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-3 text-xs text-blue-950 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-blue-600" />
+                  <div>
+                    <p className="font-semibold text-blue-900">
+                      Đang đăng nhập Facebook qua trình duyệt
+                    </p>
+                    <p className="mt-0.5 text-blue-800">
+                      {getBrowserLoginStageText(overview.browserLoginStage)}
+                    </p>
+                  </div>
+                </div>
+                {onCancelBrowserLogin && (
+                  <button
+                    type="button"
+                    disabled={cancellingBrowserLogin}
+                    onClick={() => {
+                      void handleCancelBrowserLoginClick();
+                    }}
+                    className="shrink-0 cursor-pointer rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {cancellingBrowserLogin ? 'Đang huỷ...' : 'Huỷ đăng nhập'}
+                  </button>
+                )}
+              </div>
+            )}
             {overview.lastError && overview.status !== 'MONITORING' && (
               <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
                 <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
@@ -788,14 +926,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </button>
             </div>
 
-            {/* 3-Tab Switcher */}
+            {/* Dynamic Auth Tab Switcher */}
             <div
               role="tablist"
               aria-label="Phương thức kết nối Facebook"
-              className="grid grid-cols-1 gap-1.5 rounded-xl border border-slate-200 bg-slate-100/80 p-1 sm:grid-cols-3"
+              className={`grid grid-cols-1 gap-1.5 rounded-xl border border-slate-200 bg-slate-100/80 p-1 ${
+                availableAuthTabs.length === 4
+                  ? 'sm:grid-cols-4'
+                  : availableAuthTabs.length === 3
+                    ? 'sm:grid-cols-3'
+                    : 'sm:grid-cols-2'
+              }`}
             >
-              {AUTH_MODAL_TABS.map((tab) => {
-                const isSelected = authModalTab === tab.id;
+              {availableAuthTabs.map((tab) => {
+                const isSelected = activeAuthTab === tab.id;
                 return (
                   <button
                     key={tab.id}
@@ -831,10 +975,73 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               onSubmit={handleAuthModalSubmit}
               className="space-y-4"
               role="tabpanel"
-              id={`auth-panel-${authModalTab}`}
-              aria-labelledby={`auth-tab-${authModalTab}`}
+              id={`auth-panel-${activeAuthTab}`}
+              aria-labelledby={`auth-tab-${activeAuthTab}`}
             >
-              {authModalTab === 'quick' && (
+              {activeAuthTab === 'browser' && (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 text-xs leading-relaxed text-blue-950 space-y-2">
+                    <p className="font-semibold text-blue-900">
+                      Đăng nhập an toàn bằng trình duyệt thật trên máy
+                    </p>
+                    <p>
+                      Mở Google Chrome (hoặc Microsoft Edge) thật trên máy này để đăng nhập Facebook
+                      (hỗ trợ 2FA/checkpoint). Sau khi lấy cookie xong, trình duyệt tự đóng để tiết
+                      kiệm RAM và chạy MQTT trên cùng IP nhà.
+                    </p>
+                  </div>
+
+                  <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 hover:bg-slate-100/80">
+                    <input
+                      type="checkbox"
+                      checked={freshBrowserLogin}
+                      disabled={savingAppState || overview.status === 'LOGIN_OPEN'}
+                      onChange={(e) => setFreshBrowserLogin(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span>
+                      <span className="font-semibold text-slate-900">
+                        Đổi tài khoản khác (mở trang đăng nhập trống)
+                      </span>
+                      <span className="mt-0.5 block text-slate-500">
+                        Xoá phiên Facebook cũ trong profile trình duyệt của app trước khi mở để bạn
+                        tự chọn tài khoản muốn đăng nhập.
+                      </span>
+                    </span>
+                  </label>
+
+                  {(overview.status === 'LOGIN_OPEN' || savingAppState) && (
+                    <div
+                      role="status"
+                      className="flex flex-col gap-3 rounded-xl border border-blue-300 bg-blue-50 px-4 py-3 text-xs text-blue-950 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-blue-600" />
+                        <span className="font-medium">
+                          {getBrowserLoginStageText(
+                            overview.browserLoginStage ??
+                              (savingAppState ? 'launching' : null)
+                          )}
+                        </span>
+                      </div>
+                      {onCancelBrowserLogin && (
+                        <button
+                          type="button"
+                          disabled={cancellingBrowserLogin}
+                          onClick={() => {
+                            void handleCancelBrowserLoginClick();
+                          }}
+                          className="shrink-0 cursor-pointer rounded-lg border border-rose-300 bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {cancellingBrowserLogin ? 'Đang huỷ...' : 'Huỷ'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeAuthTab === 'quick' && (
                 <div className="space-y-4">
                   <ol className="space-y-1.5 rounded-xl border border-blue-200 bg-blue-50/70 p-4 text-xs leading-relaxed text-blue-950">
                     <li>
@@ -932,7 +1139,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </div>
               )}
 
-              {authModalTab === 'paste' && (
+              {activeAuthTab === 'paste' && (
                 <div className="space-y-3.5">
                   <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs text-slate-700 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -991,7 +1198,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </div>
               )}
 
-              {authModalTab === 'credentials' && (
+              {activeAuthTab === 'credentials' && (
                 <div className="space-y-4">
                   <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-950 space-y-1">
                     <p className="font-semibold text-amber-900">
@@ -1066,21 +1273,27 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   type="submit"
                   disabled={
                     savingAppState ||
-                    (authModalTab === 'quick'
-                      ? !quickCUser.trim() || !quickXs.trim()
-                      : authModalTab === 'paste'
-                        ? !appStateInput.trim()
-                        : !credEmail.trim() || credPassword.length === 0)
+                    (activeAuthTab === 'browser'
+                      ? !onStartBrowserLogin || overview.status === 'LOGIN_OPEN'
+                      : activeAuthTab === 'quick'
+                        ? !quickCUser.trim() || !quickXs.trim()
+                        : activeAuthTab === 'paste'
+                          ? !appStateInput.trim()
+                          : !credEmail.trim() || credPassword.length === 0)
                   }
                   className="cursor-pointer rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {savingAppState
-                    ? authModalTab === 'credentials'
-                      ? 'Đang đăng nhập Facebook...'
-                      : 'Đang lưu & Kết nối MQTT...'
-                    : authModalTab === 'credentials'
-                      ? 'Đăng nhập & Kết nối MQTT'
-                      : 'Lưu & Kết nối MQTT'}
+                    ? activeAuthTab === 'browser'
+                      ? 'Đang mở trình duyệt...'
+                      : activeAuthTab === 'credentials'
+                        ? 'Đang đăng nhập Facebook...'
+                        : 'Đang lưu & Kết nối MQTT...'
+                    : activeAuthTab === 'browser'
+                      ? 'Mở trình duyệt đăng nhập'
+                      : activeAuthTab === 'credentials'
+                        ? 'Đăng nhập & Kết nối MQTT'
+                        : 'Lưu & Kết nối MQTT'}
                 </button>
               </div>
             </form>

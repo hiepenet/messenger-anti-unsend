@@ -11,24 +11,24 @@ function getDefaultBrowserCandidates(): string[] {
   const localAppData = process.env.LOCALAPPDATA;
 
   const rawCandidates: string[] = [
-    path.win32.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    path.win32.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.win32.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.win32.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
   ];
 
   if (localAppData) {
     rawCandidates.push(
-      path.win32.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+      path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')
     );
   }
 
   rawCandidates.push(
-    path.win32.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    path.win32.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe')
+    path.win32.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.win32.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
   );
 
   if (localAppData) {
     rawCandidates.push(
-      path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')
+      path.win32.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
     );
   }
 
@@ -49,6 +49,9 @@ export function findAppBrowserExecutable(
 
 export function buildStartupRegistryArgs(enable: boolean, launcherPath: string): string[] {
   if (enable) {
+    const command = launcherPath.toLowerCase().endsWith('.vbs')
+      ? `wscript.exe //B //NoLogo "${launcherPath}"`
+      : `"${launcherPath}"`;
     return [
       'add',
       STARTUP_REG_KEY,
@@ -57,7 +60,7 @@ export function buildStartupRegistryArgs(enable: boolean, launcherPath: string):
       '/t',
       'REG_SZ',
       '/d',
-      `"${launcherPath}"`,
+      command,
       '/f',
     ];
   }

@@ -323,7 +323,7 @@ describe('Full QA Test Plan Simulation (MQTT + libSQL Stack on Isolated Temp Dat
     });
 
     const apiPort = new URL(app.dashboardUrl).port;
-    const wsClient = new WebSocket(`ws://127.0.0.1:${apiPort}/ws?token=${encodeURIComponent(secretAdminPassword)}`);
+    const wsClient = new WebSocket(`ws://127.0.0.1:${apiPort}/ws`);
     const wsEvents: WsServerEvent[] = [];
     wsClient.on('message', (data) => {
       wsEvents.push(JSON.parse(data.toString()) as WsServerEvent);
@@ -948,7 +948,24 @@ describe('Full QA Test Plan Simulation (MQTT + libSQL Stack on Isolated Temp Dat
         })
       ).rejects.toThrow(/401/);
 
-      const ws = await appServer.fastify.injectWS('/ws?token=remote-qa-password', {
+      // Raw ?token=<adminPassword> is now rejected (401)
+      await expect(
+        appServer.fastify.injectWS('/ws?token=remote-qa-password', {
+          socket: { remoteAddress: '198.51.100.77' } as never
+        })
+      ).rejects.toThrow(/401/);
+
+      // Authenticate via /api/auth/verify -> HttpOnly session cookie opens /ws cleanly
+      const verifyRemote = await appServer.fastify.inject({
+        method: 'POST',
+        url: '/api/auth/verify',
+        remoteAddress: '198.51.100.77',
+        payload: { password: 'remote-qa-password' }
+      });
+      expect(verifyRemote.statusCode).toBe(200);
+      const remoteCookie = String(verifyRemote.headers['set-cookie'] ?? '').split(';')[0]!;
+      const ws = await appServer.fastify.injectWS('/ws', {
+        headers: { cookie: remoteCookie },
         socket: { remoteAddress: '198.51.100.77' } as never
       });
       ws.terminate();

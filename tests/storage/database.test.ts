@@ -1,10 +1,14 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import v8 from 'node:v8';
 import vm from 'node:vm';
+import { createClient } from '@libsql/client';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { isEncryptedEnvelope, isHashedAdminPassword } from '../../src/security/secret-crypto.js';
+import type { BrowserProfile, FcaCookieEntry } from '../../src/messenger/mqtt-types.js';
 
 const remoteMockState = vi.hoisted(() => ({
   interceptRemoteToMemory: false,
@@ -841,5 +845,207 @@ describe('AppDatabase', () => {
     expect(pruned).toBe(1);
     expect((await db.listEventDeliveries()).map((d) => d.occurrenceKey)).toEqual(['main:new']);
     await expect(db.checkpointWal()).resolves.toBeUndefined();
+  });
+
+  it('encrypts __fbAppStateJson in SQLite when encryptionKey is provided and round-trips setSessionBundle with browserProfile', async () => {
+    const key = crypto.randomBytes(32);
+    const fileDbPath = path.join(tempDir, 'encrypted-session.db');
+    const cookies: FcaCookieEntry[] = [
+      { key: 'c_user', value: '100012345', domain: '.facebook.com', path: '/' },
+      { key: 'xs', value: 'super-secret-xs-token-value', domain: '.facebook.com', path: '/' }
+    ];
+    const browserProfile: BrowserProfile = {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36',
+      secChUa: '"Not/A)Brand";v="24", "Chromium";v="131", "Google Chrome";v="131"',
+      secChUaFullVersionList: '"Not/A)Brand";v="24.0.0.0", "Chromium";v="131.0.0.0", "Google Chrome";v="131.0.0.0"',
+      secChUaPlatform: '"Windows"',
+      secChUaPlatformVersion: '"15.0.0"',
+      capturedAt: 1_750_000_000_000
+    };
+
+    const encryptedDb = await AppDatabase.open(fileDbPath, { encryptionKey: key });
+    try {
+      await encryptedDb.setSessionBundle({ cookies, browserProfile });
+      expect(encryptedDb.getFbAppStateJson()).toBe(JSON.stringify(cookies));
+      expect(encryptedDb.getBrowserProfile()).toEqual(browserProfile);
+      expect(encryptedDb.getAppStateDecryptError()).toBeNull();
+
+      // Mutating returned profile does not mutate RAM cache
+      const profileCopy = encryptedDb.getBrowserProfile();
+      if (profileCopy) profileCopy.userAgent = 'MUTATED';
+      expect(encryptedDb.getBrowserProfile()?.userAgent).toBe(browserProfile.userAgent);
+    } finally {
+      encryptedDb.close();
+    }
+
+    const rawClient = createClient({ url: pathToFileURL(fileDbPath).href });
+    try {
+      const rs = await rawClient.execute({
+        sql: 'SELECT value FROM settings WHERE key = ?',
+        args: ['__fbAppStateJson']
+      });
+      const storedValue = String(rs.rows[0]?.value ?? '');
+      expect(storedValue).not.toContain('super-secret-xs-token-value');
+      expect(isEncryptedEnvelope(storedValue)).toBe(true);
+    } finally {
+      rawClient.close();
+    }
+
+    const reopened = await AppDatabase.open(fileDbPath, { encryptionKey: key });
+    try {
+      expect(reopened.getFbAppStateJson()).toBe(JSON.stringify(cookies));
+      expect(reopened.getBrowserProfile()).toEqual(browserProfile);
+      expect(reopened.getAppStateDecryptError()).toBeNull();
+
+      await reopened.setSessionBundle(null);
+      expect(reopened.getFbAppStateJson()).toBe('');
+      expect(reopened.getBrowserProfile()).toBeNull();
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('migrates legacy plaintext __fbAppStateJson and adminPassword on open()', async () => {
+    const key = crypto.randomBytes(32);
+    const fileDbPath = path.join(tempDir, 'legacy-migrate.db');
+    const cookies: FcaCookieEntry[] = [
+      { key: 'c_user', value: '1000555', domain: '.facebook.com', path: '/' },
+      { key: 'xs', value: 'legacy-xs-secret', domain: '.facebook.com', path: '/' }
+    ];
+
+    // Seed schema via open without encryption key, then insert legacy plaintext rows directly
+    const seedDb = await AppDatabase.open(fileDbPath);
+    seedDb.close();
+
+    const rawSeed = createClient({ url: pathToFileURL(fileDbPath).href });
+    try {
+      await rawSeed.batch(
+        [
+          {
+            sql: 'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+            args: ['__fbAppStateJson', JSON.stringify(cookies)]
+          },
+          {
+            sql: 'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+            args: ['adminPassword', JSON.stringify('legacy-pass-123')]
+          }
+        ],
+        'write'
+      );
+    } finally {
+      rawSeed.close();
+    }
+
+    const migratedDb = await AppDatabase.open(fileDbPath, { encryptionKey: key });
+    try {
+      expect(migratedDb.getFbAppStateJson()).toBe(JSON.stringify(cookies));
+      expect(migratedDb.getAppStateDecryptError()).toBeNull();
+      expect(migratedDb.verifyAdminPassword('legacy-pass-123')).toBe(true);
+      expect(migratedDb.verifyAdminPassword('wrong-pass')).toBe(false);
+      expect(isHashedAdminPassword(migratedDb.getSettings().adminPassword)).toBe(true);
+    } finally {
+      migratedDb.close();
+    }
+
+    const rawCheck = createClient({ url: pathToFileURL(fileDbPath).href });
+    try {
+      const rs = await rawCheck.execute({
+        sql: 'SELECT key, value FROM settings WHERE key IN (?, ?)',
+        args: ['__fbAppStateJson', 'adminPassword']
+      });
+      const map = new Map(rs.rows.map((r) => [String(r.key), String(r.value)]));
+      const storedAppState = map.get('__fbAppStateJson') ?? '';
+      const storedPassword = JSON.parse(map.get('adminPassword') ?? '""') as string;
+      expect(isEncryptedEnvelope(storedAppState)).toBe(true);
+      expect(storedAppState).not.toContain('legacy-xs-secret');
+      expect(isHashedAdminPassword(storedPassword)).toBe(true);
+      expect(storedPassword).not.toContain('legacy-pass-123');
+    } finally {
+      rawCheck.close();
+    }
+  });
+
+  it('does not crash open() when encryptionKey is wrong; reports getAppStateDecryptError()', async () => {
+    const rightKey = crypto.randomBytes(32);
+    const wrongKey = crypto.randomBytes(32);
+    const fileDbPath = path.join(tempDir, 'wrong-key.db');
+
+    const writer = await AppDatabase.open(fileDbPath, { encryptionKey: rightKey });
+    try {
+      await writer.setSessionBundle({
+        cookies: [
+          { key: 'c_user', value: '1000888', domain: '.facebook.com', path: '/' },
+          { key: 'xs', value: 'secret-xs', domain: '.facebook.com', path: '/' }
+        ]
+      });
+    } finally {
+      writer.close();
+    }
+
+    const reopenedWrong = await AppDatabase.open(fileDbPath, { encryptionKey: wrongKey });
+    try {
+      expect(reopenedWrong.getFbAppStateJson()).toBe('');
+      expect(reopenedWrong.getBrowserProfile()).toBeNull();
+      expect(reopenedWrong.getAppStateDecryptError()).toBeTruthy();
+    } finally {
+      reopenedWrong.close();
+    }
+  });
+
+  it('hashes adminPassword on updateSettings() and verifies via verifyAdminPassword()', async () => {
+    await db.updateSettings({ adminPassword: 'my-strong-password' });
+    const storedHash = db.getSettings().adminPassword;
+    expect(isHashedAdminPassword(storedHash)).toBe(true);
+    expect(storedHash).not.toContain('my-strong-password');
+    expect(db.verifyAdminPassword('my-strong-password')).toBe(true);
+    expect(db.verifyAdminPassword('incorrect')).toBe(false);
+
+    // Passing empty string clears adminPassword
+    await db.updateSettings({ adminPassword: '' });
+    expect(db.getSettings().adminPassword).toBe('');
+    expect(db.verifyAdminPassword('')).toBe(false);
+    expect(db.verifyAdminPassword('my-strong-password')).toBe(false);
+  });
+
+  it('preserves existing browserProfile when setFbAppStateJson updates cookies', async () => {
+    const key = crypto.randomBytes(32);
+    const fileDbPath = path.join(tempDir, 'preserve-profile.db');
+    const browserProfile: BrowserProfile = {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36',
+      secChUa: '"Not/A)Brand";v="24", "Chromium";v="131", "Google Chrome";v="131"',
+      secChUaFullVersionList: '"Not/A)Brand";v="24.0.0.0", "Chromium";v="131.0.0.0", "Google Chrome";v="131.0.0.0"',
+      secChUaPlatform: '"Windows"',
+      secChUaPlatformVersion: '"15.0.0"',
+      capturedAt: 1_750_000_000_123
+    };
+    const updatedCookies: FcaCookieEntry[] = [
+      { key: 'c_user', value: '1000999', domain: '.facebook.com', path: '/' },
+      { key: 'xs', value: 'refreshed-xs-token', domain: '.facebook.com', path: '/' }
+    ];
+
+    const writer = await AppDatabase.open(fileDbPath, { encryptionKey: key });
+    try {
+      await writer.setSessionBundle({
+        cookies: [
+          { key: 'c_user', value: '1000999', domain: '.facebook.com', path: '/' },
+          { key: 'xs', value: 'initial-xs-token', domain: '.facebook.com', path: '/' }
+        ],
+        browserProfile
+      });
+      await writer.setFbAppStateJson(JSON.stringify(updatedCookies));
+      expect(writer.getFbAppStateJson()).toBe(JSON.stringify(updatedCookies));
+      expect(writer.getBrowserProfile()).toEqual(browserProfile);
+    } finally {
+      writer.close();
+    }
+
+    const reopened = await AppDatabase.open(fileDbPath, { encryptionKey: key });
+    try {
+      expect(reopened.getFbAppStateJson()).toBe(JSON.stringify(updatedCookies));
+      expect(reopened.getBrowserProfile()).toEqual(browserProfile);
+      expect(reopened.getAppStateDecryptError()).toBeNull();
+    } finally {
+      reopened.close();
+    }
   });
 });

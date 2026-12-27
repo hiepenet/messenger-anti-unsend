@@ -84,6 +84,9 @@ export interface OverviewData {
   listeningEnabled: boolean;
   hasAdminPassword: boolean;
   hasAppState: boolean;
+  canUseLocalBrowserLogin?: boolean;
+  allowCredentialLogin?: boolean;
+  browserLoginStage?: 'launching' | 'waiting_login' | 'extracting' | 'closing' | null;
   lastError?: string | null;
   lastErrorAt?: number | null;
   storageMode: StorageMode;
@@ -112,37 +115,26 @@ export class UnauthorizedError extends Error {
 }
 
 export function getSavedAdminToken(): string {
-  try {
-    return window.localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
-  } catch {
-    return '';
-  }
+  return '';
 }
 
-export function setSavedAdminToken(token: string): void {
+export function setSavedAdminToken(_token?: string): void {
   try {
-    if (token) {
-      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
-    } else {
-      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
+    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
   } catch {
     // Ignore storage errors in restricted contexts
   }
 }
 
 async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = getSavedAdminToken();
   const headers = new Headers(init.headers);
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
   if (init.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
   const response = await fetch(path, {
     ...init,
+    credentials: 'same-origin',
     headers
   });
 
@@ -167,6 +159,7 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
 export async function verifyAdminPassword(password: string): Promise<{ ok: boolean }> {
   const response = await fetch('/api/auth/verify', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password })
   });
@@ -174,8 +167,21 @@ export async function verifyAdminPassword(password: string): Promise<{ ok: boole
   if (!response.ok || !data.ok) {
     throw new Error(data.error ?? 'Mật khẩu quản trị không chính xác');
   }
-  setSavedAdminToken(password);
+  setSavedAdminToken('');
   return { ok: true };
+}
+
+export async function logoutAdminSession(): Promise<{ ok: boolean }> {
+  const response = await fetch('/api/auth/logout', {
+    method: 'POST',
+    credentials: 'same-origin'
+  });
+  const data = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  if (!response.ok) {
+    throw new Error(data.error ?? `Yêu cầu thất bại (HTTP ${response.status})`);
+  }
+  setSavedAdminToken('');
+  return { ok: Boolean(data.ok ?? true) };
 }
 
 export function fetchOverview(): Promise<OverviewData> {
@@ -199,6 +205,25 @@ export function loginWithCredentials(
   return apiRequest<SessionAuthResponse>('/api/session/credentials', {
     method: 'POST',
     body: JSON.stringify({ email, password })
+  });
+}
+
+export function startBrowserLogin(options?: {
+  freshLogin?: boolean;
+}): Promise<SessionAuthResponse> {
+  return apiRequest<SessionAuthResponse>('/api/session/browser-login', {
+    method: 'POST',
+    body: JSON.stringify({ freshLogin: Boolean(options?.freshLogin) })
+  });
+}
+
+export function cancelBrowserLogin(): Promise<{
+  ok: boolean;
+  status: RuntimeStatus;
+}> {
+  return apiRequest('/api/session/browser-login/cancel', {
+    method: 'POST',
+    body: '{}'
   });
 }
 
@@ -408,9 +433,7 @@ export function connectRealtimeSocket(callbacks: {
   const connect = () => {
     if (closedByCaller) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const token = getSavedAdminToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    const wsUrl = `${protocol}//${window.location.host}/ws${qs}`;
+    const wsUrl = `${protocol}//${window.location.host}/ws`;
 
     socket = new WebSocket(wsUrl);
 

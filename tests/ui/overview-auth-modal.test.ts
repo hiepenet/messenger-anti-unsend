@@ -3,8 +3,15 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelBrowserLogin,
+  connectRealtimeSocket,
+  fetchOverview,
+  getSavedAdminToken,
   loginWithCredentials,
+  logoutAdminSession,
   saveSessionAppState,
+  startBrowserLogin,
+  verifyAdminPassword,
   type OverviewData,
   type SaveAppStatePayload,
   type SessionAuthResponse
@@ -64,7 +71,131 @@ describe('Session auth API helpers & OverviewView 3-tab auth modal', () => {
       root.unmount();
     });
     container.remove();
+    window.localStorage.clear();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('verifyAdminPassword uses credentials same-origin and does not store password in localStorage', async () => {
+    window.localStorage.setItem('au_admin_token', 'legacy-secret');
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await verifyAdminPassword('my-admin-pw');
+    expect(res).toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/auth/verify',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin',
+        body: JSON.stringify({ password: 'my-admin-pw' })
+      })
+    );
+    expect(window.localStorage.getItem('au_admin_token')).toBeNull();
+    expect(getSavedAdminToken()).toBe('');
+  });
+
+  it('logoutAdminSession calls /api/auth/logout with credentials same-origin and apiRequest omits Authorization Bearer', async () => {
+    window.localStorage.setItem('au_admin_token', 'legacy-token');
+    const fetchMock = vi.fn(async (url: string) =>
+      new Response(
+        JSON.stringify(url === '/api/auth/logout' ? { ok: true } : baseOverview),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchOverview();
+    const overviewCall = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(overviewCall[0]).toBe('/api/overview');
+    expect(overviewCall[1].credentials).toBe('same-origin');
+    const headers = overviewCall[1].headers as Headers;
+    expect(headers.get('Authorization')).toBeNull();
+
+    const logoutRes = await logoutAdminSession();
+    expect(logoutRes).toEqual({ ok: true });
+    const logoutCall = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(logoutCall[0]).toBe('/api/auth/logout');
+    expect(logoutCall[1].method).toBe('POST');
+    expect(logoutCall[1].credentials).toBe('same-origin');
+    expect(window.localStorage.getItem('au_admin_token')).toBeNull();
+  });
+
+  it('connectRealtimeSocket connects to /ws without ?token= query string even when legacy token exists', () => {
+    window.localStorage.setItem('au_admin_token', 'legacy-pw-should-not-leak');
+    const createdUrls: string[] = [];
+
+    class FakeWebSocket {
+      url: string;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        createdUrls.push(url);
+      }
+      close() {}
+    }
+
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket);
+    const disconnect = connectRealtimeSocket({
+      onEvent: () => {},
+      onConnectionChange: () => {}
+    });
+    disconnect();
+
+    expect(createdUrls).toHaveLength(1);
+    expect(createdUrls[0]).toMatch(/^wss?:\/\/.+\/ws$/);
+    expect(createdUrls[0]).not.toContain('?token=');
+    expect(createdUrls[0]).not.toContain('legacy-pw-should-not-leak');
+  });
+
+  it('startBrowserLogin and cancelBrowserLogin call their respective session endpoints', async () => {
+    const fetchMock = vi.fn(async (url: string) =>
+      new Response(
+        JSON.stringify(
+          url === '/api/session/browser-login'
+            ? {
+                ok: true,
+                status: 'MONITORING',
+                botName: 'Local Bot',
+                botSenderKey: '1000555',
+                hasAppState: true
+              }
+            : { ok: true, status: 'STOPPED' }
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const startRes = await startBrowserLogin();
+    expect(startRes.ok).toBe(true);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/session/browser-login',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin'
+      })
+    );
+
+    const cancelRes = await cancelBrowserLogin();
+    expect(cancelRes).toEqual({ ok: true, status: 'STOPPED' });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/session/browser-login/cancel',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin'
+      })
+    );
   });
 
   it('serializes string and quickCookies in saveSessionAppState and posts credentials in loginWithCredentials', async () => {
@@ -119,7 +250,7 @@ describe('Session auth API helpers & OverviewView 3-tab auth modal', () => {
     await act(async () => {
       root.render(
         React.createElement(OverviewView, {
-          overview: baseOverview,
+          overview: { ...baseOverview, allowCredentialLogin: true },
           appStateModalOpen: true,
           onSaveAppState,
           onLoginWithCredentials: vi.fn(),
@@ -262,7 +393,7 @@ describe('Session auth API helpers & OverviewView 3-tab auth modal', () => {
     await act(async () => {
       root.render(
         React.createElement(OverviewView, {
-          overview: baseOverview,
+          overview: { ...baseOverview, allowCredentialLogin: true },
           appStateModalOpen: true,
           onAppStateModalOpenChange,
           onSaveAppState: vi.fn(),
@@ -363,7 +494,7 @@ describe('Session auth API helpers & OverviewView 3-tab auth modal', () => {
 
   it('clears sensitive inputs and resets to default Quick tab when controlled appStateModalOpen closes and reopens externally', async () => {
     const props = {
-      overview: baseOverview,
+      overview: { ...baseOverview, allowCredentialLogin: true },
       onSaveAppState: vi.fn(async () => ({
         ok: true,
         status: 'MONITORING' as const,
@@ -423,5 +554,110 @@ describe('Session auth API helpers & OverviewView 3-tab auth modal', () => {
     });
     expect(container.querySelector<HTMLInputElement>('#fb-cred-email-input')!.value).toBe('');
     expect(container.querySelector<HTMLInputElement>('#fb-cred-password-input')!.value).toBe('');
+  });
+
+  it('defaults to local browser tab when canUseLocalBrowserLogin is true, hides credentials tab when disabled, and triggers onStartBrowserLogin', async () => {
+    const onStartBrowserLogin = vi.fn<() => Promise<SessionAuthResponse>>(async () => ({
+      ok: true,
+      status: 'MONITORING',
+      botName: 'Browser Bot',
+      botSenderKey: '1000444',
+      hasAppState: true
+    }));
+
+    await act(async () => {
+      root.render(
+        React.createElement(OverviewView, {
+          overview: {
+            ...baseOverview,
+            canUseLocalBrowserLogin: true,
+            allowCredentialLogin: false
+          },
+          appStateModalOpen: true,
+          onSaveAppState: vi.fn(),
+          onStartBrowserLogin,
+          onCancelBrowserLogin: vi.fn(async () => {}),
+          onClearAppState: async () => {},
+          onStartHeadless: async () => ({ ok: true, status: 'MONITORING' as const }),
+          onTogglePause: async () => {},
+          onClearCache: async () => ({ deletedMessages: 0, freedBytes: 0 }),
+          onNavigateGroups: () => {}
+        })
+      );
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs).toHaveLength(3);
+    expect(tabs[0]!.textContent).toContain('Trình duyệt thật (Khuyên dùng)');
+    expect(tabs[0]!.getAttribute('aria-selected')).toBe('true');
+    expect(tabs.some((t) => t.textContent?.includes('Tài khoản & Mật khẩu'))).toBe(false);
+    expect(container.textContent).toContain('Google Chrome (hoặc Microsoft Edge) thật');
+
+    const freshCheckbox = container.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(freshCheckbox).not.toBeNull();
+    expect(freshCheckbox!.checked).toBe(false);
+    await act(async () => {
+      freshCheckbox!.click();
+    });
+    expect(freshCheckbox!.checked).toBe(true);
+
+    const openBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.includes('Mở trình duyệt đăng nhập')
+    )!;
+    expect(openBtn).toBeDefined();
+    await act(async () => {
+      openBtn.click();
+    });
+    expect(onStartBrowserLogin).toHaveBeenCalledTimes(1);
+    expect(onStartBrowserLogin).toHaveBeenCalledWith({ freshLogin: true });
+  });
+
+  it('displays waiting login/2FA progress and triggers onCancelBrowserLogin when status is LOGIN_OPEN', async () => {
+    const onCancelBrowserLogin = vi.fn<() => Promise<void>>(async () => {});
+
+    await act(async () => {
+      root.render(
+        React.createElement(OverviewView, {
+          overview: {
+            ...baseOverview,
+            status: 'LOGIN_OPEN',
+            canUseLocalBrowserLogin: true,
+            allowCredentialLogin: false,
+            browserLoginStage: 'waiting_login'
+          },
+          appStateModalOpen: true,
+          onSaveAppState: vi.fn(),
+          onStartBrowserLogin: vi.fn(),
+          onCancelBrowserLogin,
+          onClearAppState: async () => {},
+          onStartHeadless: async () => ({ ok: true, status: 'MONITORING' as const }),
+          onTogglePause: async () => {},
+          onClearCache: async () => ({ deletedMessages: 0, freedBytes: 0 }),
+          onNavigateGroups: () => {}
+        })
+      );
+    });
+
+    expect(container.textContent).toContain(
+      'Đang chờ bạn đăng nhập Facebook / 2FA trên cửa sổ trình duyệt...'
+    );
+
+    const modalCancelBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')
+    ).find((btn) => btn.textContent?.trim() === 'Huỷ')!;
+    expect(modalCancelBtn).toBeDefined();
+    await act(async () => {
+      modalCancelBtn.click();
+    });
+    expect(onCancelBrowserLogin).toHaveBeenCalledTimes(1);
+
+    const bannerCancelBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('section button')
+    ).find((btn) => btn.textContent?.trim() === 'Huỷ đăng nhập')!;
+    expect(bannerCancelBtn).toBeDefined();
+    await act(async () => {
+      bannerCancelBtn.click();
+    });
+    expect(onCancelBrowserLogin).toHaveBeenCalledTimes(2);
   });
 });

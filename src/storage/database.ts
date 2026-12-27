@@ -2,6 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createClient, type Client, type InStatement, type InValue, type Row } from '@libsql/client';
+import {
+  normalizeFcaCookieEntry,
+  type BrowserProfile,
+  type FcaCookieEntry,
+  type PersistedSessionBundle
+} from '../messenger/mqtt-types.js';
+import {
+  decryptSecret,
+  encryptSecret,
+  hashAdminPassword,
+  isEncryptedEnvelope,
+  isHashedAdminPassword,
+  verifyAdminPassword as verifyStoredAdminPassword
+} from '../security/secret-crypto.js';
 import type {
   AppSettings,
   CachedAttachment,
@@ -52,6 +66,8 @@ export type UpdateScheduledEventPatch = Partial<Omit<ScheduledEvent, 'id' | 'cre
 
 const FB_APPSTATE_KEY = '__fbAppStateJson';
 const DELETE_BATCH_SIZE = 200;
+const ENCRYPTION_KEY_BYTE_LENGTH = 32;
+const MISSING_KEY_DECRYPT_ERROR = 'Dữ liệu phiên đã được mã hoá nhưng thiếu khoá giải mã.';
 
 const DEFAULT_SETTINGS: AppSettings = {
   listeningEnabled: true,
@@ -144,24 +160,96 @@ function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ');
 }
 
+function isValidBrowserProfile(raw: unknown): raw is BrowserProfile {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return false;
+  }
+  const candidate = raw as Record<string, unknown>;
+  return (
+    typeof candidate.userAgent === 'string' &&
+    candidate.userAgent.trim().length > 0 &&
+    typeof candidate.secChUa === 'string' &&
+    typeof candidate.secChUaFullVersionList === 'string' &&
+    typeof candidate.secChUaPlatform === 'string' &&
+    typeof candidate.secChUaPlatformVersion === 'string' &&
+    typeof candidate.capturedAt === 'number' &&
+    Number.isFinite(candidate.capturedAt)
+  );
+}
+
+function parseAppStatePayload(plaintext: string): {
+  fbAppStateJson: string;
+  browserProfile: BrowserProfile | null;
+} {
+  try {
+    const parsed: unknown = JSON.parse(plaintext);
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      Array.isArray((parsed as Record<string, unknown>).cookies)
+    ) {
+      const obj = parsed as Record<string, unknown>;
+      return {
+        fbAppStateJson: JSON.stringify(obj.cookies),
+        browserProfile: isValidBrowserProfile(obj.browserProfile)
+          ? { ...obj.browserProfile }
+          : null
+      };
+    }
+    if (Array.isArray(parsed)) {
+      return {
+        fbAppStateJson: JSON.stringify(parsed),
+        browserProfile: null
+      };
+    }
+  } catch {
+    // Non-JSON payload; keep plaintext as-is
+  }
+  return {
+    fbAppStateJson: plaintext,
+    browserProfile: null
+  };
+}
+
 export class AppDatabase {
   private readonly client: Client;
   private readonly storageMode: StorageMode;
   private readonly isInMemory: boolean;
+  private readonly encryptionKey: Buffer | null;
 
   private settingsCache: AppSettings = { ...DEFAULT_SETTINGS };
   private fbAppStateJsonCache = '';
+  private browserProfileCache: BrowserProfile | null = null;
+  private appStateDecryptError: string | null = null;
   private groupsCache = new Map<string, GroupRecord>();
   private ignoredUsersCache: IgnoredUserRule[] = [];
   private nextEventWakeAtMs: number | null = null;
 
-  private constructor(client: Client, storageMode: StorageMode, isInMemory: boolean) {
+  private constructor(
+    client: Client,
+    storageMode: StorageMode,
+    isInMemory: boolean,
+    encryptionKey: Buffer | null
+  ) {
     this.client = client;
     this.storageMode = storageMode;
     this.isInMemory = isInMemory;
+    this.encryptionKey = encryptionKey;
   }
 
-  static async open(target: string | { url: string; authToken?: string }): Promise<AppDatabase> {
+  static async open(
+    target: string | { url: string; authToken?: string },
+    options?: { encryptionKey?: Buffer }
+  ): Promise<AppDatabase> {
+    const encryptionKey = options?.encryptionKey ?? null;
+    if (
+      encryptionKey !== null &&
+      (!Buffer.isBuffer(encryptionKey) || encryptionKey.length !== ENCRYPTION_KEY_BYTE_LENGTH)
+    ) {
+      throw new Error('Khoá mã hoá phải có độ dài đúng 32 byte.');
+    }
+
     const resolved = resolveDatabaseTarget(target);
     const client = createClient(
       resolved.storageMode === 'turso'
@@ -169,7 +257,7 @@ export class AppDatabase {
         : { url: resolved.url, concurrency: 1, timeout: 5000 }
     );
 
-    const db = new AppDatabase(client, resolved.storageMode, resolved.isInMemory);
+    const db = new AppDatabase(client, resolved.storageMode, resolved.isInMemory, encryptionKey);
     try {
       await db.initSchema();
       await db.hydrateCaches();
@@ -344,12 +432,12 @@ export class AppDatabase {
 
     const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS };
     const record = mergedSettings as unknown as Record<string, unknown>;
-    let fbAppStateJson = '';
+    let rawAppState = '';
     for (const row of settingsRs.rows) {
       const key = String(row.key);
       const val = String(row.value);
       if (key === FB_APPSTATE_KEY) {
-        fbAppStateJson = val;
+        rawAppState = val;
       } else if (Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) {
         try {
           record[key] = JSON.parse(val);
@@ -358,8 +446,64 @@ export class AppDatabase {
         }
       }
     }
+
+    const migrationStmts: InStatement[] = [];
+    let nextFbAppStateJson = '';
+    let nextBrowserProfile: BrowserProfile | null = null;
+    let nextDecryptError: string | null = null;
+
+    if (rawAppState.trim().length > 0) {
+      if (this.encryptionKey) {
+        try {
+          const { plaintext, wasLegacyPlaintext } = decryptSecret(rawAppState, this.encryptionKey);
+          const parsed = parseAppStatePayload(plaintext);
+          nextFbAppStateJson = parsed.fbAppStateJson;
+          nextBrowserProfile = parsed.browserProfile;
+          if (wasLegacyPlaintext) {
+            migrationStmts.push({
+              sql: `INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+              args: [FB_APPSTATE_KEY, encryptSecret(plaintext, this.encryptionKey)]
+            });
+          }
+        } catch (err) {
+          nextFbAppStateJson = '';
+          nextBrowserProfile = null;
+          nextDecryptError = err instanceof Error ? err.message : String(err);
+        }
+      } else if (isEncryptedEnvelope(rawAppState)) {
+        nextFbAppStateJson = '';
+        nextBrowserProfile = null;
+        nextDecryptError = MISSING_KEY_DECRYPT_ERROR;
+      } else {
+        const parsed = parseAppStatePayload(rawAppState);
+        nextFbAppStateJson = parsed.fbAppStateJson;
+        nextBrowserProfile = parsed.browserProfile;
+      }
+    }
+
+    if (
+      typeof mergedSettings.adminPassword === 'string' &&
+      mergedSettings.adminPassword.trim().length > 0 &&
+      !isHashedAdminPassword(mergedSettings.adminPassword)
+    ) {
+      const hashedPassword = hashAdminPassword(mergedSettings.adminPassword);
+      mergedSettings.adminPassword = hashedPassword;
+      migrationStmts.push({
+        sql: `INSERT INTO settings (key, value) VALUES (?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        args: ['adminPassword', JSON.stringify(hashedPassword)]
+      });
+    }
+
+    if (migrationStmts.length > 0) {
+      await this.client.batch(migrationStmts, 'write');
+    }
+
     this.settingsCache = mergedSettings;
-    this.fbAppStateJsonCache = fbAppStateJson;
+    this.fbAppStateJsonCache = nextFbAppStateJson;
+    this.browserProfileCache = nextBrowserProfile;
+    this.appStateDecryptError = nextDecryptError;
 
     this.groupsCache.clear();
     for (const row of groupsRs.rows) {
@@ -410,6 +554,18 @@ export class AppDatabase {
     return this.fbAppStateJsonCache;
   }
 
+  getBrowserProfile(): BrowserProfile | null {
+    return this.browserProfileCache ? { ...this.browserProfileCache } : null;
+  }
+
+  getAppStateDecryptError(): string | null {
+    return this.appStateDecryptError;
+  }
+
+  verifyAdminPassword(candidate: string): boolean {
+    return verifyStoredAdminPassword(candidate, this.settingsCache.adminPassword);
+  }
+
   listGroups(): GroupRecord[] {
     const items = Array.from(this.groupsCache.values(), (g) => ({ ...g }));
     items.sort((a, b) => {
@@ -443,12 +599,20 @@ export class AppDatabase {
 
     for (const [key, val] of Object.entries(patch)) {
       if (val !== undefined && Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) {
+        let valueToPersist: unknown = val;
+        if (key === 'adminPassword' && typeof val === 'string') {
+          if (val.trim().length === 0) {
+            valueToPersist = '';
+          } else if (!isHashedAdminPassword(val)) {
+            valueToPersist = hashAdminPassword(val);
+          }
+        }
         stmts.push({
           sql: `INSERT INTO settings (key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-          args: [key, JSON.stringify(val)]
+          args: [key, JSON.stringify(valueToPersist)]
         });
-        nextRecord[key] = val;
+        nextRecord[key] = valueToPersist;
       }
     }
 
@@ -459,13 +623,73 @@ export class AppDatabase {
     return this.getSettings();
   }
 
-  async setFbAppStateJson(raw: string): Promise<void> {
+  async setSessionBundle(
+    bundle: { cookies: FcaCookieEntry[]; browserProfile?: BrowserProfile } | null
+  ): Promise<void> {
+    if (!bundle || bundle.cookies.length === 0) {
+      await this.client.execute({
+        sql: `INSERT INTO settings (key, value) VALUES (?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        args: [FB_APPSTATE_KEY, '']
+      });
+      this.fbAppStateJsonCache = '';
+      this.browserProfileCache = null;
+      this.appStateDecryptError = null;
+      return;
+    }
+
+    const browserProfile = bundle.browserProfile ? { ...bundle.browserProfile } : null;
+    const payload: PersistedSessionBundle = browserProfile
+      ? { cookies: bundle.cookies, browserProfile }
+      : { cookies: bundle.cookies };
+    const serialized = JSON.stringify(payload);
+    const valueToStore = this.encryptionKey
+      ? encryptSecret(serialized, this.encryptionKey)
+      : serialized;
+
     await this.client.execute({
       sql: `INSERT INTO settings (key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      args: [FB_APPSTATE_KEY, raw]
+      args: [FB_APPSTATE_KEY, valueToStore]
+    });
+    this.fbAppStateJsonCache = JSON.stringify(bundle.cookies);
+    this.browserProfileCache = browserProfile;
+    this.appStateDecryptError = null;
+  }
+
+  async setFbAppStateJson(raw: string): Promise<void> {
+    if (raw.trim() === '') {
+      await this.setSessionBundle(null);
+      return;
+    }
+
+    let serializedToStore = raw;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.every((item) => normalizeFcaCookieEntry(item) !== null)) {
+        const payload: PersistedSessionBundle = this.browserProfileCache
+          ? {
+              cookies: parsed as FcaCookieEntry[],
+              browserProfile: { ...this.browserProfileCache }
+            }
+          : { cookies: parsed as FcaCookieEntry[] };
+        serializedToStore = JSON.stringify(payload);
+      }
+    } catch {
+      // Non-JSON payload; persist raw string as-is (encrypted if encryptionKey is set)
+    }
+
+    const valueToStore = this.encryptionKey
+      ? encryptSecret(serializedToStore, this.encryptionKey)
+      : serializedToStore;
+
+    await this.client.execute({
+      sql: `INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      args: [FB_APPSTATE_KEY, valueToStore]
     });
     this.fbAppStateJsonCache = raw;
+    this.appStateDecryptError = null;
   }
 
   // --- Groups ---

@@ -404,11 +404,19 @@ export class MqttBotEngine implements EventMessageSender {
       downloadPromise = (async () => {
         try {
           const cookieHeader = this.buildCookieHeader(client);
+          const userAgent = this.sessionManager.getBrowserProfile?.()?.userAgent;
+          const dlOptions =
+            cookieHeader || userAgent
+              ? {
+                  ...(cookieHeader ? { cookieHeader } : {}),
+                  ...(userAgent ? { userAgent } : {})
+                }
+              : undefined;
           const result = await this.downloader.downloadAttachments(
             event.threadId,
             event.messageId,
             mediaAttachments,
-            cookieHeader ? { cookieHeader } : undefined
+            dlOptions
           );
           if (!this.started || epoch !== this.runEpoch) {
             return;

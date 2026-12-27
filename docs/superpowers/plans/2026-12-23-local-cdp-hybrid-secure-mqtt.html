@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kế hoạch triển khai: Hybrid Cục bộ (Chrome/Edge CDP + MQTT An toàn)</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      --doc-bg: var(--background, #f8fafc);
+      --doc-surface: var(--card, #ffffff);
+      --doc-subtle: var(--sidebar, #f1f5f9);
+      --doc-border: var(--border, #e2e8f0);
+      --doc-card-border: var(--card-border, #e2e8f0);
+      --doc-text: var(--foreground, #0f172a);
+      --doc-muted: var(--muted-foreground, #475569);
+      --doc-accent: var(--primary, #2563eb);
+      --doc-accent-fg: var(--primary-foreground, #ffffff);
+      --doc-link: var(--link, #2563eb);
+      --doc-success: var(--success, #16a34a);
+      --doc-warning: var(--warning, #d97706);
+      --doc-error: var(--error, #dc2626);
+      --doc-code-bg: var(--content, #f1f5f9);
+      --doc-code-fg: var(--code-foreground, #0f172a);
+      --doc-radius: 10px;
+      --doc-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --doc-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+      margin: 0;
+      padding: 0;
+      background: var(--doc-bg);
+      color: var(--doc-text);
+      font-family: var(--doc-font);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      body {
+        --doc-bg: var(--background, #0b1120);
+        --doc-surface: var(--card, #111827);
+        --doc-subtle: var(--sidebar, #1e293b);
+        --doc-border: var(--border, #334155);
+        --doc-card-border: var(--card-border, #334155);
+        --doc-text: var(--foreground, #f1f5f9);
+        --doc-muted: var(--muted-foreground, #94a3b8);
+        --doc-accent: var(--primary, #60a5fa);
+        --doc-accent-fg: var(--primary-foreground, #0b1120);
+        --doc-link: var(--link, #60a5fa);
+        --doc-success: var(--success, #4ade80);
+        --doc-warning: var(--warning, #fbbf24);
+        --doc-error: var(--error, #f87171);
+        --doc-code-bg: var(--content, #1e293b);
+        --doc-code-fg: var(--code-foreground, #e2e8f0);
+      }
+    }
+
+    a { color: var(--doc-link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .shell {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 24px;
+    }
+
+    @media (min-width: 1024px) {
+      .shell {
+        grid-template-columns: 240px minmax(0, 1fr);
+        padding: 32px 28px 72px;
+        gap: 32px;
+        align-items: start;
+      }
+    }
+
+    .toc-desktop { display: none; }
+
+    @media (min-width: 1024px) {
+      .toc-desktop {
+        display: block;
+        position: sticky;
+        top: 24px;
+        background: var(--doc-surface);
+        border: 1px solid var(--doc-card-border);
+        border-radius: var(--doc-radius);
+        padding: 16px;
+        max-height: calc(100vh - 48px);
+        overflow-y: auto;
+      }
+      .toc-mobile { display: none; }
+    }
+
+    .toc-mobile {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 12px 16px;
+    }
+
+    .toc-mobile summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--doc-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .toc-title {
+      margin: 0 0 10px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--doc-muted);
+    }
+
+    .toc-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .toc-list a {
+      display: block;
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--doc-muted);
+      line-height: 1.4;
+    }
+
+    .toc-list a:hover {
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+      text-decoration: none;
+    }
+
+    .content { min-width: 0; display: flex; flex-direction: column; gap: 24px; }
+
+    .doc-header {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 24px;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+    }
+
+    .badge--accent {
+      background: color-mix(in srgb, var(--doc-accent) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-accent) 35%, transparent);
+      color: var(--doc-accent);
+    }
+
+    .badge--success {
+      background: color-mix(in srgb, var(--doc-success) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-success) 35%, transparent);
+      color: var(--doc-success);
+    }
+
+    h1 {
+      margin: 0 0 10px;
+      font-size: 25px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--doc-muted);
+      font-size: 15px;
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--doc-border);
+    }
+
+    .meta-item dt {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      margin-bottom: 2px;
+    }
+
+    .meta-item dd { margin: 0; font-size: 14px; font-weight: 500; }
+
+    .progress-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--doc-border);
+    }
+
+    .progress-track {
+      flex: 1;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--doc-subtle);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--doc-accent);
+      transition: width 0.2s ease;
+    }
+
+    .progress-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--doc-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .section {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 22px 24px;
+      scroll-margin-top: 20px;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 19px;
+      line-height: 1.3;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--doc-border);
+    }
+
+    h3 { margin: 16px 0 8px; font-size: 16px; line-height: 1.35; }
+    p { margin: 0 0 12px; }
+    p:last-child { margin-bottom: 0; }
+    ul, ol { margin: 0 0 12px; padding-left: 22px; }
+    li { margin-bottom: 6px; }
+    li:last-child { margin-bottom: 0; }
+
+    .callout {
+      border-left: 4px solid var(--doc-accent);
+      background: color-mix(in srgb, var(--doc-accent) 8%, var(--doc-surface));
+      border-radius: 0 8px 8px 0;
+      padding: 12px 16px;
+      margin: 14px 0;
+      font-size: 14px;
+    }
+
+    .callout--warn {
+      border-left-color: var(--doc-warning);
+      background: color-mix(in srgb, var(--doc-warning) 10%, var(--doc-surface));
+    }
+
+    .callout-title {
+      font-weight: 700;
+      margin-bottom: 4px;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .table-wrap { overflow-x: auto; margin: 14px 0; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--doc-border);
+      vertical-align: top;
+    }
+
+    th {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      background: var(--doc-subtle);
+    }
+
+    code {
+      font-family: var(--doc-mono);
+      font-size: 0.88em;
+      background: var(--doc-code-bg);
+      color: var(--doc-code-fg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      word-break: break-word;
+    }
+
+    .code-block {
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      overflow: hidden;
+      margin: 10px 0;
+      background: var(--doc-code-bg);
+    }
+
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      font-family: var(--doc-mono);
+      font-size: 12px;
+      color: var(--doc-muted);
+    }
+
+    .copy-btn {
+      background: transparent;
+      border: 1px solid var(--doc-border);
+      color: var(--doc-text);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      font-family: var(--doc-font);
+    }
+
+    .copy-btn:hover { background: var(--doc-surface); }
+
+    pre {
+      margin: 0;
+      padding: 10px 14px;
+      overflow-x: auto;
+      font-family: var(--doc-mono);
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--doc-code-fg);
+    }
+
+    pre code { background: transparent; padding: 0; font-size: inherit; word-break: normal; }
+
+    .task-card {
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      padding: 16px 18px;
+      margin: 16px 0;
+      background: var(--doc-bg);
+      scroll-margin-top: 20px;
+    }
+
+    .task-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .task-head h3 { margin: 0; font-size: 16px; }
+
+    .file-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--doc-mono);
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--doc-border);
+      background: var(--doc-surface);
+    }
+
+    .pill--create { border-color: color-mix(in srgb, var(--doc-success) 45%, transparent); color: var(--doc-success); }
+    .pill--modify { border-color: color-mix(in srgb, var(--doc-warning) 45%, transparent); color: var(--doc-warning); }
+    .pill--test   { border-color: color-mix(in srgb, var(--doc-accent) 45%, transparent); color: var(--doc-accent); }
+
+    .iface-box {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin: 10px 0 12px;
+      font-size: 13px;
+    }
+
+    .iface-box p { margin: 0 0 4px; }
+    .iface-box p:last-child { margin-bottom: 0; }
+
+    .checklist {
+      list-style: none;
+      padding: 0;
+      margin: 10px 0 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .step-item {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      padding: 9px 12px;
+      border-radius: 6px;
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-border);
+      cursor: pointer;
+    }
+
+    .step-item input[type="checkbox"] {
+      margin-top: 4px;
+      accent-color: var(--doc-accent);
+      flex-shrink: 0;
+    }
+
+    .step-item.is-done > .step-body {
+      opacity: 0.65;
+    }
+
+    .step-item.is-done > .step-body > strong {
+      text-decoration: line-through;
+    }
+
+    .step-body { min-width: 0; flex: 1; font-size: 14px; }
+
+    @media print {
+      body { background: #ffffff; color: #000000; font-size: 12pt; }
+      .shell { display: block; padding: 0; max-width: none; }
+      .toc-desktop, .toc-mobile, .copy-btn { display: none !important; }
+      .doc-header, .section, .task-card { border: 1px solid #cbd5e1; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="toc-desktop" aria-label="Mục lục">
+      <div class="toc-title">Mục lục</div>
+      <ul class="toc-list">
+        <li><a href="#constraints">Ràng buộc &amp; Review Focus</a></li>
+        <li><a href="#file-map">Bản đồ tệp tin</a></li>
+        <li><a href="#task-1">Task 1: SecretCrypto</a></li>
+        <li><a href="#task-2">Task 2: Đồng bộ BrowserProfile</a></li>
+        <li><a href="#task-3">Task 3: AppDatabase mã hoá</a></li>
+        <li><a href="#task-4">Task 4: CDP Cookie Extractor</a></li>
+        <li><a href="#task-5">Task 5: SessionManager</a></li>
+        <li><a href="#task-6">Task 6: Server &amp; Auth Hardening</a></li>
+        <li><a href="#task-7">Task 7: Dashboard UI</a></li>
+        <li><a href="#verify">Kiểm chứng toàn bộ</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <details class="toc-mobile">
+        <summary>Mục lục</summary>
+        <ul class="toc-list">
+          <li><a href="#constraints">Ràng buộc &amp; Review Focus</a></li>
+          <li><a href="#file-map">Bản đồ tệp tin</a></li>
+          <li><a href="#task-1">Task 1: SecretCrypto</a></li>
+          <li><a href="#task-2">Task 2: Đồng bộ BrowserProfile</a></li>
+          <li><a href="#task-3">Task 3: AppDatabase mã hoá</a></li>
+          <li><a href="#task-4">Task 4: CDP Cookie Extractor</a></li>
+          <li><a href="#task-5">Task 5: SessionManager</a></li>
+          <li><a href="#task-6">Task 6: Server &amp; Auth Hardening</a></li>
+          <li><a href="#task-7">Task 7: Dashboard UI</a></li>
+          <li><a href="#verify">Kiểm chứng toàn bộ</a></li>
+        </ul>
+      </details>
+
+      <header class="doc-header">
+        <div class="meta-row">
+          <span class="badge badge--accent">Kế hoạch triển khai</span>
+          <span class="badge badge--success">TDD · 7 Tasks</span>
+          <span class="badge">2026-12-23</span>
+        </div>
+        <h1>Hybrid Cục bộ: Chrome/Edge CDP + MQTT An toàn</h1>
+        <p class="subtitle">
+          Triển khai từng bước theo TDD cho kiến trúc Mức 2 + Hướng 1 (0 dependency mới):
+          mã hoá AppState/password, đồng bộ fingerprint thật, trích xuất cookie qua CDP (<code>ws</code>),
+          jitter reconnect, tắt credential login mặc định và đổi auth WebSocket sang session cookie <code>HttpOnly</code> + vé 1 lần.
+        </p>
+        <dl class="meta-grid">
+          <div class="meta-item"><dt>Spec gốc</dt><dd><code>docs/superpowers/specs/2026-12-23-local-cdp-hybrid-secure-mqtt-design.html</code></dd></div>
+          <div class="meta-item"><dt>Stack</dt><dd>Node.js 22 ESM · TypeScript · Fastify 5 · React 19 · Vitest 3 · <code>ws</code></dd></div>
+          <div class="meta-item"><dt>Thực thi gợi ý</dt><dd>Dùng <code>subagent-driven-development</code> hoặc <code>executing-plans</code></dd></div>
+          <div class="meta-item"><dt>Thư mục làm việc</dt><dd><code>d:\messenger-anti-unsend</code></dd></div>
+        </dl>
+        <div class="progress-wrap">
+          <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+          <div id="progress-label" class="progress-label">0 / 35 (0%)</div>
+        </div>
+      </header>
+
+      <section id="constraints" class="section">
+        <h2>Ràng buộc toàn cục &amp; Review Focus</h2>
+        <h3>Global Constraints</h3>
+        <ul>
+          <li>Không cài thêm npm package mới (<code>ws</code>, <code>crypto</code>, <code>node:child_process</code>, <code>@libsql/client</code> đều đã có).</li>
+          <li>Không thêm <code>--enable-automation</code> khi khởi chạy Edge/Chrome qua CDP; chỉ kết nối WebSocket tới loopback <code>127.0.0.1</code>.</li>
+          <li>Không bao giờ lưu <code>__fbAppStateJson</code>, <code>browserProfile</code>, hoặc <code>adminPassword</code> dạng plaintext sau khi migrate.</li>
+          <li>Không bao giờ trả raw secret (<code>fbAppStateJson</code>, <code>browserProfile</code>, <code>adminPassword</code>, hash <code>scrypt$</code>) trong REST/WS response.</li>
+          <li>Mặc định tắt <code>POST /api/session/credentials</code> (<code>ALLOW_CREDENTIAL_LOGIN=false</code> → HTTP <code>403</code>) và mặc định bind <code>127.0.0.1</code> trên máy local.</li>
+          <li>Lệnh kiểm thử chuẩn trên Windows PowerShell: <code>npx vitest run &lt;path&gt;</code> và build cuối <code>npm run build</code>.</li>
+        </ul>
+
+        <h3>Review Focus (5 lỗi dễ gặp nhất cần khoá bằng test)</h3>
+        <ol>
+          <li><strong>Sai hoặc đổi khoá mã hoá (<code>APPSTATE_ENCRYPTION_KEY</code> / <code>data/.secret.key</code>):</strong> <code>AppDatabase.open()</code> không được crash server; phải báo lỗi giải mã sạch và chuyển <code>SessionManager</code> về <code>AUTH_REQUIRED</code> (khoá ở Task 1 &amp; Task 3).</li>
+          <li><strong>Tab Facebook còn ở <code>/checkpoint</code> hoặc <code>/two_step_verification</code> dù đã có cookie tạm:</strong> CDP extractor không được coi là đăng nhập xong hay đóng cửa sổ sớm (khoá ở Task 4).</li>
+          <li><strong>Đóng cửa sổ trình duyệt giữa chừng hoặc bấm Huỷ khi đang có MQTT session tốt:</strong> Session MQTT cũ phải giữ nguyên hoạt động và không rò process Edge/Chrome (khoá ở Task 4 &amp; Task 5).</li>
+          <li><strong>Vé WebSocket 1 lần bị tái sử dụng hoặc hết hạn sau 30 giây, hoặc dùng <code>adminPassword</code> thô trên <code>/ws?token=...</code>:</strong> Server phải từ chối <code>401</code> (khoá ở Task 6).</li>
+          <li><strong>Request <code>POST /api/session/browser-login</code> từ IP không phải loopback (kể cả đã có cookie admin hợp lệ):</strong> Server phải trả <code>403</code> (khoá ở Task 6).</li>
+        </ol>
+      </section>
+
+      <section id="file-map" class="section">
+        <h2>Bản đồ tệp tin</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Tệp tin</th><th>Hành động</th><th>Trách nhiệm</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>src/security/secret-crypto.ts</code></td><td>Tạo mới</td><td>Master key loader, <code>AES-256-GCM</code> encrypt/decrypt, <code>scrypt</code> password hash/verify</td></tr>
+              <tr><td><code>src/messenger/mqtt-types.ts</code></td><td>Sửa</td><td>Thêm <code>BrowserProfile</code>, <code>PersistedSessionBundle</code>, <code>DEFAULT_BROWSER_PROFILE</code>, helper suy ra Client Hints</td></tr>
+              <tr><td><code>src/messenger/ws3-transport.ts</code></td><td>Sửa</td><td>Nhận <code>options?: { browserProfile?: BrowserProfile }</code> thay vì hardcode Chrome 131</td></tr>
+              <tr><td><code>src/messenger/media-downloader.ts</code></td><td>Sửa</td><td>Nhận <code>options?: { cookieHeader?: string; userAgent?: string }</code> thay vì hardcode Chrome 133</td></tr>
+              <tr><td><code>src/messenger/mqtt-bot-engine.ts</code></td><td>Sửa</td><td>Truyền <code>userAgent</code> từ <code>SessionManager.getBrowserProfile()</code> sang <code>downloader</code></td></tr>
+              <tr><td><code>src/storage/database.ts</code></td><td>Sửa</td><td>Lưu/đọc encrypted bundle + <code>scrypt</code> hash password + migration legacy plaintext tự động</td></tr>
+              <tr><td><code>src/messenger/browser-cookie-login.ts</code></td><td>Tạo mới</td><td>Spawn Edge/Chrome thật, đọc <code>DevToolsActivePort</code>, CDP qua <code>ws</code>, lấy cookie + fingerprint, đóng sạch</td></tr>
+              <tr><td><code>src/messenger/session-manager.ts</code></td><td>Sửa</td><td><code>startLocalBrowserLogin()</code>, <code>cancelLocalBrowserLogin()</code>, jitter <code>±25%</code>, max 8 reconnect attempts</td></tr>
+              <tr><td><code>src/server/auth-middleware.ts</code></td><td>Sửa</td><td><code>AdminSessionStore</code> (cookie <code>au_session</code>, WS ticket 30s 1 lần, IP rate limit 5/15m) + verify hash</td></tr>
+              <tr><td><code>src/server/app-server.ts</code></td><td>Sửa</td><td>Tắt <code>/api/session/credentials</code> mặc định, thêm <code>browser-login</code>/<code>cancel</code>, <code>/api/auth/logout</code>, <code>/api/auth/ws-ticket</code></td></tr>
+              <tr><td><code>src/index.ts</code></td><td>Sửa</td><td>Bind <code>127.0.0.1</code> mặc định trên local, truyền master key + local browser login + flags vào server</td></tr>
+              <tr><td><code>src/ui/api.ts</code>, <code>src/ui/App.tsx</code>, <code>src/ui/views/OverviewView.tsx</code></td><td>Sửa</td><td>Bỏ <code>localStorage</code> mật khẩu thô, dùng cookie + WS ticket, tab Trình duyệt thật mặc định, ẩn tab mật khẩu</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tasks" class="section">
+        <h2>Các task triển khai chi tiết</h2>
+
+        <div id="task-1" class="task-card">
+          <div class="task-head">
+            <h3>Task 1: Module mật mã <code>SecretCrypto</code></h3>
+            <span class="badge">Độc lập</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--create">CREATE src/security/secret-crypto.ts</span>
+            <span class="pill pill--test">TEST tests/security/secret-crypto.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> Node.js built-in <code>node:crypto</code>, <code>node:fs</code>, <code>node:path</code>.</p>
+            <p><strong>Produces:</strong> <code>EncryptedEnvelope</code>, <code>loadOrCreateMasterKey({ envKey?, keyFilePath })</code>, <code>encryptSecret(plaintext, key)</code>, <code>decryptSecret(stored, key)</code>, <code>isEncryptedEnvelope(raw)</code>, <code>hashAdminPassword(password)</code>, <code>isHashedAdminPassword(raw)</code>, <code>verifyAdminPassword(password, stored)</code>.</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1: Viết failing tests</strong> trong <code>tests/security/secret-crypto.test.ts</code>:
+              <ul>
+                <li><code>encryptSecret</code> + <code>decryptSecret</code> round-trip tiếng Việt/JSON, trả <code>wasLegacyPlaintext: false</code>.</li>
+                <li>Sửa 1 ký tự trong <code>tag</code> hoặc <code>ct</code> → ném lỗi giải mã.</li>
+                <li><code>decryptSecret('[{"key":"c_user"}]', key)</code> → trả <code>wasLegacyPlaintext: true</code>.</li>
+                <li><code>decryptSecret</code> với envelope hợp lệ nhưng sai key → ném lỗi rõ ràng (Review Focus #1).</li>
+                <li><code>loadOrCreateMasterKey</code>: ưu tiên <code>envKey</code> (hex 64 ký tự hoặc base64 32 byte); fallback tạo file <code>keyFilePath</code> 32 byte và tái sử dụng ở lần gọi sau; ném lỗi nếu <code>envKey</code> sai độ dài.</li>
+                <li><code>hashAdminPassword</code> sinh chuỗi bắt đầu bằng <code>scrypt$</code>; <code>verifyAdminPassword</code> đúng trả <code>true</code>, sai trả <code>false</code>, tương thích legacy plaintext khi không có prefix <code>scrypt$</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2: Chạy test xác nhận FAIL</strong>
+              <div class="code-block"><div class="code-bar"><span>PowerShell</span><button class="copy-btn" type="button">Copy</button></div><pre><code>npx vitest run tests/security/secret-crypto.test.ts</code></pre></div>
+              Expected: FAIL (module not found).
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3: Implement <code>src/security/secret-crypto.ts</code></strong>
+              Dùng <code>aes-256-gcm</code> (IV 12 byte random, tag 16 byte), <code>scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 })</code>, salt 16 byte random, so sánh bằng <code>crypto.timingSafeEqual</code>, ghi key file với <code>mode: 0o600</code>.
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4: Chạy test xác nhận PASS</strong> — <code>npx vitest run tests/security/secret-crypto.test.ts</code> (Expected: PASS toàn bộ).</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5: Commit</strong> — <code>git add src/security/secret-crypto.ts tests/security/secret-crypto.test.ts &amp;&amp; git commit -m "feat: add AES-256-GCM secret crypto and scrypt password hashing"</code></div></li>
+          </ul>
+        </div>
+
+        <div id="task-2" class="task-card">
+          <div class="task-head">
+            <h3>Task 2: Thống nhất <code>BrowserProfile</code> cho Transport &amp; MediaDownloader</h3>
+            <span class="badge">Độc lập</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">MODIFY src/messenger/mqtt-types.ts</span>
+            <span class="pill pill--modify">MODIFY src/messenger/ws3-transport.ts</span>
+            <span class="pill pill--modify">MODIFY src/messenger/media-downloader.ts</span>
+            <span class="pill pill--modify">MODIFY src/messenger/mqtt-bot-engine.ts</span>
+            <span class="pill pill--test">TEST tests/messenger/browser-profile-sync.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Produces:</strong> <code>BrowserProfile</code>, <code>PersistedSessionBundle</code>, <code>DEFAULT_BROWSER_PROFILE</code>, <code>buildBrowserProfileFromUserAgent(ua, hints?)</code>, <code>MessengerTransport.connect(appState, options?: { browserProfile?: BrowserProfile })</code>, <code>DownloadAttachmentsOptions.userAgent?: string</code>.</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1: Viết failing tests</strong> trong <code>tests/messenger/browser-profile-sync.test.ts</code>:
+              <ul>
+                <li><code>DEFAULT_BROWSER_PROFILE.userAgent</code> khớp chính xác cả fallback của <code>ws3-transport</code> và <code>MediaDownloader</code> (không còn lệch Chrome 131 vs 133).</li>
+                <li><code>buildBrowserProfileFromUserAgent('Mozilla/5.0 ... Chrome/136.0.7103.49 Safari/537.36')</code> suy ra <code>secChUa</code> và <code>secChUaFullVersionList</code> chứa major <code>136</code>.</li>
+                <li><code>MediaDownloader.downloadAttachments(..., { cookieHeader, userAgent })</code> gửi đúng header <code>User-Agent</code> được truyền vào khi gọi <code>fetchFn</code>.</li>
+                <li><code>Ws3FcaTransport.connect(cookies, { browserProfile })</code> truyền đúng <code>browserProfile.userAgent</code> vào <code>loginFn(credentials, options, cb)</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2: Chạy test xác nhận FAIL</strong> — <code>npx vitest run tests/messenger/browser-profile-sync.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3: Implement thay đổi</strong>
+              <ul>
+                <li>Export <code>BrowserProfile</code>, <code>PersistedSessionBundle</code>, <code>DEFAULT_BROWSER_PROFILE</code> (1 bản Chrome 131 Windows thống nhất) và <code>buildBrowserProfileFromUserAgent()</code> trong <code>src/messenger/mqtt-types.ts</code>.</li>
+                <li>Cập nhật <code>Ws3FcaTransport</code> dùng <code>options?.browserProfile ?? DEFAULT_BROWSER_PROFILE</code> trong <code>patchWs3FcaRuntimeModules</code> và <code>invokeLogin</code>.</li>
+                <li>Cập nhật <code>MediaDownloader</code> dùng <code>options?.userAgent ?? DEFAULT_BROWSER_PROFILE.userAgent</code> thay cho hằng số Chrome 133.</li>
+                <li>Trong <code>src/messenger/mqtt-bot-engine.ts</code>, truyền thêm <code>userAgent: this.sessionManager.getBrowserProfile?.()?.userAgent</code> vào <code>downloader.downloadAttachments(...)</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4: Chạy test xác nhận PASS</strong> — <code>npx vitest run tests/messenger/browser-profile-sync.test.ts tests/messenger/mqtt-bot-engine.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5: Commit</strong> — <code>git commit -am "feat: unify BrowserProfile across ws3-transport and media-downloader"</code></div></li>
+          </ul>
+        </div>
+
+        <div id="task-3" class="task-card">
+          <div class="task-head">
+            <h3>Task 3: <code>AppDatabase</code> mã hoá AppState &amp; hash <code>adminPassword</code></h3>
+            <span class="badge">Phụ thuộc Task 1, 2</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">MODIFY src/storage/database.ts</span>
+            <span class="pill pill--test">TEST tests/storage/database.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> <code>encryptSecret</code>, <code>decryptSecret</code>, <code>hashAdminPassword</code>, <code>isHashedAdminPassword</code>, <code>verifyAdminPassword</code>, <code>BrowserProfile</code>, <code>PersistedSessionBundle</code>.</p>
+            <p><strong>Produces:</strong> <code>AppDatabase.open(target, options?: { encryptionKey?: Buffer })</code>, <code>getBrowserProfile(): BrowserProfile | null</code>, <code>setSessionBundle(bundle: { cookies: FcaCookieEntry[]; browserProfile?: BrowserProfile } | null): Promise&lt;void&gt;</code>, <code>getAppStateDecryptError(): string | null</code>, <code>verifyAdminPassword(candidate: string): boolean</code>.</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1: Viết failing tests</strong> thêm vào <code>tests/storage/database.test.ts</code>:
+              <ul>
+                <li>Ghi <code>setFbAppStateJson('[{"key":"c_user","value":"1"},{"key":"xs","value":"tok"}]')</code> với <code>encryptionKey</code> → đọc trực tiếp SQL <code>SELECT value FROM settings WHERE key='__fbAppStateJson'</code> không chứa chuỗi <code>tok</code>, phải là JSON <code>EncryptedEnvelope</code>.</li>
+                <li><code>setSessionBundle</code> lưu cả <code>cookies</code> và <code>browserProfile</code>, reopen DB bằng cùng key trả đúng cả hai.</li>
+                <li>Legacy plaintext DB (cả <code>__fbAppStateJson</code> và <code>adminPassword</code>) khi mở lại bằng <code>AppDatabase.open()</code> tự động được mã hoá/hash lại trong bảng <code>settings</code>.</li>
+                <li>Reopen DB với sai <code>encryptionKey</code> → không crash, <code>getFbAppStateJson()</code> trả <code>''</code>, <code>getAppStateDecryptError()</code> trả chuỗi lỗi tiếng Việt rõ ràng (Review Focus #1).</li>
+                <li><code>updateSettings({ adminPassword: 'secret' })</code> → DB lưu chuỗi <code>scrypt$...</code>, <code>verifyAdminPassword('secret') === true</code>, <code>verifyAdminPassword('wrong') === false</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2: Chạy test xác nhận FAIL</strong> — <code>npx vitest run tests/storage/database.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3: Implement trong <code>src/storage/database.ts</code></strong> — Tích hợp <code>encryptionKey</code> tuỳ chọn (nếu không truyền cho <code>:memory:</code> test, vẫn giữ tương thích test cũ; khi truyền thì bắt buộc mã hoá). Tự động chạy migration plaintext → encrypted/hashed trong <code>hydrateCaches()</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4: Chạy test xác nhận PASS</strong> — <code>npx vitest run tests/storage/database.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5: Commit</strong> — <code>git commit -am "feat: encrypt persisted appState bundle and hash adminPassword in AppDatabase"</code></div></li>
+          </ul>
+        </div>
+
+        <div id="task-4" class="task-card">
+          <div class="task-head">
+            <h3>Task 4: <code>LocalCdpCookieExtractor</code> (Edge/Chrome + <code>ws</code>)</h3>
+            <span class="badge">Phụ thuộc Task 2</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--create">CREATE src/messenger/browser-cookie-login.ts</span>
+            <span class="pill pill--test">TEST tests/messenger/browser-cookie-login.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> <code>findAppBrowserExecutable</code> (<code>src/desktop/windows-shell.ts</code>), <code>ws</code>, <code>normalizeFcaCookieEntry</code>, <code>buildBrowserProfileFromUserAgent</code>.</p>
+            <p><strong>Produces:</strong> <code>BrowserLoginStage = 'launching' | 'waiting_login' | 'extracting' | 'closing'</code>, <code>BrowserLoginResult</code>, <code>extractFacebookSessionViaBrowser(options: BrowserCookieLoginOptions): Promise&lt;BrowserLoginResult&gt;</code>.</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1: Viết failing tests</strong> trong <code>tests/messenger/browser-cookie-login.test.ts</code> (dùng mock <code>WebSocketServer</code> từ <code>ws</code> + fake <code>spawnFn</code>):
+              <ul>
+                <li>Không truyền cờ <code>--enable-automation</code>; luôn truyền <code>--user-data-dir</code> và <code>--remote-debugging-port=0</code>.</li>
+                <li>Khi tab Facebook còn ở <code>/checkpoint/123</code> hoặc <code>/two_step_verification</code> dù đã có cookie <code>c_user</code> + <code>xs</code> → vẫn tiếp tục poll, không trích xuất sớm (Review Focus #2).</li>
+                <li>Khi URL sang <code>https://www.facebook.com/</code> + đủ <code>c_user</code> &amp; <code>xs</code> → lấy đủ cookie, chụp <code>userAgent</code> + Client Hints từ <code>Runtime.evaluate</code>, gửi <code>Browser.close</code>, đóng sạch WS/process.</li>
+                <li>AbortSignal kích hoạt (người dùng bấm Huỷ) → gửi <code>Browser.close</code>, reject lỗi huỷ sạch, không sót timer (Review Focus #3).</li>
+                <li>Cửa sổ trình duyệt thoát trước khi xong → reject thông báo tiếng Việt rõ ràng.</li>
+                <li>Không tìm thấy Edge/Chrome → throw lỗi hướng dẫn cài hoặc đặt <code>BROWSER_EXECUTABLE_PATH</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2: Chạy test xác nhận FAIL</strong> — <code>npx vitest run tests/messenger/browser-cookie-login.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3: Implement <code>src/messenger/browser-cookie-login.ts</code></strong> — Xoá <code>DevToolsActivePort</code> cũ trước khi spawn, chờ file mới xuất hiện (tối đa 15s), kết nối CDP tới <code>ws://127.0.0.1:&lt;port&gt;&lt;path&gt;</code>, poll mỗi <code>pollIntervalMs</code> (mặc định 1500ms), sau khi thấy login thành công chờ thêm 1 nhịp rồi lấy cookies + <code>BrowserProfile</code>, luôn gọi <code>Browser.close</code> trong <code>finally</code> (grace 3s → kill process tree trên Windows nếu còn sống).</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4: Chạy test xác nhận PASS</strong> — <code>npx vitest run tests/messenger/browser-cookie-login.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5: Commit</strong> — <code>git commit -am "feat: add local Chrome/Edge CDP cookie and fingerprint extractor"</code></div></li>
+          </ul>
+        </div>
+
+        <div id="task-5" class="task-card">
+          <div class="task-head">
+            <h3>Task 5: <code>SessionManager</code> — Browser Login, Jitter &amp; Retry Cap</h3>
+            <span class="badge">Phụ thuộc Task 3, 4</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">MODIFY src/messenger/session-manager.ts</span>
+            <span class="pill pill--test">TEST tests/messenger/mqtt-session-and-discovery.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> <code>extractFacebookSessionViaBrowser</code>, <code>AppDatabase.setSessionBundle</code>, <code>AppDatabase.getBrowserProfile</code>.</p>
+            <p><strong>Produces:</strong> <code>getBrowserProfile()</code>, <code>getBrowserLoginStage()</code>, <code>startLocalBrowserLogin()</code>, <code>cancelLocalBrowserLogin()</code>; deps mới: <code>browserLoginFn?</code>, <code>profileDir?</code>, <code>maxReconnectAttempts?</code> (default 8), <code>jitterRatio?</code> (default 0.25), <code>randomFn?</code> (default <code>Math.random</code>).</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1: Viết failing tests</strong> thêm vào <code>tests/messenger/mqtt-session-and-discovery.test.ts</code>:
+              <ul>
+                <li>Reconnect delay nằm trong <code>[0.75 * base, 1.25 * base]</code> với backoff <code>[5s, 15s, 30s, 60s, 120s]</code>.</li>
+                <li>Vượt quá <code>maxReconnectAttempts</code> (8) lần liên tiếp → dừng lịch reconnect, giữ status <code>STOPPED</code> và đặt <code>lastError</code> rõ ràng; kết nối thành công reset counter về 0.</li>
+                <li><code>startLocalBrowserLogin()</code>: phát status <code>LOGIN_OPEN</code>, lưu bundle mã hoá + <code>browserProfile</code>, kết nối MQTT với đúng <code>browserProfile</code>.</li>
+                <li>Huỷ hoặc lỗi khi <code>startLocalBrowserLogin()</code> trong lúc đang có client MQTT <code>MONITORING</code> → giữ nguyên client cũ và status <code>MONITORING</code> (Review Focus #3).</li>
+                <li>Gọi <code>startLocalBrowserLogin()</code> lần 2 khi đang mở → reject ngay (chống mở 2 cửa sổ).</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2: Chạy test xác nhận FAIL</strong> — <code>npx vitest run tests/messenger/mqtt-session-and-discovery.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3: Implement trong <code>src/messenger/session-manager.ts</code></strong> — Truyền <code>{ browserProfile }</code> khi gọi <code>transport.connect(cookies, { browserProfile })</code>, quản lý <code>AbortController</code> cho browser login và dọn timer/listener sạch khi <code>stop()</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4: Chạy test xác nhận PASS</strong> — <code>npx vitest run tests/messenger/mqtt-session-and-discovery.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5: Commit</strong> — <code>git commit -am "feat: add local browser login lifecycle, jitter backoff and retry cap"</code></div></li>
+          </ul>
+        </div>
+
+        <div id="task-6" class="task-card">
+          <div class="task-head">
+            <h3>Task 6: Server Hardening — Session Cookie, WS Ticket, Rate Limit &amp; Loopback</h3>
+            <span class="badge">Phụ thuộc Task 3, 5</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">MODIFY src/server/auth-middleware.ts</span>
+            <span class="pill pill--modify">MODIFY src/server/app-server.ts</span>
+            <span class="pill pill--modify">MODIFY src/index.ts</span>
+            <span class="pill pill--test">TEST tests/server/app-server.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Produces:</strong> <code>AdminSessionStore</code> (createSession, validateSession, revokeSession, issueWsTicket, consumeWsTicket, checkRateLimit, recordFailedAttempt, clearRateLimit), cookie <code>au_session</code>, routes mới: <code>POST /api/auth/logout</code>, <code>POST /api/auth/ws-ticket</code>, <code>POST /api/session/browser-login</code>, <code>POST /api/session/browser-login/cancel</code>.</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1: Viết failing tests</strong> thêm vào <code>tests/server/app-server.test.ts</code>:
+              <ul>
+                <li><code>POST /api/session/credentials</code> mặc định trả HTTP <code>403</code>; chỉ chạy khi <code>allowCredentialLogin: true</code>.</li>
+                <li><code>POST /api/session/browser-login</code> từ IP non-loopback (kể cả đã có session cookie hợp lệ) → HTTP <code>403</code> (Review Focus #5).</li>
+                <li><code>POST /api/auth/verify</code> đúng mật khẩu → trả <code>Set-Cookie: au_session=...; HttpOnly; SameSite=Strict; Path=/</code>.</li>
+                <li><code>/ws</code> từ chối <code>?token=&lt;adminPassword&gt;</code> (<code>401</code>), chấp nhận cookie <code>au_session</code> hoặc <code>?ticket=&lt;one-time&gt;</code> từ <code>POST /api/auth/ws-ticket</code>; dùng lại ticket hoặc ticket quá 30s → <code>401</code> (Review Focus #4).</li>
+                <li>5 lần sai mật khẩu trên <code>/api/auth/verify</code> từ cùng IP trong 15 phút → lần 6 trả HTTP <code>429</code> kèm header <code>Retry-After</code>.</li>
+                <li><code>GET /api/overview</code> có <code>canUseLocalBrowserLogin</code>, <code>allowCredentialLogin</code> và tuyệt đối không lộ secret/hash.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2: Chạy test xác nhận FAIL</strong> — <code>npx vitest run tests/server/app-server.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3: Implement trong <code>auth-middleware.ts</code>, <code>app-server.ts</code>, <code>src/index.ts</code></strong>
+              <ul>
+                <li><code>AdminSessionStore</code> in-memory: session 32 byte random TTL 24h; WS ticket 24 byte random TTL 30s (xoá ngay khi consume); rate limit Map theo IP (5 fails / 15 phút).</li>
+                <li><code>src/index.ts</code>: gọi <code>loadOrCreateMasterKey({ envKey: env.APPSTATE_ENCRYPTION_KEY, keyFilePath: path.join(dataDir, '.secret.key') })</code> truyền vào <code>AppDatabase.open</code>; mặc định bind <code>127.0.0.1</code> trên local (chỉ <code>0.0.0.0</code> khi <code>isRender</code> hoặc <code>env.HOST === '0.0.0.0'</code>); bật <code>allowCredentialLogin = env.ALLOW_CREDENTIAL_LOGIN === 'true'</code>; bật <code>canUseLocalBrowserLogin = !headlessOnly</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4: Chạy test xác nhận PASS</strong> — <code>npx vitest run tests/server/app-server.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5: Commit</strong> — <code>git commit -am "feat: enforce HttpOnly sessions, one-time WS tickets, rate limit and loopback browser login"</code></div></li>
+          </ul>
+        </div>
+
+        <div id="task-7" class="task-card">
+          <div class="task-head">
+            <h3>Task 7: Dashboard UI — Tab Trình duyệt thật &amp; Cookie Auth</h3>
+            <span class="badge">Phụ thuộc Task 6</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">MODIFY src/ui/api.ts</span>
+            <span class="pill pill--modify">MODIFY src/ui/App.tsx</span>
+            <span class="pill pill--modify">MODIFY src/ui/views/OverviewView.tsx</span>
+            <span class="pill pill--test">TEST tests/ui/overview-auth-modal.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> <code>POST /api/auth/verify</code> (sets <code>HttpOnly</code> cookie), <code>POST /api/auth/logout</code>, <code>POST /api/auth/ws-ticket</code>, <code>POST /api/session/browser-login</code>, <code>POST /api/session/browser-login/cancel</code>, <code>OverviewData.canUseLocalBrowserLogin</code>, <code>OverviewData.allowCredentialLogin</code>.</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1: Viết/cập nhật failing tests</strong> trong <code>tests/ui/overview-auth-modal.test.ts</code>:
+              <ul>
+                <li><code>verifyAdminPassword</code> không ghi mật khẩu vào <code>window.localStorage</code>.</li>
+                <li><code>startBrowserLogin()</code> và <code>cancelBrowserLogin()</code> gọi đúng endpoint.</li>
+                <li>Khi <code>canUseLocalBrowserLogin: true</code> và <code>allowCredentialLogin: false</code>: tab mặc định là <strong>Trình duyệt thật (Khuyên dùng)</strong> và tab <strong>Tài khoản &amp; Mật khẩu</strong> không hiển thị.</li>
+                <li>Khi <code>status === 'LOGIN_OPEN'</code>: hiển thị thông báo chờ đăng nhập/2FA và nút <strong>Huỷ</strong>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2: Chạy test xác nhận FAIL</strong> — <code>npx vitest run tests/ui/overview-auth-modal.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3: Implement trong <code>src/ui/api.ts</code>, <code>src/ui/App.tsx</code>, <code>src/ui/views/OverviewView.tsx</code></strong>
+              <ul>
+                <li>Xoá lưu mật khẩu thô trong <code>localStorage</code>; thêm <code>credentials: 'same-origin'</code> vào <code>apiRequest</code>; <code>connectRealtimeSocket</code> kết nối <code>/ws</code> bằng cookie (hoặc xin vé 1 lần từ <code>/api/auth/ws-ticket</code> nếu cần).</li>
+                <li>Thêm tab <code>browser</code> (đặt đầu khi <code>canUseLocalBrowserLogin</code>) kèm trạng thái tiến trình và nút Huỷ; giữ tab Cookie nhanh/dán tệp làm dự phòng; ẩn tab mật khẩu khi <code>!allowCredentialLogin</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4: Chạy test xác nhận PASS</strong> — <code>npx vitest run tests/ui/overview-auth-modal.test.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5: Commit</strong> — <code>git commit -am "feat: add local browser login tab and switch dashboard to HttpOnly session auth"</code></div></li>
+          </ul>
+        </div>
+      </section>
+
+      <section id="verify" class="section">
+        <h2>Kiểm chứng toàn bộ trước khi hoàn tất</h2>
+        <div class="code-block">
+          <div class="code-bar"><span>PowerShell — Build &amp; Full Test Suite</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>npm test; if ($LASTEXITCODE -eq 0) { npm run build }</code></pre>
+        </div>
+        <div class="callout callout--warn">
+          <div class="callout-title">Kiểm tra thủ công trên máy Windows sau khi pass test tự động</div>
+          Khởi chạy <code>npm start</code> → mở <code>http://127.0.0.1:3789</code> → bấm <strong>Đăng nhập bằng trình duyệt thật</strong> → đăng nhập tài khoản phụ (có 2FA) → xác nhận cửa sổ Edge/Chrome tự đóng, RAM ổn định (~50 MB), <code>data/app.db</code> không chứa plaintext <code>xs</code>, và bắt được 1 tin nhắn thu hồi thử nghiệm.
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.closest('.code-block')?.querySelector('code')?.textContent ?? '';
+        try {
+          await navigator.clipboard.writeText(code);
+          const orig = btn.textContent;
+          btn.textContent = 'Đã chép';
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        } catch {
+          btn.textContent = 'Chọn thủ công';
+        }
+      });
+    });
+
+    const boxes = Array.from(document.querySelectorAll('.step-item input[type="checkbox"]'));
+    const fill = document.getElementById('progress-fill');
+    const label = document.getElementById('progress-label');
+    function syncProgress() {
+      let done = 0;
+      boxes.forEach((box) => {
+        box.closest('.step-item')?.classList.toggle('is-done', box.checked);
+        if (box.checked) done += 1;
+      });
+      if (fill && label && boxes.length > 0) {
+        const pct = Math.round((done / boxes.length) * 100);
+        fill.style.width = pct + '%';
+        label.textContent = `${done} / ${boxes.length} (${pct}%)`;
+      }
+    }
+    boxes.forEach((b) => b.addEventListener('change', syncProgress));
+    syncProgress();
+  </script>
+</body>
+</html>

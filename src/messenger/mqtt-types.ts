@@ -69,8 +69,86 @@ export interface MessengerApiClient {
   disconnect(): Promise<void>;
 }
 
+export interface BrowserProfile {
+  userAgent: string;
+  secChUa: string;
+  secChUaFullVersionList: string;
+  secChUaPlatform: string;
+  secChUaPlatformVersion: string;
+  capturedAt: number;
+}
+
+export interface PersistedSessionBundle {
+  cookies: FcaCookieEntry[];
+  browserProfile?: BrowserProfile;
+}
+
+export interface MessengerTransportConnectOptions {
+  browserProfile?: BrowserProfile;
+}
+
+const DEFAULT_CHROME_FULL_VERSION = '131.0.0.0';
+const DEFAULT_WINDOWS_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CHROME_FULL_VERSION} Safari/537.36`;
+
+function inferPlatformHint(userAgent: string): string {
+  if (/Windows/i.test(userAgent)) return '"Windows"';
+  if (/Macintosh|Mac OS X/i.test(userAgent)) return '"macOS"';
+  if (/Android/i.test(userAgent)) return '"Android"';
+  if (/Linux/i.test(userAgent)) return '"Linux"';
+  return '"Windows"';
+}
+
+export function buildBrowserProfileFromUserAgent(
+  userAgent: string,
+  hints?: Partial<Omit<BrowserProfile, 'userAgent'>>
+): BrowserProfile {
+  const cleanUa = userAgent.trim() || DEFAULT_WINDOWS_UA;
+  const edgeMatch = /Edg\/(\d+(?:\.\d+){0,3})/.exec(cleanUa);
+  const chromeMatch = /Chrome\/(\d+(?:\.\d+){0,3})/.exec(cleanUa);
+
+  const primaryFull = edgeMatch?.[1] ?? chromeMatch?.[1] ?? DEFAULT_CHROME_FULL_VERSION;
+  const chromeFull = chromeMatch?.[1] ?? primaryFull;
+  const chromeMajor = chromeFull.split('.')[0] || '131';
+  const primaryMajor = primaryFull.split('.')[0] || chromeMajor;
+  const brandName = edgeMatch ? 'Microsoft Edge' : 'Google Chrome';
+
+  const padFull = (ver: string): string => {
+    const parts = ver.split('.');
+    while (parts.length < 4) parts.push('0');
+    return parts.slice(0, 4).join('.');
+  };
+
+  const defaultBrands = [
+    `"Not/A)Brand";v="24"`,
+    `"Chromium";v="${chromeMajor}"`,
+    `"${brandName}";v="${primaryMajor}"`
+  ].join(', ');
+
+  const defaultFullVersionList = [
+    `"Not/A)Brand";v="24.0.0.0"`,
+    `"Chromium";v="${padFull(chromeFull)}"`,
+    `"${brandName}";v="${padFull(primaryFull)}"`
+  ].join(', ');
+
+  return {
+    userAgent: cleanUa,
+    secChUa: hints?.secChUa?.trim() || defaultBrands,
+    secChUaFullVersionList: hints?.secChUaFullVersionList?.trim() || defaultFullVersionList,
+    secChUaPlatform: hints?.secChUaPlatform?.trim() || inferPlatformHint(cleanUa),
+    secChUaPlatformVersion: hints?.secChUaPlatformVersion?.trim() || '"15.0.0"',
+    capturedAt: hints?.capturedAt ?? Date.now()
+  };
+}
+
+export const DEFAULT_BROWSER_PROFILE: Readonly<BrowserProfile> = Object.freeze(
+  buildBrowserProfileFromUserAgent(DEFAULT_WINDOWS_UA, { capturedAt: 0 })
+);
+
 export interface MessengerTransport {
-  connect(appState: FcaCookieEntry[]): Promise<MessengerApiClient>;
+  connect(
+    appState: FcaCookieEntry[],
+    options?: MessengerTransportConnectOptions
+  ): Promise<MessengerApiClient>;
   connectWithCredentials?(credentials: {
     email: string;
     password: string;

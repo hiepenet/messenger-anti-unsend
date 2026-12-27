@@ -2,16 +2,25 @@ import { normalizeSenderKey } from '../core/ignore-filter.js';
 import type { AppLogger, RuntimeStatus } from '../shared/types.js';
 import type { AppDatabase } from '../storage/database.js';
 import {
+  extractFacebookSessionViaBrowser,
+  type BrowserCookieLoginOptions,
+  type BrowserLoginResult,
+  type BrowserLoginStage
+} from './browser-cookie-login.js';
+import {
   formatErrorDetail,
   isFatalFacebookAuthError,
   isGenericFacebookName,
   normalizeAppStateInput,
+  type BrowserProfile,
   type FcaCookieEntry,
   type MessengerApiClient,
   type MessengerTransport
 } from './mqtt-types.js';
 
-const DEFAULT_RECONNECT_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+const DEFAULT_RECONNECT_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 8;
+const DEFAULT_JITTER_RATIO = 0.25;
 const COOKIE_PERSIST_INTERVAL_MS = 30 * 60 * 1000;
 const RESERVED_SENDER_KEYS = new Set([
   'facebook',
@@ -36,6 +45,11 @@ export interface SessionManagerDeps {
   onStatusChange?: (status: RuntimeStatus) => void;
   logger?: AppLogger;
   reconnectDelaysMs?: number[];
+  maxReconnectAttempts?: number;
+  jitterRatio?: number;
+  randomFn?: () => number;
+  profileDir?: string;
+  browserLoginFn?: (options: BrowserCookieLoginOptions) => Promise<BrowserLoginResult>;
 }
 
 export class SessionManager {
@@ -44,8 +58,18 @@ export class SessionManager {
   private readonly envAppState: string;
   private readonly logger?: AppLogger;
   private readonly reconnectDelaysMs: number[];
+  private readonly maxReconnectAttempts: number;
+  private readonly jitterRatio: number;
+  private readonly randomFn: () => number;
+  private readonly profileDir?: string;
+  private readonly browserLoginFn: (
+    options: BrowserCookieLoginOptions
+  ) => Promise<BrowserLoginResult>;
 
   private client: MessengerApiClient | null = null;
+  private browserProfile: BrowserProfile | null = null;
+  private browserLoginAbort: AbortController | null = null;
+  private browserLoginStage: BrowserLoginStage | null = null;
   private status: RuntimeStatus = 'STOPPED';
   private transitionChain: Promise<void> = Promise.resolve();
   private readonly statusListeners = new Set<(status: RuntimeStatus) => void>();
@@ -68,6 +92,15 @@ export class SessionManager {
       deps.reconnectDelaysMs && deps.reconnectDelaysMs.length > 0
         ? [...deps.reconnectDelaysMs]
         : [...DEFAULT_RECONNECT_DELAYS_MS];
+    this.maxReconnectAttempts = Math.max(
+      1,
+      deps.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS
+    );
+    this.jitterRatio = Math.max(0, Math.min(0.5, deps.jitterRatio ?? DEFAULT_JITTER_RATIO));
+    this.randomFn = deps.randomFn ?? Math.random;
+    this.profileDir = deps.profileDir;
+    this.browserLoginFn = deps.browserLoginFn ?? extractFacebookSessionViaBrowser;
+    this.browserProfile = this.db.getBrowserProfile?.() ?? null;
 
     if (deps.onStatusChange) {
       this.statusListeners.add(deps.onStatusChange);
@@ -82,6 +115,14 @@ export class SessionManager {
     return this.client;
   }
 
+  getBrowserProfile(): BrowserProfile | null {
+    return this.browserProfile ? { ...this.browserProfile } : (this.db.getBrowserProfile?.() ?? null);
+  }
+
+  getBrowserLoginStage(): BrowserLoginStage | null {
+    return this.browserLoginStage;
+  }
+
   getLastError(): string | null {
     return this.lastError;
   }
@@ -92,6 +133,114 @@ export class SessionManager {
 
   hasConfiguredAppState(): boolean {
     return Boolean(this.db.getFbAppStateJson().trim() || this.envAppState.trim());
+  }
+
+  cancelLocalBrowserLogin(): void {
+    if (this.browserLoginAbort) {
+      this.browserLoginAbort.abort();
+    }
+  }
+
+  async startLocalBrowserLogin(options?: { freshLogin?: boolean }): Promise<boolean> {
+    if (this.browserLoginAbort) {
+      throw new Error('Cửa sổ trình duyệt đăng nhập đang mở.');
+    }
+    if (!this.profileDir) {
+      throw new Error('Chưa cấu hình thư mục browser profile cho đăng nhập cục bộ.');
+    }
+
+    const abortController = new AbortController();
+    this.browserLoginAbort = abortController;
+    this.browserLoginStage = 'launching';
+    const epochAtStart = this.stopEpoch;
+    const prevStatus = this.status;
+    this.setStatus('LOGIN_OPEN');
+
+    try {
+      const result = await this.browserLoginFn({
+        profileDir: this.profileDir,
+        freshLogin: Boolean(options?.freshLogin),
+        signal: abortController.signal,
+        onProgress: (stage) => {
+          if (this.browserLoginAbort !== abortController) return;
+          this.browserLoginStage = stage;
+          this.emitStatusListeners(this.status);
+        }
+      });
+
+      if (this.stopEpoch !== epochAtStart || abortController.signal.aborted) {
+        throw new Error('Đã huỷ đăng nhập bằng trình duyệt.');
+      }
+
+      const normalized = normalizeAppStateInput(JSON.stringify(result.cookies));
+      return await this.runExclusiveTransition(async () => {
+        if (this.stopEpoch !== epochAtStart || abortController.signal.aborted) {
+          return false;
+        }
+
+        const client = await this.transport.connect(normalized.cookies, {
+          browserProfile: result.browserProfile
+        });
+
+        if (this.stopEpoch !== epochAtStart || abortController.signal.aborted) {
+          await client.disconnect().catch(() => {});
+          return false;
+        }
+
+        this.intentionallyStopped = false;
+        this.cancelReconnectTimer();
+        await this.disconnectClientOnly();
+
+        const uid = client.getCurrentUserId().trim() || normalized.cUserId || result.cUserId;
+        await this.resolveAndPersistBotIdentity(client, uid);
+
+        if (this.stopEpoch !== epochAtStart) {
+          await client.disconnect().catch(() => {});
+          return false;
+        }
+
+        await this.db.setSessionBundle({
+          cookies: normalized.cookies,
+          browserProfile: result.browserProfile
+        });
+        this.browserProfile = { ...result.browserProfile };
+
+        this.client = client;
+        this.reconnectAttempt = 0;
+        this.clearLastError();
+        this.startCookiePersistTimer();
+
+        const nextStatus: RuntimeStatus = this.db.getSettings().listeningEnabled
+          ? 'MONITORING'
+          : 'PAUSED';
+        this.browserLoginStage = null;
+        this.status = nextStatus;
+
+        this.emitClientListeners(client);
+        this.emitStatusListeners(nextStatus);
+        this.logger?.info('Headless MQTT session active via local CDP browser login', {
+          status: nextStatus,
+          uid
+        });
+        return true;
+      });
+    } catch (err) {
+      const detail = formatErrorDetail(err);
+      this.logger?.warn('Local browser login failed', { detail });
+      if (this.status === 'LOGIN_OPEN' && this.browserLoginAbort === abortController) {
+        this.browserLoginStage = null;
+        this.setStatus(this.client !== null ? prevStatus : prevStatus === 'LOGIN_OPEN' ? 'STOPPED' : prevStatus);
+      }
+      throw new Error(detail);
+    } finally {
+      if (this.browserLoginAbort === abortController) {
+        this.browserLoginAbort = null;
+        this.browserLoginStage = null;
+        if (this.status === 'LOGIN_OPEN') {
+          this.setStatus(this.client !== null ? prevStatus : 'STOPPED');
+        }
+      }
+    }
   }
 
   addStatusListener(listener: (status: RuntimeStatus) => void): () => void {
@@ -287,6 +436,7 @@ export class SessionManager {
   async stop(): Promise<void> {
     this.stopEpoch += 1;
     this.intentionallyStopped = true;
+    this.cancelLocalBrowserLogin();
     this.cancelReconnectTimer();
     this.reconnectAttempt = 0;
 
@@ -319,7 +469,8 @@ export class SessionManager {
 
       const rawSource = this.db.getFbAppStateJson().trim() || this.envAppState.trim();
       if (!rawSource) {
-        this.setLastError('Chưa cấu hình Cookie (AppState) Facebook.');
+        const decryptErr = this.db.getAppStateDecryptError?.();
+        this.setLastError(decryptErr || 'Chưa cấu hình Cookie (AppState) Facebook.');
         this.setStatus('AUTH_REQUIRED');
         return false;
       }
@@ -338,9 +489,12 @@ export class SessionManager {
         return false;
       }
 
+      const activeBrowserProfile = this.getBrowserProfile();
       let client: MessengerApiClient;
       try {
-        client = await this.transport.connect(cookies);
+        client = activeBrowserProfile
+          ? await this.transport.connect(cookies, { browserProfile: activeBrowserProfile })
+          : await this.transport.connect(cookies);
       } catch (err) {
         if (this.intentionallyStopped) {
           this.cancelReconnectTimer();
@@ -479,8 +633,22 @@ export class SessionManager {
     if (this.intentionallyStopped || this.reconnectTimer !== null) {
       return;
     }
+    if (this.reconnectAttempt >= this.maxReconnectAttempts) {
+      this.logger?.warn('Reached maximum consecutive MQTT reconnect attempts; stopping auto-reconnect', {
+        attempts: this.reconnectAttempt,
+        maxReconnectAttempts: this.maxReconnectAttempts
+      });
+      this.setLastError(
+        `Đã đạt giới hạn ${this.maxReconnectAttempts} lần kết nối lại liên tiếp. Vui lòng kiểm tra mạng hoặc đăng nhập lại.`
+      );
+      this.setStatus('STOPPED');
+      return;
+    }
     const idx = Math.min(this.reconnectAttempt, this.reconnectDelaysMs.length - 1);
-    const delayMs = this.reconnectDelaysMs[idx] ?? 5_000;
+    const baseDelayMs = this.reconnectDelaysMs[idx] ?? 5_000;
+    const jitterFactor =
+      this.jitterRatio > 0 ? 1 + (this.randomFn() * 2 - 1) * this.jitterRatio : 1;
+    const delayMs = Math.max(0, Math.round(baseDelayMs * jitterFactor));
     this.reconnectAttempt += 1;
     const scheduledEpoch = this.reconnectEpoch;
 

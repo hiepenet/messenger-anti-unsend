@@ -24,18 +24,29 @@ async function removeDirSafe(dirPath: string): Promise<void> {
 }
 
 describe('findAppBrowserExecutable', () => {
-  it('selects the first existing executable from standard Windows Edge/Chrome paths', () => {
-    const checked: string[] = [];
-    const result = findAppBrowserExecutable(undefined, (candidate) => {
-      checked.push(candidate);
-      return candidate.toLowerCase().endsWith('\\google\\chrome\\application\\chrome.exe');
+  it('prefers Google Chrome over Microsoft Edge from standard Windows paths, falling back to Edge', () => {
+    const checkedChromeFirst: string[] = [];
+    const chromeResult = findAppBrowserExecutable(undefined, (candidate) => {
+      checkedChromeFirst.push(candidate);
+      return (
+        candidate.toLowerCase().endsWith('\\google\\chrome\\application\\chrome.exe') ||
+        candidate.toLowerCase().endsWith('\\microsoft\\edge\\application\\msedge.exe')
+      );
     });
 
-    expect(result).not.toBeNull();
-    expect(result?.toLowerCase()).toContain('\\google\\chrome\\application\\chrome.exe');
-    expect(checked.some((p) => p.toLowerCase().endsWith('\\microsoft\\edge\\application\\msedge.exe'))).toBe(
-      true
-    );
+    expect(chromeResult?.toLowerCase()).toContain('\\google\\chrome\\application\\chrome.exe');
+    expect(checkedChromeFirst[0]?.toLowerCase()).toContain('\\google\\chrome\\application\\chrome.exe');
+
+    const checkedFallback: string[] = [];
+    const edgeResult = findAppBrowserExecutable(undefined, (candidate) => {
+      checkedFallback.push(candidate);
+      return candidate.toLowerCase().endsWith('\\microsoft\\edge\\application\\msedge.exe');
+    });
+
+    expect(edgeResult?.toLowerCase()).toContain('\\microsoft\\edge\\application\\msedge.exe');
+    expect(
+      checkedFallback.some((p) => p.toLowerCase().endsWith('\\google\\chrome\\application\\chrome.exe'))
+    ).toBe(true);
   });
 
   it('selects the first existing executable from custom candidates', () => {
@@ -72,6 +83,21 @@ describe('buildStartupRegistryArgs', () => {
       'REG_SZ',
       '/d',
       '"D:\\messenger-anti-unsend\\scripts\\start-windows.bat"',
+      '/f',
+    ]);
+  });
+
+  it('uses silent wscript.exe launcher args when launcherPath is a .vbs script', () => {
+    const vbsPath = 'D:\\messenger-anti-unsend\\scripts\\start-windows-hidden.vbs';
+    expect(buildStartupRegistryArgs(true, vbsPath)).toEqual([
+      'add',
+      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+      '/v',
+      'MessengerAntiUnsend',
+      '/t',
+      'REG_SZ',
+      '/d',
+      'wscript.exe //B //NoLogo "D:\\messenger-anti-unsend\\scripts\\start-windows-hidden.vbs"',
       '/f',
     ]);
   });
@@ -256,6 +282,18 @@ describe('scripts/start-windows.bat', () => {
     expect(content).toMatch(/dist[\\/]server[\\/]index\.js/i);
     expect(content).toMatch(/npm\s+run\s+build/i);
     expect(content).toMatch(/node\s+"?dist[\\/]server[\\/]index\.js"?/i);
+  });
+});
+
+describe('scripts/start-windows-hidden.vbs', () => {
+  it('exists and launches start-windows.bat hidden with --background', () => {
+    const vbsPath = path.resolve(process.cwd(), 'scripts', 'start-windows-hidden.vbs');
+    expect(fs.existsSync(vbsPath)).toBe(true);
+
+    const content = fs.readFileSync(vbsPath, 'utf8');
+    expect(content).toContain('start-windows.bat');
+    expect(content).toContain('--background');
+    expect(content).toMatch(/\.Run\s+.*,\s*0\s*,\s*False/i);
   });
 });
 
@@ -714,15 +752,69 @@ describe('startApplication bootstrapper (src/index.ts)', () => {
       await removeDirSafe(tmpRoot);
     }
   });
+  it('skips openDashboardWindow while keeping system tray active when openDashboardOnStartup is false', async () => {
+    const os = await import('node:os');
+    const { startApplication } = await import('../../src/index.js');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'au-bg-startup-'));
+    const openWindowSpy = vi.fn();
+    const startTraySpy = vi.fn(() => ({ stop: vi.fn() }));
+    const fakeShell = {
+      openDashboardWindow: openWindowSpy,
+      startSystemTray: startTraySpy,
+      setRunOnWindowsStartup: vi.fn().mockResolvedValue(undefined)
+    };
+
+    const app = await startApplication({
+      dataDir: path.join(tmpRoot, 'data'),
+      port: 0,
+      headlessOnly: false,
+      openDashboardOnStartup: false,
+      autoResumeSession: false,
+      shell: fakeShell as never
+    });
+
+    try {
+      expect(startTraySpy).toHaveBeenCalledTimes(1);
+      expect(openWindowSpy).not.toHaveBeenCalled();
+    } finally {
+      await app.shutdown();
+      await removeDirSafe(tmpRoot);
+    }
+  });
 });
 
 describe('parseCliArgs (src/index.ts)', () => {
   it('leaves headlessOnly undefined when omitted so auto-detection works on Linux/Render', async () => {
     const mod = await import('../../src/index.js');
-    expect(mod.parseCliArgs([])).toEqual({ headlessOnly: undefined, port: undefined });
-    expect(mod.parseCliArgs(['--headless-only'])).toEqual({ headlessOnly: true, port: undefined });
+    expect(mod.parseCliArgs([])).toEqual({
+      headlessOnly: undefined,
+      openDashboardOnStartup: undefined,
+      port: undefined
+    });
+    expect(mod.parseCliArgs(['--headless-only'])).toEqual({
+      headlessOnly: true,
+      openDashboardOnStartup: undefined,
+      port: undefined
+    });
+    expect(mod.parseCliArgs(['--background'])).toEqual({
+      headlessOnly: undefined,
+      openDashboardOnStartup: false,
+      port: undefined
+    });
+    expect(mod.parseCliArgs(['--silent'])).toEqual({
+      headlessOnly: undefined,
+      openDashboardOnStartup: false,
+      port: undefined
+    });
+    expect(mod.parseCliArgs(['--no-window'])).toEqual({
+      headlessOnly: undefined,
+      openDashboardOnStartup: false,
+      port: undefined
+    });
     expect(mod.parseCliArgs(['--server-mode', '--port=4123'])).toEqual({
       headlessOnly: true,
+      openDashboardOnStartup: undefined,
       port: 4123
     });
   });

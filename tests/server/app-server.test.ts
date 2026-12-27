@@ -294,7 +294,8 @@ describe('createAppServer REST + WebSocket integration', () => {
       cacheCleaner,
       sessionManager: realSessionManager,
       groupDiscovery,
-      watcherPool
+      watcherPool,
+      allowCredentialLogin: true
     });
 
     // Legacy login-window endpoint should no longer exist
@@ -542,8 +543,30 @@ describe('createAppServer REST + WebSocket integration', () => {
       })
     ).rejects.toThrow(/401/);
 
-    // WebSocket from external IP with ?token=secret123 -> succeeds and receives real-time broadcast
-    const ws = await server.fastify.injectWS('/ws?token=secret123', {
+    // WebSocket from external IP with raw ?token=secret123 -> rejected (401) (never accept adminPassword in URL!)
+    await expect(
+      server.fastify.injectWS('/ws?token=secret123', {
+        socket: { remoteAddress: '203.0.113.10' } as never
+      })
+    ).rejects.toThrow(/401/);
+
+    // Verify password -> receives HttpOnly SameSite=Strict session cookie
+    const verifyRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      remoteAddress: '203.0.113.10',
+      payload: { password: 'secret123' }
+    });
+    expect(verifyRes.statusCode).toBe(200);
+    const setCookie = String(verifyRes.headers['set-cookie'] ?? '');
+    expect(setCookie).toContain('au_session=');
+    expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('SameSite=Strict');
+    const cookiePair = setCookie.split(';')[0]!;
+
+    // WebSocket from external IP with valid HttpOnly session cookie -> succeeds and receives real-time broadcast
+    const ws = await server.fastify.injectWS('/ws', {
+      headers: { cookie: cookiePair },
       socket: { remoteAddress: '203.0.113.10' } as never
     });
 
@@ -904,7 +927,10 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(setPassRes.json().settings.adminPassword).toBe('');
     expect(setPassRes.json().hasAdminPassword).toBe(true);
     expect(setPassRes.json().requiresRestartForRemoteBind).toBe(true);
-    expect(db.getSettings().adminPassword).toBe('vps-secret-99');
+    expect(db.getSettings().adminPassword).toMatch(/^scrypt\$/);
+    expect(db.getSettings().adminPassword).not.toContain('vps-secret-99');
+    expect(db.verifyAdminPassword('vps-secret-99')).toBe(true);
+    expect(db.verifyAdminPassword('wrong')).toBe(false);
 
     // 2. GET /api/settings never leaks plaintext adminPassword
     const getRes = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
@@ -920,7 +946,10 @@ describe('createAppServer REST + WebSocket integration', () => {
     });
     expect(updateTtlRes.statusCode).toBe(200);
     expect(updateTtlRes.json().hasAdminPassword).toBe(true);
-    expect(db.getSettings().adminPassword).toBe('vps-secret-99');
+    expect(db.getSettings().adminPassword).toMatch(/^scrypt\$/);
+    expect(db.getSettings().adminPassword).not.toContain('vps-secret-99');
+    expect(db.verifyAdminPassword('vps-secret-99')).toBe(true);
+    expect(db.verifyAdminPassword('wrong')).toBe(false);
 
     // 4. Explicit clearAdminPassword clears it
     const clearPassRes = await server.fastify.inject({
@@ -2187,7 +2216,8 @@ describe('createAppServer REST + WebSocket integration', () => {
       cacheCleaner,
       sessionManager: realSessionManager,
       groupDiscovery,
-      watcherPool
+      watcherPool,
+      allowCredentialLogin: true
     });
 
     const address = await server.listen(0, '127.0.0.1');
@@ -2314,13 +2344,14 @@ describe('createAppServer REST + WebSocket integration', () => {
     }
   });
 
-  it('returns 400 on POST /api/session/credentials when sessionManager does not support credential login', async () => {
+  it('returns 400 on POST /api/session/credentials when allowCredentialLogin is true but sessionManager does not support it', async () => {
     server = await createAppServer({
       db,
       cacheCleaner,
       sessionManager,
       groupDiscovery,
-      watcherPool
+      watcherPool,
+      allowCredentialLogin: true
     });
 
     const res = await server.fastify.inject({
@@ -2331,5 +2362,136 @@ describe('createAppServer REST + WebSocket integration', () => {
     expect(res.statusCode).toBe(400);
     expect(String(res.json().error)).toContain('chưa hỗ trợ');
     expect(watcherPool.syncTabs).not.toHaveBeenCalled();
+  });
+
+  it('hardens auth: disables credentials login by default, enforces loopback-only browser-login, one-time WS tickets, and rate limits /api/auth/verify', async () => {
+    const startBrowserLogin = vi.fn(async () => true);
+    const cancelBrowserLogin = vi.fn();
+    await db.updateSettings({ adminPassword: 'strong-admin-password' });
+
+    const localSession: SessionController = {
+      ...sessionManager,
+      getBrowserLoginStage: () => 'waiting_login',
+      startLocalBrowserLogin: startBrowserLogin,
+      cancelLocalBrowserLogin: cancelBrowserLogin
+    };
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager: localSession,
+      groupDiscovery,
+      watcherPool,
+      canUseLocalBrowserLogin: true
+    });
+
+    // 1. Credentials endpoint disabled by default -> 403
+    const credRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/credentials',
+      payload: { email: 'a@b.com', password: 'pw' }
+    });
+    expect(credRes.statusCode).toBe(403);
+
+    // 2. Overview exposes feature flags cleanly without leaking password or hash
+    const overviewRes = await server.fastify.inject({ method: 'GET', url: '/api/overview' });
+    expect(overviewRes.statusCode).toBe(200);
+    const overviewJson = overviewRes.json();
+    expect(overviewJson.canUseLocalBrowserLogin).toBe(true);
+    expect(overviewJson.allowCredentialLogin).toBe(false);
+    expect(overviewJson.browserLoginStage).toBe('waiting_login');
+    expect(JSON.stringify(overviewJson)).not.toContain('strong-admin-password');
+    expect(JSON.stringify(overviewJson)).not.toContain('scrypt$');
+
+    // 3. Remote authenticated session CANNOT open local GUI browser -> 403
+    const loginRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      remoteAddress: '203.0.113.50',
+      payload: { password: 'strong-admin-password' }
+    });
+    expect(loginRes.statusCode).toBe(200);
+    const cookiePair = String(loginRes.headers['set-cookie'] ?? '').split(';')[0]!;
+
+    const remoteBrowserRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/browser-login',
+      remoteAddress: '203.0.113.50',
+      headers: { cookie: cookiePair }
+    });
+    expect(remoteBrowserRes.statusCode).toBe(403);
+    expect(startBrowserLogin).not.toHaveBeenCalled();
+
+    const remoteCancelRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/browser-login/cancel',
+      remoteAddress: '203.0.113.50',
+      headers: { cookie: cookiePair }
+    });
+    expect(remoteCancelRes.statusCode).toBe(403);
+    expect(cancelBrowserLogin).not.toHaveBeenCalled();
+
+    // 4. Loopback browser-login and cancel succeed
+    const localBrowserRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/session/browser-login'
+    });
+    expect(localBrowserRes.statusCode).toBe(200);
+    expect(startBrowserLogin).toHaveBeenCalledTimes(1);
+
+    // 5. One-time WS ticket works once and rejects reuse
+    const ticketRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/ws-ticket',
+      remoteAddress: '203.0.113.50',
+      headers: { cookie: cookiePair }
+    });
+    expect(ticketRes.statusCode).toBe(200);
+    const { ticket } = ticketRes.json() as { ticket: string };
+    const ticketWs = await server.fastify.injectWS(`/ws?ticket=${encodeURIComponent(ticket)}`, {
+      socket: { remoteAddress: '203.0.113.50' } as never
+    });
+    ticketWs.terminate();
+
+    await expect(
+      server.fastify.injectWS(`/ws?ticket=${encodeURIComponent(ticket)}`, {
+        socket: { remoteAddress: '203.0.113.50' } as never
+      })
+    ).rejects.toThrow(/401/);
+
+    // 6. Rate limit after 5 failed /api/auth/verify attempts from same IP -> 429
+    for (let i = 0; i < 5; i += 1) {
+      const badRes = await server.fastify.inject({
+        method: 'POST',
+        url: '/api/auth/verify',
+        remoteAddress: '198.51.100.77',
+        payload: { password: 'wrong' }
+      });
+      expect(badRes.statusCode).toBe(401);
+    }
+    const blockedRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      remoteAddress: '198.51.100.77',
+      payload: { password: 'strong-admin-password' }
+    });
+    expect(blockedRes.statusCode).toBe(429);
+    expect(Number(blockedRes.headers['retry-after'])).toBeGreaterThan(0);
+
+    // 7. Logout revokes session cookie
+    const logoutRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      remoteAddress: '203.0.113.50',
+      headers: { cookie: cookiePair }
+    });
+    expect(logoutRes.statusCode).toBe(200);
+    const afterLogout = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/overview',
+      remoteAddress: '203.0.113.50',
+      headers: { cookie: cookiePair }
+    });
+    expect(afterLogout.statusCode).toBe(401);
   });
 });

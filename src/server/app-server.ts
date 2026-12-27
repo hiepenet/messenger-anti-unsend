@@ -22,7 +22,14 @@ import type { AppDatabase } from '../storage/database.js';
 import { computeNextRunAtUtc7 } from '../core/event-formatter.js';
 import { isLikelyProfileUrlOrUid, normalizeSenderKey } from '../core/ignore-filter.js';
 import { buildAppStateFromQuickFields, type MessengerApiClient } from '../messenger/mqtt-types.js';
-import { isAuthorizedRequest, isLoopbackAddress } from './auth-middleware.js';
+import {
+  AdminSessionStore,
+  isAuthorizedRequest,
+  isLoopbackAddress,
+  isStrictLoopbackRequest,
+  parseCookieHeader,
+  SESSION_COOKIE_NAME
+} from './auth-middleware.js';
 
 export interface SessionController {
   getStatus(): RuntimeStatus;
@@ -30,8 +37,11 @@ export interface SessionController {
   hasConfiguredAppState(): boolean;
   getLastError?(): string | null;
   getLastErrorAt?(): number | null;
+  getBrowserLoginStage?(): 'launching' | 'waiting_login' | 'extracting' | 'closing' | null;
   connectWithAppState(rawAppState: string): Promise<boolean>;
   connectWithCredentials?(email: string, password: string): Promise<boolean>;
+  startLocalBrowserLogin?(options?: { freshLogin?: boolean }): Promise<boolean>;
+  cancelLocalBrowserLogin?(): void;
   clearAppStateAndStop(): Promise<void>;
   startHeadlessSession(): Promise<boolean>;
   pauseMonitoring(): Promise<void> | void;
@@ -69,6 +79,9 @@ export interface AppServerDeps {
   eventAttachmentsDir?: string;
   staticDir?: string;
   onRunOnStartupChange?: (enabled: boolean) => Promise<void>;
+  allowCredentialLogin?: boolean;
+  canUseLocalBrowserLogin?: boolean;
+  sessionStore?: AdminSessionStore;
 }
 
 const WS_OPEN_STATE = 1;
@@ -519,6 +532,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
   }
 
   const wsClients = new Set<WebSocket>();
+  const sessionStore = deps.sessionStore ?? new AdminSessionStore();
+  const allowCredentialLogin = Boolean(deps.allowCredentialLogin);
+  const canUseLocalBrowserLogin = Boolean(deps.canUseLocalBrowserLogin);
 
   function broadcast(event: WsServerEvent): void {
     const payload = JSON.stringify(event);
@@ -550,7 +566,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     });
   }
 
-  // Auth guard for protected /api/* routes (except POST /api/auth/verify) and /ws; /health and static assets are public
+  // Auth guard for protected /api/* routes (except POST /api/auth/verify & /api/auth/logout) and /ws; /health and static assets are public
   fastify.addHook('onRequest', async (request, reply) => {
     const rawUrl = request.raw.url ?? request.url;
     const pathname = rawUrl.split('?')[0] ?? '';
@@ -559,7 +575,10 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       return;
     }
 
-    const isProtectedApi = pathname.startsWith('/api/') && pathname !== '/api/auth/verify';
+    const isProtectedApi =
+      pathname.startsWith('/api/') &&
+      pathname !== '/api/auth/verify' &&
+      pathname !== '/api/auth/logout';
     const isProtectedWs = pathname === '/ws';
 
     if (!isProtectedApi && !isProtectedWs) {
@@ -568,15 +587,40 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
 
     const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
     const queryObj = request.query as Record<string, unknown> | undefined;
-    const queryToken = typeof queryObj?.token === 'string' ? queryObj.token : undefined;
+    const cookies = parseCookieHeader(request.headers.cookie);
+    const sessionCookie = cookies[SESSION_COOKIE_NAME];
     const adminPassword = deps.db.getSettings().adminPassword;
+    const hostHeader = request.headers.host;
+    const originHeader =
+      typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+
+    if (isProtectedWs) {
+      // WebSocket NEVER accepts raw adminPassword via ?token=; allow HttpOnly session cookie, one-time ticket, or trusted loopback
+      const ticket = typeof queryObj?.ticket === 'string' ? queryObj.ticket : undefined;
+      const validTicket = sessionStore.consumeWsTicket(ticket);
+      const validSession = sessionStore.validateSession(sessionCookie);
+      const validLoopback = isStrictLoopbackRequest({
+        remoteAddress,
+        hostHeader,
+        originHeader
+      });
+
+      if (!validTicket && !validSession && !validLoopback) {
+        return reply.code(401).send({
+          error: 'Yêu cầu xác thực để mở kết nối thời gian thực',
+          requiresPassword: true
+        });
+      }
+      return;
+    }
 
     const authorized = isAuthorizedRequest({
       remoteAddress,
       authHeader: request.headers.authorization,
-      queryToken,
-      hostHeader: request.headers.host,
-      originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
+      sessionCookie,
+      sessionStore,
+      hostHeader,
+      originHeader,
       adminPassword
     });
 
@@ -598,15 +642,28 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     };
   });
 
-  // --- Auth verification for Remote VPS / Cloud modal ---
+  // --- Auth verification for Remote VPS / Cloud / Local admin ---
   fastify.post<{ Body?: { password?: string } }>(
     '/api/auth/verify',
     { bodyLimit: 16 * 1024 },
     async (request, reply) => {
       const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
+      const rateLimit = sessionStore.checkRateLimit(remoteAddress);
+      if (!rateLimit.allowed) {
+        reply.header('Retry-After', String(rateLimit.retryAfterSec));
+        return reply.code(429).send({
+          ok: false,
+          authorized: false,
+          error: 'Quá nhiều lần nhập sai mật khẩu. Vui lòng thử lại sau.'
+        });
+      }
+
       const adminPassword = deps.db.getSettings().adminPassword;
       const passwordFromBody =
         typeof request.body?.password === 'string' ? request.body.password : undefined;
+      const hostHeader = request.headers.host;
+      const originHeader =
+        typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
 
       const authorized = isAuthorizedRequest({
         remoteAddress,
@@ -614,12 +671,13 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           passwordFromBody !== undefined
             ? `Bearer ${passwordFromBody}`
             : request.headers.authorization,
-        hostHeader: request.headers.host,
-        originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
+        hostHeader,
+        originHeader,
         adminPassword
       });
 
       if (!authorized) {
+        sessionStore.recordFailedAttempt(remoteAddress);
         return reply.code(401).send({
           ok: false,
           authorized: false,
@@ -627,6 +685,21 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           error: 'Mật khẩu quản trị không chính xác'
         });
       }
+
+      sessionStore.clearRateLimit(remoteAddress);
+      const { token } = sessionStore.createSession();
+      const isSecure =
+        request.protocol === 'https' ||
+        String(request.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https';
+      const cookieAttrs = [
+        `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+        'HttpOnly',
+        'SameSite=Strict',
+        'Path=/',
+        'Max-Age=86400',
+        ...(isSecure ? ['Secure'] : [])
+      ];
+      reply.header('Set-Cookie', cookieAttrs.join('; '));
 
       return {
         ok: true,
@@ -636,6 +709,20 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       };
     }
   );
+
+  fastify.post('/api/auth/logout', async (request, reply) => {
+    const cookies = parseCookieHeader(request.headers.cookie);
+    sessionStore.revokeSession(cookies[SESSION_COOKIE_NAME]);
+    reply.header(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`
+    );
+    return { ok: true };
+  });
+
+  fastify.post('/api/auth/ws-ticket', async () => {
+    return sessionStore.issueWsTicket();
+  });
 
   // --- WebSocket real-time state & unsend logs ---
   fastify.get('/ws', { websocket: true }, (socket) => {
@@ -685,6 +772,9 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       listeningEnabled: settings.listeningEnabled,
       hasAdminPassword: Boolean(settings.adminPassword.trim()),
       hasAppState: deps.sessionManager.hasConfiguredAppState(),
+      canUseLocalBrowserLogin,
+      allowCredentialLogin,
+      browserLoginStage: deps.sessionManager.getBrowserLoginStage?.() ?? null,
       lastError: deps.sessionManager.getLastError?.() ?? null,
       lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null,
       storageMode: deps.db.getStorageMode(),
@@ -775,10 +865,91 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
     }
   );
 
+  fastify.post<{ Body?: { freshLogin?: unknown } }>(
+    '/api/session/browser-login',
+    { bodyLimit: 16 * 1024 },
+    async (request, reply) => {
+    const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
+    const isLocal = isStrictLoopbackRequest({
+      remoteAddress,
+      hostHeader: request.headers.host,
+      originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined
+    });
+    if (!isLocal) {
+      return reply.code(403).send({
+        error: 'Chỉ cho phép mở trình duyệt đăng nhập trực tiếp từ máy cục bộ (127.0.0.1).'
+      });
+    }
+
+    if (
+      !canUseLocalBrowserLogin ||
+      typeof deps.sessionManager.startLocalBrowserLogin !== 'function'
+    ) {
+      return reply.code(400).send({
+        error: 'Chế độ đăng nhập bằng trình duyệt thật không khả dụng trên máy chủ này.'
+      });
+    }
+
+    try {
+      const body = asBodyRecord(request.body);
+      const ok = await deps.sessionManager.startLocalBrowserLogin({
+        freshLogin: body.freshLogin === true
+      });
+      await deps.watcherPool.syncTabs();
+      await broadcastState();
+      broadcast({ type: 'groups_updated', groups: deps.db.listGroups() });
+      const settings = deps.db.getSettings();
+      return {
+        ok,
+        status: deps.sessionManager.getStatus(),
+        botName: settings.botName,
+        botSenderKey: settings.botSenderKey,
+        hasAppState: deps.sessionManager.hasConfiguredAppState(),
+        lastError: deps.sessionManager.getLastError?.() ?? null,
+        lastErrorAt: deps.sessionManager.getLastErrorAt?.() ?? null
+      };
+    } catch (err) {
+      await broadcastState();
+      const message =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message
+          : 'Không thể hoàn tất đăng nhập bằng trình duyệt thật';
+      return reply.code(400).send({ error: message });
+    }
+  });
+
+  fastify.post('/api/session/browser-login/cancel', async (request, reply) => {
+    const remoteAddress = request.raw.socket?.remoteAddress ?? request.ip;
+    const isLocal = isStrictLoopbackRequest({
+      remoteAddress,
+      hostHeader: request.headers.host,
+      originHeader: typeof request.headers.origin === 'string' ? request.headers.origin : undefined
+    });
+    if (!isLocal) {
+      return reply.code(403).send({
+        error: 'Chỉ cho phép huỷ đăng nhập trình duyệt trực tiếp từ máy cục bộ (127.0.0.1).'
+      });
+    }
+
+    deps.sessionManager.cancelLocalBrowserLogin?.();
+    await broadcastState();
+    return {
+      ok: true,
+      status: deps.sessionManager.getStatus()
+    };
+  });
+
   fastify.post<{ Body?: { email?: unknown; password?: unknown } }>(
     '/api/session/credentials',
     { bodyLimit: 16 * 1024 },
     async (request, reply) => {
+      if (!allowCredentialLogin) {
+        return reply.code(403).send({
+          error:
+            'Đăng nhập bằng Email/Mật khẩu đã tắt mặc định để tránh lộ mật khẩu và checkpoint. Hãy dùng Trình duyệt thật hoặc Cookie.'
+        });
+      }
+
       const body = asBodyRecord(request.body);
       const email = typeof body.email === 'string' ? body.email.trim() : '';
       const password = typeof body.password === 'string' ? body.password : '';

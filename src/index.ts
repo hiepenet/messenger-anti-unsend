@@ -14,6 +14,7 @@ import type { MessengerTransport } from './messenger/mqtt-types.js';
 import { SessionManager } from './messenger/session-manager.js';
 import { Ws3FcaTransport } from './messenger/ws3-transport.js';
 import { createAppServer } from './server/app-server.js';
+import { loadOrCreateMasterKey } from './security/secret-crypto.js';
 import { CacheCleaner } from './storage/cache-cleaner.js';
 import { AppDatabase } from './storage/database.js';
 
@@ -27,6 +28,7 @@ export interface StartApplicationOptions {
   port?: number;
   host?: string;
   headlessOnly?: boolean;
+  openDashboardOnStartup?: boolean;
   autoResumeSession?: boolean;
   transport?: MessengerTransport;
   minSendDelayMs?: number;
@@ -76,9 +78,10 @@ export async function startApplication(
 
   const mediaCacheDir = path.join(dataDir, 'media-cache');
   const eventAttachmentsDir = path.join(dataDir, 'event-attachments');
-  const launcherPath = path.join(projectRoot, 'scripts', 'start-windows.bat');
+  const launcherPath = path.join(projectRoot, 'scripts', 'start-windows-hidden.vbs');
   const staticUiDir = path.join(projectRoot, 'dist', 'ui');
   const headlessOnly = options.headlessOnly ?? (isRender || process.platform !== 'win32');
+  const openDashboardOnStartup = options.openDashboardOnStartup ?? true;
 
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(mediaCacheDir, { recursive: true });
@@ -87,8 +90,13 @@ export async function startApplication(
   const logger = new RotatingFileLogger(path.join(dataDir, 'logs', 'app.log'));
   logger.info('Starting Messenger Anti-Unsend', { dataDir, headlessOnly, isRender });
 
+  const masterKey = loadOrCreateMasterKey({
+    envKey: env.APPSTATE_ENCRYPTION_KEY,
+    keyFilePath: path.join(dataDir, '.secret.key')
+  });
   const db = await AppDatabase.open(
-    dbAuthToken ? { url: dbTarget, authToken: dbAuthToken } : dbTarget
+    dbAuthToken ? { url: dbTarget, authToken: dbAuthToken } : dbTarget,
+    { encryptionKey: masterKey }
   );
 
   const cacheCleaner = new CacheCleaner(db, mediaCacheDir, { logger });
@@ -109,9 +117,10 @@ export async function startApplication(
     const port = options.port ?? parseValidEnvPort(env.PORT) ?? settings.port;
     const host =
       options.host ??
-      (isRender || Boolean(env.PORT?.trim()) || settings.adminPassword.trim().length > 0
-        ? '0.0.0.0'
-        : '127.0.0.1');
+      (isRender || env.HOST?.trim() === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1');
+    const allowCredentialLogin =
+      (env.ALLOW_CREDENTIAL_LOGIN ?? '').trim().toLowerCase() === 'true';
+    const canUseLocalBrowserLogin = !headlessOnly;
 
     cacheCleaner.start();
 
@@ -124,6 +133,7 @@ export async function startApplication(
       db,
       transport,
       envAppState,
+      profileDir: path.join(dataDir, 'browser-profile'),
       onStatusChange: () => {
         void serverHandle?.broadcastState();
       },
@@ -177,6 +187,8 @@ export async function startApplication(
       watcherPool: botEngine,
       eventScheduler: scheduler,
       eventAttachmentsDir,
+      allowCredentialLogin,
+      canUseLocalBrowserLogin,
       staticDir: fs.existsSync(path.join(staticUiDir, 'index.html')) ? staticUiDir : undefined,
       ...(canManageStartup
         ? {
@@ -251,7 +263,9 @@ export async function startApplication(
     if (!headlessOnly) {
       trayHandle = shell.startSystemTray({
         onOpenDashboard: () => {
-          shell.openDashboardWindow(dashboardUrl);
+          if (openDashboardOnStartup) {
+        shell.openDashboardWindow(dashboardUrl);
+      }
         },
         onTogglePause: () => {
           void (async () => {
@@ -276,7 +290,9 @@ export async function startApplication(
         }
       });
 
-      shell.openDashboardWindow(dashboardUrl);
+      if (openDashboardOnStartup) {
+        shell.openDashboardWindow(dashboardUrl);
+      }
     }
 
     return {
@@ -301,13 +317,20 @@ export async function startApplication(
   }
 }
 
-export function parseCliArgs(argv: string[]): { headlessOnly?: boolean; port?: number } {
+export function parseCliArgs(argv: string[]): {
+  headlessOnly?: boolean;
+  openDashboardOnStartup?: boolean;
+  port?: number;
+} {
   let headlessOnly: boolean | undefined;
+  let openDashboardOnStartup: boolean | undefined;
   let port: number | undefined;
 
   for (const arg of argv) {
     if (arg === '--headless-only' || arg === '--server-mode') {
       headlessOnly = true;
+    } else if (arg === '--background' || arg === '--silent' || arg === '--no-window') {
+      openDashboardOnStartup = false;
     } else if (arg.startsWith('--port=')) {
       const rawPort = arg.slice('--port='.length).trim();
       if (rawPort.length > 0 && /^\d+$/.test(rawPort)) {
@@ -319,7 +342,7 @@ export function parseCliArgs(argv: string[]): { headlessOnly?: boolean; port?: n
     }
   }
 
-  return { headlessOnly, port };
+  return { headlessOnly, openDashboardOnStartup, port };
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
@@ -329,6 +352,7 @@ if (invokedPath === selfPath) {
   const cli = parseCliArgs(process.argv.slice(2));
   startApplication({
     headlessOnly: cli.headlessOnly,
+    openDashboardOnStartup: cli.openDashboardOnStartup,
     port: cli.port
   })
     .then((app) => {
