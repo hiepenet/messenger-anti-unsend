@@ -62,7 +62,13 @@ export interface Ws3FcaRawAttachment {
   name?: string | null;
   fileSize?: number | string | null;
   mimeType?: string | null;
+  title?: string | null;
+  description?: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   isUnrecognized?: boolean;
+  error?: unknown;
 }
 
 export interface Ws3FcaRawEvent {

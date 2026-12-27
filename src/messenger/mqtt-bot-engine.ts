@@ -360,10 +360,18 @@ export class MqttBotEngine implements EventMessageSender {
     }
 
     const mediaAttachments = event.attachments.filter(
-      (att) => att.type !== 'sticker' && Boolean(att.url && att.url.trim().length > 0)
+      (att) =>
+        att.type !== 'sticker' &&
+        att.type !== 'share' &&
+        att.type !== 'location' &&
+        Boolean(att.url && att.url.trim().length > 0)
     );
     const unresolvedMediaCount = event.attachments.filter(
-      (att) => att.type !== 'sticker' && (!att.url || att.url.trim().length === 0)
+      (att) =>
+        att.type !== 'sticker' &&
+        att.type !== 'share' &&
+        att.type !== 'location' &&
+        (!att.url || att.url.trim().length === 0)
     ).length;
     if (unresolvedMediaCount > 0) {
       this.logger?.warn('Incoming message contains media attachments without downloadable URLs', {
@@ -373,6 +381,41 @@ export class MqttBotEngine implements EventMessageSender {
       });
     }
 
+    const richTextLines: string[] = [];
+    for (const att of event.attachments) {
+      if (att.type === 'share') {
+        const parts: string[] = [];
+        const title = att.title?.trim();
+        const desc = att.description?.trim();
+        const url = att.url?.trim();
+        if (title) parts.push(`🔗 ${title}`);
+        if (desc && desc !== title) parts.push(desc);
+        if (url && !event.body.includes(url)) {
+          parts.push(title ? url : `🔗 ${url}`);
+        }
+        if (parts.length > 0) {
+          richTextLines.push(parts.join('\n'));
+        }
+      } else if (att.type === 'location') {
+        const parts: string[] = [];
+        const title = att.title?.trim();
+        const url = att.url?.trim();
+        if (title) parts.push(`📍 Vị trí: ${title}`);
+        if (url && !event.body.includes(url)) {
+          parts.push(title ? url : `📍 ${url}`);
+        }
+        if (parts.length > 0) {
+          richTextLines.push(parts.join('\n'));
+        }
+      }
+    }
+    const effectiveTextContent =
+      richTextLines.length === 0
+        ? event.body
+        : trimmedBody.length > 0
+          ? `${event.body}\n${richTextLines.join('\n')}`
+          : richTextLines.join('\n');
+
     await this.trackDbOp(
       this.db.saveCachedMessage(
         {
@@ -381,11 +424,12 @@ export class MqttBotEngine implements EventMessageSender {
           senderName,
           senderKey: event.senderId.trim() || null,
           isSelf: false,
-          textContent: event.body,
+          textContent: effectiveTextContent,
           specialIcon,
           stickerId,
           stickerUri,
           hasOversizedMedia: false,
+          failedMediaCount: unresolvedMediaCount,
           unsendHandled: false,
           createdAt: event.timestampMs || Date.now()
         },
@@ -421,7 +465,7 @@ export class MqttBotEngine implements EventMessageSender {
           if (!this.started || epoch !== this.runEpoch) {
             return;
           }
-          if (result.attachments.length > 0 || result.hasOversizedMedia) {
+          if (result.attachments.length > 0 || result.hasOversizedMedia || result.failedCount > 0) {
             const cachedAttachments = result.attachments.map((att) => ({
               localMsgId: event.messageId,
               mediaType: att.mediaType,
@@ -433,7 +477,8 @@ export class MqttBotEngine implements EventMessageSender {
               this.db.addCachedAttachments(
                 event.messageId,
                 cachedAttachments,
-                result.hasOversizedMedia
+                result.hasOversizedMedia,
+                result.failedCount
               )
             );
           }
@@ -443,6 +488,9 @@ export class MqttBotEngine implements EventMessageSender {
             messageId: event.messageId,
             error: err instanceof Error ? err.message : String(err)
           });
+          await this.trackDbOp(
+            this.db.addCachedAttachments(event.messageId, [], false, mediaAttachments.length)
+          ).catch(() => {});
         } finally {
           if (this.inFlightDownloads.get(event.messageId) === downloadPromise) {
             this.inFlightDownloads.delete(event.messageId);
@@ -548,13 +596,7 @@ export class MqttBotEngine implements EventMessageSender {
       rules: this.db.listIgnoredUsers()
     });
 
-    const loggedTextContent =
-      cached.textContent ||
-      (cached.specialIcon === 'like'
-        ? '👍 (Nút Like)'
-        : cached.stickerId
-          ? '🎭 (Nhãn dán)'
-          : '');
+    const loggedTextContent = this.buildUnsendLogText(cached);
 
     if (ignoreDecision.ignore) {
       const claimed = await this.trackDbOp(this.db.markUnsendHandled(event.messageId));
@@ -595,16 +637,22 @@ export class MqttBotEngine implements EventMessageSender {
     }
 
     const hasNativeStickerOrLike = Boolean(cached.stickerId || cached.specialIcon === 'like');
+    const failedMediaCount = cached.failedMediaCount ?? 0;
+    const effectiveMissingCount =
+      existingAttachmentPaths.length === 0 && hasNativeStickerOrLike
+        ? 0
+        : missingAttachmentsCount;
+    const hasTextContent = cached.textContent.trim().length > 0;
+    const hasMediaNotice =
+      cached.hasOversizedMedia || failedMediaCount > 0 || effectiveMissingCount > 0;
     const formattedText = formatResendText({
       template: settings.resendTemplate,
       senderName: cached.senderName,
       textContent: cached.textContent,
       hasAttachments: existingAttachmentPaths.length > 0 || hasNativeStickerOrLike,
       hasOversizedMedia: cached.hasOversizedMedia,
-      missingAttachmentsCount:
-        existingAttachmentPaths.length === 0 && hasNativeStickerOrLike
-          ? 0
-          : missingAttachmentsCount
+      missingAttachmentsCount: effectiveMissingCount,
+      failedMediaCount
     });
 
     let sent = false;
@@ -621,6 +669,17 @@ export class MqttBotEngine implements EventMessageSender {
           throw new Error('Phiên Messenger chưa sẵn sàng để gửi lại tin nhắn');
         }
 
+        if (
+          existingAttachmentPaths.length === 0 &&
+          !hasNativeStickerOrLike &&
+          !hasTextContent &&
+          !hasMediaNotice
+        ) {
+          throw new Error(
+            'Không có nội dung để gửi lại (tin nhắn rỗng hoặc loại đính kèm chưa được hỗ trợ)'
+          );
+        }
+
         await this.waitForSendPacing(event.threadId);
 
         try {
@@ -635,9 +694,22 @@ export class MqttBotEngine implements EventMessageSender {
             await client.sendMessage(event.threadId, {
               body: formattedText
             });
-            await client.sendMessage(event.threadId, {
-              sticker: stickerId
-            });
+            try {
+              await client.sendMessage(event.threadId, {
+                sticker: stickerId
+              });
+            } catch (stickerErr) {
+              const fallbackSent = await this.trySendStickerUriFallback(
+                client,
+                event.threadId,
+                event.messageId,
+                stickerId,
+                cached.stickerUri ?? null
+              );
+              if (!fallbackSent) {
+                throw stickerErr;
+              }
+            }
             sentMediaCount = 1;
           } else {
             if (formattedText.trim().length === 0) {
@@ -678,6 +750,117 @@ export class MqttBotEngine implements EventMessageSender {
       })
     );
     this.onEvent?.({ type: 'unsend_logged', entry: logEntry });
+  }
+
+  private buildUnsendLogText(cached: {
+    textContent: string;
+    specialIcon?: SpecialIconType | null;
+    stickerId?: string | null;
+    hasOversizedMedia: boolean;
+    failedMediaCount?: number;
+    attachments: Array<{ mediaType: string }>;
+  }): string {
+    if (cached.textContent.trim().length > 0) {
+      return cached.textContent;
+    }
+    if (cached.specialIcon === 'like') {
+      return '👍 (Nút Like)';
+    }
+    if (cached.stickerId) {
+      return '🎭 (Nhãn dán)';
+    }
+    if (cached.attachments.length > 0) {
+      const counts = new Map<string, number>();
+      for (const att of cached.attachments) {
+        counts.set(att.mediaType, (counts.get(att.mediaType) ?? 0) + 1);
+      }
+      const labels: string[] = [];
+      for (const [type, count] of counts.entries()) {
+        switch (type) {
+          case 'image':
+            labels.push(`🖼️ (${count} ảnh)`);
+            break;
+          case 'video':
+            labels.push(`🎥 (${count} video)`);
+            break;
+          case 'audio':
+            labels.push(`🎵 (${count} âm thanh)`);
+            break;
+          case 'sticker':
+            labels.push(`🎭 (${count} nhãn dán)`);
+            break;
+          default:
+            labels.push(`📎 (${count} tệp)`);
+            break;
+        }
+      }
+      return labels.join(', ');
+    }
+    if (cached.hasOversizedMedia) {
+      return '📦 (Tệp vượt giới hạn 10MB)';
+    }
+    if ((cached.failedMediaCount ?? 0) > 0) {
+      return `⚠️ (Không tải được ${cached.failedMediaCount} tệp)`;
+    }
+    return '';
+  }
+
+  private async trySendStickerUriFallback(
+    client: MessengerApiClient,
+    threadId: string,
+    messageId: string,
+    stickerId: string,
+    stickerUri: string | null
+  ): Promise<boolean> {
+    if (!stickerUri || !/^https?:\/\//i.test(stickerUri.trim())) {
+      return false;
+    }
+    try {
+      const cookieHeader = this.buildCookieHeader(client);
+      const userAgent = this.sessionManager.getBrowserProfile?.()?.userAgent;
+      const dlOptions =
+        cookieHeader || userAgent
+          ? {
+              ...(cookieHeader ? { cookieHeader } : {}),
+              ...(userAgent ? { userAgent } : {})
+            }
+          : undefined;
+      const dl = await this.downloader.downloadAttachments(
+        threadId,
+        `${messageId}-sticker`,
+        [
+          {
+            type: 'photo',
+            id: stickerId,
+            url: stickerUri.trim(),
+            filename: `sticker-${stickerId}.png`,
+            fileSize: null
+          }
+        ],
+        dlOptions
+      );
+      if (dl.attachments.length === 0) {
+        return false;
+      }
+      const fallbackPath = dl.attachments[0].filePath;
+      try {
+        await client.sendMessage(threadId, {
+          attachmentPaths: [fallbackPath]
+        });
+        return true;
+      } finally {
+        await fsp.unlink(fallbackPath).catch(() => {});
+        await fsp.rmdir(fallbackPath.replace(/[\\/][^\\/]+$/, '')).catch(() => {});
+      }
+    } catch (fallbackErr) {
+      this.logger?.warn('Sticker URI image fallback failed', {
+        threadId,
+        messageId,
+        stickerId,
+        error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
+      });
+      return false;
+    }
   }
 
   private resolveSenderName(

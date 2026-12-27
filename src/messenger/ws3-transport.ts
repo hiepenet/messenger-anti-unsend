@@ -56,8 +56,67 @@ const SUPPORTED_ATTACHMENT_KINDS = new Set<MqttAttachmentKind>([
   'sticker',
   'video',
   'audio',
-  'file'
+  'file',
+  'share',
+  'location'
 ]);
+
+function extractLocationDetailsFromUrl(rawUrl: string | null): {
+  cleanUrl: string | null;
+  address: string | null;
+} {
+  if (!rawUrl) {
+    return { cleanUrl: null, address: null };
+  }
+  try {
+    const outer = new URL(rawUrl);
+    const wrapped = outer.searchParams.get('u');
+    const targetUrl = wrapped ? new URL(wrapped) : outer;
+    const where1 = targetUrl.searchParams.get('where1')?.trim() || null;
+    return {
+      cleanUrl: wrapped || rawUrl,
+      address: where1
+    };
+  } catch {
+    return { cleanUrl: rawUrl, address: null };
+  }
+}
+
+function summarizeDroppedAttachment(rawAtt: unknown): Record<string, unknown> {
+  const rec = asRecord(rawAtt);
+  if (!rec) {
+    return { valueType: typeof rawAtt };
+  }
+  const mercury = asRecord(rec.mercury) ?? parseMaybeJsonObject(rec.mercuryJSON);
+  const blob =
+    asRecord(mercury?.blob_attachment) ??
+    asRecord(rec.blob_attachment) ??
+    asRecord(mercury?.sticker_attachment) ??
+    asRecord(rec.sticker_attachment) ??
+    asRecord(mercury?.extensible_attachment) ??
+    asRecord(rec.extensible_attachment);
+  const story = asRecord(blob?.story_attachment);
+  const target = asRecord(story?.target);
+  return {
+    type: pickNonEmptyString(rec.type) ?? null,
+    typename: pickNonEmptyString(blob?.__typename, target?.__typename) ?? null,
+    attachType: pickNonEmptyString(mercury?.attach_type, rec.attach_type) ?? null,
+    isUnrecognized: Boolean(rec.isUnrecognized),
+    keys: Object.keys(rec).slice(0, 12),
+    mercuryKeys: mercury ? Object.keys(mercury).slice(0, 12) : undefined,
+    blobKeys: blob ? Object.keys(blob).slice(0, 12) : undefined
+  };
+}
+
+function isAttachmentMissingRequiredData(att: MqttIncomingAttachment): boolean {
+  if (att.type === 'sticker') {
+    return false;
+  }
+  if (att.type === 'share' || att.type === 'location') {
+    return !att.url && !att.title && !att.description;
+  }
+  return !att.url;
+}
 
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.m4a', '.ogg', '.opus', '.aac', '.wav', '.amr', '.oga']);
 
@@ -349,6 +408,51 @@ export function normalizeRawWs3Attachment(attachment1: unknown): Ws3FcaRawAttach
     }
   }
 
+  // Handle ExtensibleAttachment (shared links, Facebook stories/reels/posts, locations) null-safely
+  const extensible =
+    asRecord(mercury?.extensible_attachment) ??
+    asRecord(raw.extensible_attachment) ??
+    (typename === 'ExtensibleAttachment' || typename === 'MessageLocation' ? blob : null);
+  if (extensible) {
+    const story = asRecord(extensible.story_attachment);
+    const storyTarget = asRecord(story?.target);
+    const isLocation =
+      typename === 'MessageLocation' ||
+      pickNonEmptyString(storyTarget?.__typename) === 'MessageLocation';
+    const rawTitle = pickNonEmptyString(
+      asRecord(story?.title_with_entities)?.text,
+      story?.title
+    );
+    const rawDescription = pickNonEmptyString(
+      asRecord(story?.description)?.text,
+      story?.description
+    );
+    const rawStoryUrl = pickNonEmptyString(story?.url, extensible.url, metadata?.url);
+    const id = pickNonEmptyString(extensible.legacy_attachment_id, fallbackId) ?? undefined;
+
+    if (isLocation) {
+      const { cleanUrl, address } = extractLocationDetailsFromUrl(rawStoryUrl);
+      if (cleanUrl || address || rawTitle || rawDescription) {
+        return {
+          type: 'location',
+          ID: id,
+          url: cleanUrl ?? undefined,
+          title: rawTitle ?? undefined,
+          address: address ?? undefined,
+          description: rawDescription ?? undefined
+        };
+      }
+    } else if (rawStoryUrl || rawTitle || rawDescription) {
+      return {
+        type: 'share',
+        ID: id,
+        url: rawStoryUrl ?? undefined,
+        title: rawTitle ?? undefined,
+        description: rawDescription ?? undefined
+      };
+    }
+  }
+
   // Handle legacy attach_type on mercury or root attachment
   const attachType = pickNonEmptyString(mercury?.attach_type, raw.attach_type);
   if (attachType && SUPPORTED_ATTACHMENT_KINDS.has(attachType as MqttAttachmentKind)) {
@@ -425,6 +529,27 @@ function mapAttachment(raw: Ws3FcaRawAttachment): MqttIncomingAttachment | null 
   }
 
   const kind = rawType as MqttAttachmentKind;
+  if (kind === 'share' || kind === 'location') {
+    if (normalized.isUnrecognized && !pickNonEmptyString(normalized.url, normalized.title, normalized.address, normalized.description)) {
+      return null;
+    }
+    const url = pickNonEmptyString(normalized.url);
+    const title = pickNonEmptyString(normalized.title, normalized.address);
+    const description = pickNonEmptyString(normalized.description);
+    if (!url && !title && !description) {
+      return null;
+    }
+    return {
+      type: kind,
+      id: pickNonEmptyString(normalized.ID, normalized.id, normalized.fbid),
+      url,
+      filename: null,
+      fileSize: null,
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {})
+    };
+  }
+
   let url: string | null = null;
   switch (kind) {
     case 'photo':
@@ -465,7 +590,11 @@ function mapAttachment(raw: Ws3FcaRawAttachment): MqttIncomingAttachment | null 
 
 function mapIncomingEvent(
   raw: Ws3FcaRawEvent | null | undefined
-): { event: MqttIncomingEvent; hasUnrecognizedAttachments: boolean } | null {
+): {
+  event: MqttIncomingEvent;
+  hasUnrecognizedAttachments: boolean;
+  droppedAttachments: Array<Record<string, unknown>>;
+} | null {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
@@ -481,18 +610,27 @@ function mapIncomingEvent(
   if (raw.type === 'message' || raw.type === 'message_reply') {
     const rawAttachments = Array.isArray(raw.attachments) ? raw.attachments : [];
     const attachments: MqttIncomingAttachment[] = [];
+    const droppedAttachments: Array<Record<string, unknown>> = [];
     let hasUnrecognizedAttachments = false;
 
     for (const rawAtt of rawAttachments) {
       const mapped = mapAttachment(rawAtt);
       if (mapped) {
         attachments.push(mapped);
-      } else if (
-        rawAtt &&
-        typeof rawAtt === 'object' &&
-        (rawAtt.type === 'unknown' || rawAtt.isUnrecognized || !rawAtt.type)
-      ) {
-        hasUnrecognizedAttachments = true;
+      } else {
+        droppedAttachments.push(summarizeDroppedAttachment(rawAtt));
+        if (
+          rawAtt &&
+          typeof rawAtt === 'object' &&
+          (rawAtt.type === 'unknown' ||
+            rawAtt.type === 'error' ||
+            rawAtt.type === 'share' ||
+            rawAtt.type === 'location' ||
+            rawAtt.isUnrecognized ||
+            !rawAtt.type)
+        ) {
+          hasUnrecognizedAttachments = true;
+        }
       }
     }
 
@@ -506,7 +644,8 @@ function mapIncomingEvent(
         attachments,
         timestampMs: parseTimestampMs(raw.timestamp)
       },
-      hasUnrecognizedAttachments
+      hasUnrecognizedAttachments,
+      droppedAttachments
     };
   }
 
@@ -519,7 +658,8 @@ function mapIncomingEvent(
         senderId,
         deletionTimestampMs: parseTimestampMs(raw.deletionTimestamp ?? raw.timestamp)
       },
-      hasUnrecognizedAttachments: false
+      hasUnrecognizedAttachments: false,
+      droppedAttachments: []
     };
   }
 
@@ -1229,7 +1369,7 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
     // Step 2: Hydrate remaining video/audio/file/photo URLs or unrecognized deltas via getThreadHistory
     const stillNeedsHistory =
       hasUnrecognizedAttachments ||
-      attachments.some((att) => att.type !== 'sticker' && !att.url);
+      attachments.some((att) => isAttachmentMissingRequiredData(att));
 
     if (stillNeedsHistory && typeof this.api.getThreadHistory === 'function') {
       try {
@@ -1242,6 +1382,16 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
             const hydrated = matched.attachments
               .map(mapAttachment)
               .filter((att): att is MqttIncomingAttachment => att !== null);
+            const droppedAfterHydrate = matched.attachments
+              .filter((rawAtt) => mapAttachment(rawAtt) === null)
+              .map(summarizeDroppedAttachment);
+            if (droppedAfterHydrate.length > 0) {
+              this.logger?.warn('Dropped unsupported attachment(s) after history hydration', {
+                threadId: event.threadId,
+                messageId: event.messageId,
+                dropped: droppedAfterHydrate
+              });
+            }
             if (hydrated.length > 0) {
               return { ...event, attachments: hydrated };
             }
@@ -1318,11 +1468,19 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
           return;
         }
 
-        const { event, hasUnrecognizedAttachments } = mappedResult;
+        const { event, hasUnrecognizedAttachments, droppedAttachments } = mappedResult;
         const needsHydration =
           event.type === 'message' &&
           (hasUnrecognizedAttachments ||
-            event.attachments.some((att) => att.type !== 'sticker' && !att.url));
+            event.attachments.some((att) => isAttachmentMissingRequiredData(att)));
+
+        if (!needsHydration && droppedAttachments.length > 0 && event.type === 'message') {
+          this.logger?.warn('Dropped unsupported MQTT attachment(s)', {
+            threadId: event.threadId,
+            messageId: event.messageId,
+            dropped: droppedAttachments
+          });
+        }
 
         if (!needsHydration && !threadEventQueues.has(event.threadId)) {
           onEvent(event);
@@ -1336,6 +1494,16 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
               event,
               hasUnrecognizedAttachments
             );
+            if (
+              droppedAttachments.length > 0 &&
+              hydrated.attachments.length <= event.attachments.length
+            ) {
+              this.logger?.warn('Attachment(s) could not be hydrated and were dropped', {
+                threadId: event.threadId,
+                messageId: event.messageId,
+                dropped: droppedAttachments
+              });
+            }
             if (!stopped) {
               onEvent(hydrated);
             }

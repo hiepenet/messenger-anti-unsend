@@ -18,7 +18,9 @@ export type MqttAttachmentKind =
   | 'sticker'
   | 'video'
   | 'audio'
-  | 'file';
+  | 'file'
+  | 'share'
+  | 'location';
 
 export interface MqttIncomingAttachment {
   type: MqttAttachmentKind;
@@ -26,6 +28,8 @@ export interface MqttIncomingAttachment {
   url: string | null;
   filename: string | null;
   fileSize: number | null;
+  title?: string | null;
+  description?: string | null;
 }
 
 export type MqttIncomingEvent =

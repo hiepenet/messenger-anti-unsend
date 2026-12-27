@@ -603,7 +603,7 @@ describe('Full QA Test Plan Simulation (MQTT + libSQL Stack on Isolated Temp Dat
       mqtt.emitUnsend({ threadId: '5001', messageId: 'mid.$oversized', senderId: '20007' });
       await vi.waitFor(() => expect(mqtt.getSent('5001')).toHaveLength(beforeOversized + 1));
       expect(mqtt.getSent('5001')[beforeOversized].body).toBe(
-        '[Mai Vũ] vừa thu hồi: (Có tệp đính kèm vượt quá giới hạn gửi lại 25MB của Messenger)'
+        '[Mai Vũ] vừa thu hồi: (Có tệp đính kèm vượt quá giới hạn gửi lại 10MB)'
       );
       expect(mqtt.getSent('5001')[beforeOversized].attachmentNames).toEqual([]);
 

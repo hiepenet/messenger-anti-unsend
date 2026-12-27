@@ -549,6 +549,13 @@ describe('Ws3FcaTransport', () => {
             url: 'https://cdn.fb.test/sticker.png',
             filename: null,
             fileSize: null
+          },
+          {
+            type: 'share',
+            id: 'share1',
+            url: 'https://example.com',
+            filename: null,
+            fileSize: null
           }
         ]
       },
@@ -1161,6 +1168,116 @@ describe('Ws3FcaTransport', () => {
     expect(uploadHeaders.Referer).toBe('https://www.facebook.com/');
   });
 
+  it('normalizes ExtensibleAttachment share (including null title_with_entities/properties) and MessageLocation safely', () => {
+    const storyShare = normalizeRawWs3Attachment({
+      id: 'ext-1',
+      mercury: {
+        extensible_attachment: {
+          legacy_attachment_id: 'ext-1',
+          story_attachment: {
+            url: 'https://www.facebook.com/story.php?story_fbid=10242420235436471&id=1661156663',
+            title_with_entities: { text: 'Bài viết mới' },
+            description: { text: 'Nội dung tóm tắt' },
+            properties: null
+          }
+        }
+      }
+    });
+    expect(storyShare).toMatchObject({
+      type: 'share',
+      ID: 'ext-1',
+      url: 'https://www.facebook.com/story.php?story_fbid=10242420235436471&id=1661156663',
+      title: 'Bài viết mới',
+      description: 'Nội dung tóm tắt'
+    });
+
+    const minimalShare = normalizeRawWs3Attachment({
+      id: 'ext-2',
+      mercuryJSON: JSON.stringify({
+        extensible_attachment: {
+          story_attachment: {
+            url: 'https://www.facebook.com/reel/123456'
+          }
+        }
+      })
+    });
+    expect(minimalShare).toMatchObject({
+      type: 'share',
+      url: 'https://www.facebook.com/reel/123456'
+    });
+
+    const locationAtt = normalizeRawWs3Attachment({
+      id: 'loc-1',
+      mercury: {
+        extensible_attachment: {
+          legacy_attachment_id: 'loc-1',
+          story_attachment: {
+            url: 'https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.bing.com%2Fmaps%3Fwhere1%3D21.02%2C%2B105.85',
+            title_with_entities: { text: 'Hà Nội' },
+            target: { __typename: 'MessageLocation' }
+          }
+        }
+      }
+    });
+    expect(locationAtt).toMatchObject({
+      type: 'location',
+      ID: 'loc-1',
+      title: 'Hà Nội',
+      address: '21.02, 105.85'
+    });
+  });
+
+  it('logs safe structural warning without leaking tokens/cookies when an attachment is dropped', async () => {
+    let mqttCb: ((err: unknown, ev: Record<string, unknown> | null) => void) | null = null;
+    const logger = createMemoryLogger();
+
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: async () => ({ messageID: 'm1' }),
+      listenMqtt: async (cb) => {
+        mqttCb = cb as never;
+        return { stop: () => {} };
+      }
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi),
+      logger
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+    const received: MqttIncomingEvent[] = [];
+    client.listen(
+      (ev) => received.push(ev),
+      () => {}
+    );
+    await vi.waitFor(() => expect(mqttCb).not.toBeNull());
+
+    mqttCb!(null, {
+      type: 'message',
+      threadID: 'grp-drop',
+      messageID: 'mid.drop.1',
+      senderID: '20001',
+      body: '',
+      timestamp: '1700000000500',
+      attachments: [
+        {
+          type: 'future_xma_card',
+          secretToken: 'should_not_appear_in_logs',
+          url: 'https://secret.example.com?access_token=TOPSECRET'
+        }
+      ]
+    });
+
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    const serialized = JSON.stringify((logger.warn as ReturnType<typeof vi.fn>).mock.calls[0]);
+    expect(serialized).toContain('future_xma_card');
+    expect(serialized).not.toContain('should_not_appear_in_logs');
+    expect(serialized).not.toContain('TOPSECRET');
+  });
 
   it('locks ws3-fca user-agent consistently across requests, skips unsolicited markAsReadAll when autoMarkRead is false, and throws descriptive /messaging/send/ errors', async () => {
     const transport = new Ws3FcaTransport();

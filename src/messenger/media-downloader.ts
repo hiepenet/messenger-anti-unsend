@@ -45,6 +45,7 @@ export interface DownloadedAttachment {
 export interface DownloadBatchResult {
   attachments: DownloadedAttachment[];
   hasOversizedMedia: boolean;
+  failedCount: number;
 }
 
 export interface MediaDownloaderOptions {
@@ -62,7 +63,9 @@ const DEFAULT_EXT_BY_KIND: Record<MqttAttachmentKind, string> = {
   sticker: '.png',
   video: '.mp4',
   audio: '.mp3',
-  file: '.bin'
+  file: '.bin',
+  share: '.bin',
+  location: '.bin'
 };
 
 const MIME_TO_EXT: Record<string, string> = {
@@ -322,7 +325,7 @@ export class MediaDownloader {
     options?: DownloadAttachmentsOptions
   ): Promise<DownloadBatchResult> {
     if (!Array.isArray(attachments) || attachments.length === 0) {
-      return { attachments: [], hasOversizedMedia: false };
+      return { attachments: [], hasOversizedMedia: false, failedCount: 0 };
     }
 
     const safeThread = sanitizePathSegment(threadId, 'thread');
@@ -337,7 +340,12 @@ export class MediaDownloader {
 
     const outcomes = await Promise.all(
       attachments.map((att, index) => {
-        if (att.type === 'sticker' || !isHttpOrHttpsUrl(att.url)) {
+        if (
+          att.type === 'sticker' ||
+          att.type === 'share' ||
+          att.type === 'location' ||
+          !isHttpOrHttpsUrl(att.url)
+        ) {
           return Promise.resolve<SingleDownloadOutcome>({ status: 'skipped' });
         }
         const validUrl = att.url.trim();
@@ -349,12 +357,15 @@ export class MediaDownloader {
 
     const downloaded: DownloadedAttachment[] = [];
     let hasOversizedMedia = false;
+    let failedCount = 0;
 
     for (const outcome of outcomes) {
       if (outcome.status === 'ok') {
         downloaded.push(outcome.attachment);
       } else if (outcome.status === 'oversized') {
         hasOversizedMedia = true;
+      } else if (outcome.status === 'error') {
+        failedCount += 1;
       }
     }
 
@@ -364,7 +375,8 @@ export class MediaDownloader {
 
     return {
       attachments: downloaded,
-      hasOversizedMedia
+      hasOversizedMedia,
+      failedCount
     };
   }
 

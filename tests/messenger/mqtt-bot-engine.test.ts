@@ -503,6 +503,7 @@ describe('MediaDownloader', () => {
     ]);
 
     expect(res.hasOversizedMedia).toBe(false);
+    expect(res.failedCount).toBe(2);
     expect(res.attachments).toHaveLength(1);
     expect(path.basename(res.attachments[0].filePath)).toBe('ok.png');
     expect(logger.warn).toHaveBeenCalled();
@@ -1054,7 +1055,7 @@ describe('MqttBotEngine', () => {
 
       await vi.waitFor(() => expect(controlled.sendMessageMock).toHaveBeenCalledTimes(2));
       expect(controlled.sendMessageMock.mock.calls[1][1]).toEqual({
-        body: '[Lê Hải] vừa thu hồi: (Có tệp đính kèm vượt quá giới hạn gửi lại 25MB của Messenger)'
+        body: '[Lê Hải] vừa thu hồi: (Có tệp đính kèm vượt quá giới hạn gửi lại 10MB)'
       });
     } finally {
       await ctx.engine.stop();
@@ -1885,6 +1886,276 @@ describe('MqttBotEngine', () => {
       await sm.stop();
       db.close();
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('caches share and location attachments as readable text and resends them on unsend', async () => {
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Hoàng Mạnh Đạt' }
+    });
+    const ctx = await setupEngine({ controlled });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.share.1',
+        senderId: '20001',
+        body: '',
+        attachments: [
+          {
+            type: 'share',
+            id: 'sh1',
+            url: 'https://www.facebook.com/story.php?story_fbid=10242420235436471&id=1661156663',
+            filename: null,
+            fileSize: null,
+            title: 'Bài viết chia sẻ',
+            description: 'Mô tả ngắn'
+          }
+        ],
+        timestampMs: Date.now()
+      });
+
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.loc.1',
+        senderId: '20001',
+        body: '',
+        attachments: [
+          {
+            type: 'location',
+            id: 'loc1',
+            url: 'https://maps.google.com/?q=21.0,105.8',
+            filename: null,
+            fileSize: null,
+            title: 'Cầu lông Cổ Loa'
+          }
+        ],
+        timestampMs: Date.now()
+      });
+
+      await vi.waitFor(async () => {
+        expect(await db.getCachedMessage('mid.share.1')).not.toBeNull();
+        expect(await db.getCachedMessage('mid.loc.1')).not.toBeNull();
+      });
+
+      controlled.emitEvent({
+        type: 'message_unsend',
+        threadId: 'group-1',
+        messageId: 'mid.share.1',
+        senderId: '20001',
+        deletionTimestampMs: Date.now()
+      });
+      controlled.emitEvent({
+        type: 'message_unsend',
+        threadId: 'group-1',
+        messageId: 'mid.loc.1',
+        senderId: '20001',
+        deletionTimestampMs: Date.now()
+      });
+
+      await vi.waitFor(() => expect(controlled.sendMessageMock).toHaveBeenCalledTimes(2));
+      expect(controlled.sendMessageMock.mock.calls[0][1].body).toContain('Bài viết chia sẻ');
+      expect(controlled.sendMessageMock.mock.calls[0][1].body).toContain(
+        'https://www.facebook.com/story.php?story_fbid=10242420235436471&id=1661156663'
+      );
+      expect(controlled.sendMessageMock.mock.calls[1][1].body).toContain('Cầu lông Cổ Loa');
+      expect(controlled.sendMessageMock.mock.calls[1][1].body).toContain(
+        'https://maps.google.com/?q=21.0,105.8'
+      );
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('refuses to resend empty header-only message and logs FAILED instead of RESENT', async () => {
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Vương Khắc Hoàn' }
+    });
+    const ctx = await setupEngine({ controlled });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.empty.1',
+        senderId: '20001',
+        body: '   ',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+      await vi.waitFor(async () => expect(await db.getCachedMessage('mid.empty.1')).not.toBeNull());
+
+      controlled.emitEvent({
+        type: 'message_unsend',
+        threadId: 'group-1',
+        messageId: 'mid.empty.1',
+        senderId: '20001',
+        deletionTimestampMs: Date.now()
+      });
+
+      await vi.waitFor(async () => {
+        const logs = await db.listUnsendLogs();
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toMatchObject({
+          actionTaken: 'FAILED',
+          mediaCount: 0
+        });
+        expect(logs[0].errorMessage).toContain('Không có nội dung');
+      });
+      expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('persists failedMediaCount when download fails and logs clear media description on unsend', async () => {
+    const { baseUrl } = await startHttpFixture((req, res) => {
+      if (req.url === '/broken.jpg') {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      if (req.url === '/ok1.png' || req.url === '/ok2.png') {
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(MOCK_PNG.length) });
+        res.end(MOCK_PNG);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Test' }
+    });
+    const ctx = await setupEngine({ controlled });
+
+    try {
+      // 1. Download fails -> records failedMediaCount and notifies on unsend
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.dl.fail',
+        senderId: '20001',
+        body: '',
+        attachments: [
+          { type: 'photo', id: 'f1', url: `${baseUrl}/broken.jpg`, filename: 'x.jpg', fileSize: null }
+        ],
+        timestampMs: Date.now()
+      });
+      await vi.waitFor(async () => {
+        const cached = await db.getCachedMessage('mid.dl.fail');
+        expect(cached?.failedMediaCount).toBe(1);
+      });
+
+      controlled.emitEvent({
+        type: 'message_unsend',
+        threadId: 'group-1',
+        messageId: 'mid.dl.fail',
+        senderId: '20001',
+        deletionTimestampMs: Date.now()
+      });
+      await vi.waitFor(() => expect(controlled.sendMessageMock).toHaveBeenCalledTimes(1));
+      expect(controlled.sendMessageMock.mock.calls[0][1].body).toBe(
+        '[Nguyễn Test] vừa thu hồi: (Không thể tải 1 tệp đính kèm khi nhận tin)'
+      );
+
+      // 2. Multi-image without text -> sends all images in 1 call and logs descriptive textContent
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.multi.img',
+        senderId: '20001',
+        body: '',
+        attachments: [
+          { type: 'photo', id: 'p1', url: `${baseUrl}/ok1.png`, filename: '1.png', fileSize: MOCK_PNG.length },
+          { type: 'photo', id: 'p2', url: `${baseUrl}/ok2.png`, filename: '2.png', fileSize: MOCK_PNG.length }
+        ],
+        timestampMs: Date.now()
+      });
+      await vi.waitFor(async () => {
+        const cached = await db.getCachedMessage('mid.multi.img');
+        expect(cached?.attachments).toHaveLength(2);
+      });
+      controlled.emitEvent({
+        type: 'message_unsend',
+        threadId: 'group-1',
+        messageId: 'mid.multi.img',
+        senderId: '20001',
+        deletionTimestampMs: Date.now()
+      });
+      await vi.waitFor(() => expect(controlled.sendMessageMock).toHaveBeenCalledTimes(2));
+      expect(controlled.sendMessageMock.mock.calls[1][1].attachmentPaths).toHaveLength(2);
+
+      const logs = await db.listUnsendLogs();
+      const multiLog = logs.find((l) => l.mediaCount === 2);
+      expect(multiLog?.textContent).toContain('2 ảnh');
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('falls back to downloading and sending stickerUri as image when native sticker send fails', async () => {
+    const { baseUrl } = await startHttpFixture((req, res) => {
+      if (req.url === '/sticker.png') {
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(MOCK_PNG.length) });
+        res.end(MOCK_PNG);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Trần Sticker' },
+      onSendMessage: async (_threadId, payload) => {
+        if (payload.sticker) {
+          throw new Error('Sticker ID not available');
+        }
+        return { messageId: 'mid.fallback.ok' };
+      }
+    });
+    const ctx = await setupEngine({ controlled });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.sticker.fb',
+        senderId: '20001',
+        body: '',
+        attachments: [
+          {
+            type: 'sticker',
+            id: '777888999',
+            url: `${baseUrl}/sticker.png`,
+            filename: null,
+            fileSize: null
+          }
+        ],
+        timestampMs: Date.now()
+      });
+      await vi.waitFor(async () => expect(await db.getCachedMessage('mid.sticker.fb')).not.toBeNull());
+
+      controlled.emitEvent({
+        type: 'message_unsend',
+        threadId: 'group-1',
+        messageId: 'mid.sticker.fb',
+        senderId: '20001',
+        deletionTimestampMs: Date.now()
+      });
+
+      await vi.waitFor(() => {
+        const logs = controlled.sendMessageMock.mock.calls;
+        expect(logs.some((c) => Array.isArray(c[1].attachmentPaths) && c[1].attachmentPaths.length === 1)).toBe(true);
+      });
+      const logs = await db.listUnsendLogs();
+      expect(logs[0]).toMatchObject({
+        actionTaken: 'RESENT',
+        mediaCount: 1,
+        errorMessage: null
+      });
+    } finally {
+      await ctx.engine.stop();
     }
   });
 });

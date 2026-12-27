@@ -74,6 +74,7 @@ export interface CachedMessage {
   stickerId?: string | null;
   stickerUri?: string | null;
   hasOversizedMedia: boolean;
+  failedMediaCount?: number;
   unsendHandled: boolean;
   createdAt: number;
 }

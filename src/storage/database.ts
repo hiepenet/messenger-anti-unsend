@@ -313,6 +313,7 @@ export class AppDatabase {
         sticker_id TEXT NULL,
         sticker_uri TEXT NULL,
         has_oversized_media INTEGER NOT NULL DEFAULT 0,
+        failed_media_count INTEGER NOT NULL DEFAULT 0,
         unsend_handled INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
@@ -406,7 +407,8 @@ export class AppDatabase {
     await this.ensureColumns('cached_messages', [
       { name: 'special_icon', sql: 'ALTER TABLE cached_messages ADD COLUMN special_icon TEXT NULL' },
       { name: 'sticker_id', sql: 'ALTER TABLE cached_messages ADD COLUMN sticker_id TEXT NULL' },
-      { name: 'sticker_uri', sql: 'ALTER TABLE cached_messages ADD COLUMN sticker_uri TEXT NULL' }
+      { name: 'sticker_uri', sql: 'ALTER TABLE cached_messages ADD COLUMN sticker_uri TEXT NULL' },
+      { name: 'failed_media_count', sql: 'ALTER TABLE cached_messages ADD COLUMN failed_media_count INTEGER NOT NULL DEFAULT 0' }
     ]);
   }
 
@@ -906,15 +908,16 @@ export class AppDatabase {
       {
         sql: `INSERT INTO cached_messages (
                 local_msg_id, thread_id, sender_name, sender_key, is_self,
-                text_content, special_icon, sticker_id, sticker_uri, has_oversized_media, unsend_handled, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                text_content, special_icon, sticker_id, sticker_uri, has_oversized_media, failed_media_count, unsend_handled, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(local_msg_id) DO UPDATE SET
                 sender_key = COALESCE(excluded.sender_key, cached_messages.sender_key),
                 text_content = excluded.text_content,
                 special_icon = COALESCE(excluded.special_icon, cached_messages.special_icon),
                 sticker_id = COALESCE(excluded.sticker_id, cached_messages.sticker_id),
                 sticker_uri = COALESCE(excluded.sticker_uri, cached_messages.sticker_uri),
-                has_oversized_media = excluded.has_oversized_media`,
+                has_oversized_media = excluded.has_oversized_media,
+                failed_media_count = MAX(cached_messages.failed_media_count, excluded.failed_media_count)`,
         args: [
           msg.localMsgId,
           msg.threadId,
@@ -926,6 +929,7 @@ export class AppDatabase {
           msg.stickerId ?? null,
           msg.stickerUri ?? null,
           msg.hasOversizedMedia ? 1 : 0,
+          Math.max(0, Math.floor(msg.failedMediaCount ?? 0)),
           msg.unsendHandled ? 1 : 0,
           msg.createdAt
         ]
@@ -947,7 +951,8 @@ export class AppDatabase {
   async addCachedAttachments(
     localMsgId: string,
     attachments: Array<Omit<CachedAttachment, 'id'>>,
-    hasOversizedMedia = false
+    hasOversizedMedia = false,
+    failedMediaCount = 0
   ): Promise<void> {
     const existsRs = await this.client.execute({
       sql: 'SELECT 1 FROM cached_messages WHERE local_msg_id = ?',
@@ -956,14 +961,15 @@ export class AppDatabase {
     if (existsRs.rows.length === 0) {
       return;
     }
-    if (!hasOversizedMedia && attachments.length === 0) {
+    const safeFailedCount = Math.max(0, Math.floor(failedMediaCount));
+    if (!hasOversizedMedia && attachments.length === 0 && safeFailedCount === 0) {
       return;
     }
 
     const stmts: InStatement[] = [
       {
-        sql: 'UPDATE cached_messages SET has_oversized_media = CASE WHEN ? = 1 THEN 1 ELSE has_oversized_media END WHERE local_msg_id = ?',
-        args: [hasOversizedMedia ? 1 : 0, localMsgId]
+        sql: 'UPDATE cached_messages SET has_oversized_media = CASE WHEN ? = 1 THEN 1 ELSE has_oversized_media END, failed_media_count = failed_media_count + ? WHERE local_msg_id = ?',
+        args: [hasOversizedMedia ? 1 : 0, safeFailedCount, localMsgId]
       },
       ...attachments.map((att) => ({
         sql: `INSERT INTO cached_attachments (local_msg_id, media_type, file_path, file_size, original_name)
@@ -1025,6 +1031,7 @@ export class AppDatabase {
       stickerId: row.sticker_id != null ? String(row.sticker_id) : null,
       stickerUri: row.sticker_uri != null ? String(row.sticker_uri) : null,
       hasOversizedMedia: Number(row.has_oversized_media) === 1,
+      failedMediaCount: Number(row.failed_media_count ?? 0),
       unsendHandled: Number(row.unsend_handled) === 1,
       createdAt: Number(row.created_at),
       attachments: attRs.rows.map((a) => ({

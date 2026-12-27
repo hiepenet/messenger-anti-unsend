@@ -49,7 +49,7 @@ describe('formatResendText', () => {
         hasAttachments: false,
         hasOversizedMedia: true
       })
-    ).toBe('[Nguyễn A] vừa thu hồi: (Có tệp đính kèm vượt quá giới hạn gửi lại 25MB của Messenger)');
+    ).toBe('[Nguyễn A] vừa thu hồi: (Có tệp đính kèm vượt quá giới hạn gửi lại 10MB)');
 
     expect(
       formatResendText({
@@ -60,7 +60,7 @@ describe('formatResendText', () => {
         hasOversizedMedia: true
       })
     ).toBe(
-      '[Nguyễn A] vừa thu hồi: Video quay hôm qua (Có tệp đính kèm vượt quá giới hạn gửi lại 25MB của Messenger)'
+      '[Nguyễn A] vừa thu hồi: Video quay hôm qua (Có tệp đính kèm vượt quá giới hạn gửi lại 10MB)'
     );
   });
 
@@ -86,5 +86,29 @@ describe('formatResendText', () => {
         missingAttachmentsCount: 2
       })
     ).toBe('[Nguyễn A] vừa thu hồi: Ảnh kỷ niệm (Không tìm thấy 2 tệp đệm đã bị xóa)');
+  });
+
+  it('appends failed media download warning when failedMediaCount > 0', () => {
+    expect(
+      formatResendText({
+        template: DEFAULT_TEMPLATE,
+        senderName: 'Nguyễn A',
+        textContent: '',
+        hasAttachments: false,
+        hasOversizedMedia: false,
+        failedMediaCount: 2
+      })
+    ).toBe('[Nguyễn A] vừa thu hồi: (Không thể tải 2 tệp đính kèm khi nhận tin)');
+
+    expect(
+      formatResendText({
+        template: DEFAULT_TEMPLATE,
+        senderName: 'Nguyễn A',
+        textContent: 'Xem ảnh này',
+        hasAttachments: false,
+        hasOversizedMedia: false,
+        failedMediaCount: 1
+      })
+    ).toBe('[Nguyễn A] vừa thu hồi: Xem ảnh này (Không thể tải 1 tệp đính kèm khi nhận tin)');
   });
 });
