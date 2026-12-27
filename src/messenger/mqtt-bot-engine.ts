@@ -1,6 +1,7 @@
 import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
 import type { IncomingBotMessage } from '../bot/types.js';
+import { shouldTranslateChinese } from '../core/chinese-detector.js';
 import type { EventMessageSender } from '../core/event-scheduler.js';
 import { normalizeSenderKey, shouldIgnoreUnsend } from '../core/ignore-filter.js';
 import { formatResendText } from '../core/message-formatter.js';
@@ -8,6 +9,7 @@ import type { TabActionLock } from '../core/tab-action-lock.js';
 import type { AppLogger, SpecialIconType, WsServerEvent } from '../shared/types.js';
 import type { CacheCleaner } from '../storage/cache-cleaner.js';
 import type { AppDatabase } from '../storage/database.js';
+import type { GeminiTranslator } from './gemini-translator.js';
 import type { MediaDownloader } from './media-downloader.js';
 import {
   formatErrorDetail,
@@ -29,6 +31,14 @@ export const LIKE_STICKER_IDS = new Set([
 const MAX_USER_NAME_CACHE_SIZE = 1000;
 const DEFAULT_MIN_SEND_DELAY_MS = 1000;
 const DEFAULT_PENDING_DOWNLOAD_WAIT_MS = 8000;
+const MAX_TRANSLATE_CONTEXT_COUNT = 20;
+
+function redactSecret(message: string, secret: string): string {
+  if (!secret) {
+    return message;
+  }
+  return message.split(secret).join('[REDACTED]');
+}
 
 export interface MqttBotEngineDeps {
   db: AppDatabase;
@@ -38,6 +48,8 @@ export interface MqttBotEngineDeps {
   cacheCleaner?: CacheCleaner;
   onEvent?: (ev: WsServerEvent) => void;
   onIncomingChatMessage?: IncomingChatMessageHandler;
+  translator?: Pick<GeminiTranslator, 'translateChineseToVietnamese'>;
+  envGeminiApiKey?: string;
   logger?: AppLogger;
   minSendDelayMs?: number;
   pendingDownloadWaitMs?: number;
@@ -51,6 +63,8 @@ export class MqttBotEngine implements EventMessageSender {
   private readonly cacheCleaner?: CacheCleaner;
   private readonly onEvent?: (ev: WsServerEvent) => void;
   private onIncomingChatMessage?: IncomingChatMessageHandler;
+  private readonly translator?: Pick<GeminiTranslator, 'translateChineseToVietnamese'>;
+  private readonly envGeminiApiKey?: string;
   private readonly logger?: AppLogger;
   private readonly minSendDelayMs: number;
   private readonly pendingDownloadWaitMs: number;
@@ -67,6 +81,7 @@ export class MqttBotEngine implements EventMessageSender {
   private readonly inFlightDownloads = new Map<string, Promise<void>>();
   private readonly threadIngestQueues = new Map<string, Promise<void>>();
   private readonly commandQueues = new Map<string, Promise<void>>();
+  private readonly translationQueues = new Map<string, Promise<void>>();
   private readonly activeUnsendOps = new Set<Promise<void>>();
   private readonly activeDbOps = new Set<Promise<unknown>>();
   private readonly pendingWaitCancelers = new Set<() => void>();
@@ -80,6 +95,8 @@ export class MqttBotEngine implements EventMessageSender {
     this.cacheCleaner = deps.cacheCleaner;
     this.onEvent = deps.onEvent;
     this.onIncomingChatMessage = deps.onIncomingChatMessage;
+    this.translator = deps.translator;
+    this.envGeminiApiKey = deps.envGeminiApiKey;
     this.logger = deps.logger;
     this.minSendDelayMs = Math.max(0, deps.minSendDelayMs ?? DEFAULT_MIN_SEND_DELAY_MS);
     this.pendingDownloadWaitMs = Math.max(
@@ -131,11 +148,13 @@ export class MqttBotEngine implements EventMessageSender {
       ...this.threadIngestQueues.values(),
       ...this.activeUnsendOps,
       ...this.commandQueues.values(),
+      ...this.translationQueues.values(),
       ...this.activeDbOps
     ]);
 
     this.threadIngestQueues.clear();
     this.commandQueues.clear();
+    this.translationQueues.clear();
     this.inFlightDownloads.clear();
     this.inFlightUserLookups.clear();
     this.userNameCache.clear();
@@ -319,6 +338,42 @@ export class MqttBotEngine implements EventMessageSender {
         }
       });
     this.commandQueues.set(threadId, next);
+  }
+
+  private enqueueTranslation(threadId: string, epoch: number, task: () => Promise<void>): void {
+    const prev = this.translationQueues.get(threadId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        if (!this.started || epoch !== this.runEpoch) {
+          return;
+        }
+        await task();
+      })
+      .catch((err) => {
+        const rawError = err instanceof Error ? err.message : String(err);
+        const redacted = redactSecret(
+          redactSecret(rawError, this.resolveGeminiApiKey()),
+          (this.envGeminiApiKey ?? '').trim()
+        );
+        this.logger?.warn('Chinese translation queue task failed', {
+          threadId,
+          error: redacted
+        });
+      })
+      .finally(() => {
+        if (this.translationQueues.get(threadId) === next) {
+          this.translationQueues.delete(threadId);
+        }
+      });
+    this.translationQueues.set(threadId, next);
+  }
+
+  private resolveGeminiApiKey(): string {
+    return this.db.getGeminiApiKey().trim() || (this.envGeminiApiKey ?? '').trim();
+  }
+
+  private isBotCommandMessage(trimmedBody: string): boolean {
+    return /^@bot\b/i.test(trimmedBody) || /^\/event\b/i.test(trimmedBody);
   }
 
   private async handleIncomingMessage(
@@ -535,6 +590,138 @@ export class MqttBotEngine implements EventMessageSender {
         await handler(incomingMsg);
       });
     }
+
+    if (
+      this.translator &&
+      this.sessionManager.getStatus() === 'MONITORING' &&
+      settings.listeningEnabled &&
+      group.autoTranslateEnabled === true &&
+      trimmedBody.length > 0 &&
+      !this.isBotCommandMessage(trimmedBody) &&
+      this.resolveGeminiApiKey().length > 0
+    ) {
+      this.enqueueTranslation(event.threadId, epoch, () =>
+        this.handleIncomingTranslation(event, senderName, epoch)
+      );
+    }
+  }
+
+  private async handleIncomingTranslation(
+    event: Extract<MqttIncomingEvent, { type: 'message' }>,
+    senderName: string,
+    epoch: number
+  ): Promise<void> {
+    const translator = this.translator;
+    if (!this.started || epoch !== this.runEpoch || !translator) {
+      return;
+    }
+
+    const settings = this.db.getSettings();
+    const currentGroup = this.db.getGroup(event.threadId);
+    const apiKey = this.resolveGeminiApiKey();
+    if (
+      this.sessionManager.getStatus() !== 'MONITORING' ||
+      !settings.listeningEnabled ||
+      !currentGroup ||
+      !currentGroup.isMonitored ||
+      currentGroup.autoTranslateEnabled !== true ||
+      !apiKey
+    ) {
+      return;
+    }
+
+    const knownSenderNames = await this.trackDbOp(
+      this.db.listDistinctSenderNamesForThread(event.threadId)
+    );
+    if (!this.started || epoch !== this.runEpoch) {
+      return;
+    }
+
+    if (
+      !shouldTranslateChinese(event.body, {
+        mentions: event.mentions,
+        knownSenderNames
+      })
+    ) {
+      return;
+    }
+
+    const rawContextCount = Number.isFinite(settings.translateContextCount)
+      ? Math.floor(settings.translateContextCount)
+      : 0;
+    const contextLimit = Math.max(0, Math.min(MAX_TRANSLATE_CONTEXT_COUNT, rawContextCount));
+    const context = await this.trackDbOp(
+      this.db.getRecentThreadMessages(event.threadId, contextLimit, event.messageId)
+    );
+    if (!this.started || epoch !== this.runEpoch) {
+      return;
+    }
+
+    const translated = await translator.translateChineseToVietnamese({
+      apiKey,
+      model: settings.translateModel,
+      senderName,
+      text: event.body,
+      context
+    });
+    if (!translated) {
+      return;
+    }
+
+    const currentSettings = this.db.getSettings();
+    const latestGroup = this.db.getGroup(event.threadId);
+    if (
+      !this.started ||
+      epoch !== this.runEpoch ||
+      this.sessionManager.getStatus() !== 'MONITORING' ||
+      !currentSettings.listeningEnabled ||
+      !latestGroup ||
+      !latestGroup.isMonitored ||
+      latestGroup.autoTranslateEnabled !== true
+    ) {
+      return;
+    }
+
+    const template = currentSettings.translateTemplate?.trim() || '{{translation}}';
+    const replyBody = template.replace(/\{\{(translation|sender)\}\}/g, (_match, key: string) =>
+      key === 'translation' ? translated : senderName
+    );
+
+    await this.actionLock.runExclusive(event.threadId, async () => {
+      if (!this.started || epoch !== this.runEpoch) {
+        return;
+      }
+      const client = this.sessionManager.getClient();
+      const lockedSettings = this.db.getSettings();
+      const lockedGroup = this.db.getGroup(event.threadId);
+      if (
+        !client ||
+        this.sessionManager.getStatus() !== 'MONITORING' ||
+        !lockedSettings.listeningEnabled ||
+        !lockedGroup ||
+        !lockedGroup.isMonitored ||
+        lockedGroup.autoTranslateEnabled !== true
+      ) {
+        return;
+      }
+
+      await this.waitForSendPacing(event.threadId);
+
+      try {
+        await client.sendMessage(event.threadId, {
+          body: replyBody,
+          replyToMessageId: event.messageId
+        });
+      } catch (err) {
+        this.logger?.warn('Failed to send Chinese translation reply', {
+          threadId: event.threadId,
+          messageId: event.messageId,
+          error: redactSecret(formatErrorDetail(err), apiKey)
+        });
+      } finally {
+        this.lastSentAtByThread.set(event.threadId, Date.now());
+      }
+    });
   }
 
   private async handleMessageUnsent(

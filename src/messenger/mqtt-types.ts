@@ -39,6 +39,7 @@ export type MqttIncomingEvent =
       messageId: string;
       senderId: string;
       body: string;
+      mentions?: Record<string, string>;
       attachments: MqttIncomingAttachment[];
       timestampMs: number;
     }
@@ -63,7 +64,12 @@ export interface MessengerApiClient {
   getThreadList(limit?: number): Promise<MqttThreadSummary[]>;
   sendMessage(
     threadId: string,
-    payload: { body?: string; sticker?: string; attachmentPaths?: string[] }
+    payload: {
+      body?: string;
+      sticker?: string;
+      attachmentPaths?: string[];
+      replyToMessageId?: string;
+    }
   ): Promise<{ messageId?: string }>;
   getAppState(): FcaCookieEntry[];
   listen(

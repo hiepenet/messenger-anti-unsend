@@ -1048,4 +1048,96 @@ describe('AppDatabase', () => {
       reopened.close();
     }
   });
+
+  it('persists autoTranslateEnabled, encrypted Gemini API key, recent context messages, and distinct thread sender names', async () => {
+    const key = crypto.randomBytes(32);
+    const fileDbPath = path.join(tempDir, 'translate-settings.db');
+    const encDb = await AppDatabase.open(fileDbPath, { encryptionKey: key });
+
+    try {
+      expect(encDb.getSettings()).toMatchObject({
+        translateModel: 'gemini-3.5-flash-lite',
+        translateContextCount: 10,
+        translateTemplate: '{{translation}}'
+      });
+
+      await encDb.upsertGroups([
+        { threadId: 't-cn', threadUrl: 'https://www.messenger.com/t/t-cn', name: 'Nhóm Trung', avatarUrl: null },
+        { threadId: 't-other', threadUrl: 'https://www.messenger.com/t/t-other', name: 'Nhóm Khác', avatarUrl: null }
+      ]);
+      expect(encDb.getGroup('t-cn')?.autoTranslateEnabled).toBe(false);
+
+      const updatedGroup = await encDb.updateGroupSettings('t-cn', { autoTranslateEnabled: true });
+      expect(updatedGroup?.autoTranslateEnabled).toBe(true);
+      expect(encDb.listGroups().find((g) => g.threadId === 't-cn')?.autoTranslateEnabled).toBe(true);
+
+      expect(encDb.hasGeminiApiKey()).toBe(false);
+      expect(encDb.getGeminiApiKey()).toBe('');
+      await encDb.updateGeminiApiKey('AIzaTestSecret123');
+      expect(encDb.hasGeminiApiKey()).toBe(true);
+      expect(encDb.getGeminiApiKey()).toBe('AIzaTestSecret123');
+
+      const seedMessages = [
+        { id: 'm1', threadId: 't-cn', sender: 'Nguyễn Nam', text: 'Tối ăn gì?', ts: 100 },
+        { id: 'm2', threadId: 't-cn', sender: '阮俊平', text: '', ts: 200 },
+        { id: 'm3', threadId: 't-cn', sender: '阮俊平', text: '我们吃火锅吧', ts: 300 },
+        { id: 'm4', threadId: 't-cn', sender: 'Hiệp', text: 'OK nhé', ts: 400 },
+        { id: 'm5', threadId: 't-cn', sender: '阮俊平', text: '几点见？', ts: 500 },
+        { id: 'm6', threadId: 't-other', sender: 'Người Lạ', text: 'Tin nhóm khác', ts: 450 }
+      ];
+      for (const m of seedMessages) {
+        await encDb.saveCachedMessage(
+          {
+            localMsgId: m.id,
+            threadId: m.threadId,
+            senderName: m.sender,
+            senderKey: null,
+            isSelf: false,
+            textContent: m.text,
+            hasOversizedMedia: false,
+            unsendHandled: false,
+            createdAt: m.ts
+          },
+          []
+        );
+      }
+
+      const ctx = await encDb.getRecentThreadMessages('t-cn', 3, 'm5');
+      expect(ctx).toEqual([
+        { senderName: 'Nguyễn Nam', textContent: 'Tối ăn gì?', createdAt: 100 },
+        { senderName: '阮俊平', textContent: '我们吃火锅吧', createdAt: 300 },
+        { senderName: 'Hiệp', textContent: 'OK nhé', createdAt: 400 }
+      ]);
+      expect(await encDb.getRecentThreadMessages('t-cn', 0, 'm5')).toEqual([]);
+
+      const senders = await encDb.listDistinctSenderNamesForThread('t-cn');
+      expect(senders.sort()).toEqual(['Hiệp', 'Nguyễn Nam', '阮俊平'].sort());
+    } finally {
+      encDb.close();
+    }
+
+    const rawClient = createClient({ url: pathToFileURL(fileDbPath).href });
+    try {
+      const rs = await rawClient.execute({
+        sql: 'SELECT value FROM settings WHERE key = ?',
+        args: ['__geminiApiKey']
+      });
+      const stored = String(rs.rows[0]?.value ?? '');
+      expect(stored).not.toContain('AIzaTestSecret123');
+      expect(isEncryptedEnvelope(stored)).toBe(true);
+    } finally {
+      rawClient.close();
+    }
+
+    const reopened = await AppDatabase.open(fileDbPath, { encryptionKey: key });
+    try {
+      expect(reopened.getGeminiApiKey()).toBe('AIzaTestSecret123');
+      expect(reopened.hasGeminiApiKey()).toBe(true);
+      await reopened.updateGeminiApiKey('');
+      expect(reopened.hasGeminiApiKey()).toBe(false);
+      expect(reopened.getGeminiApiKey()).toBe('');
+    } finally {
+      reopened.close();
+    }
+  });
 });

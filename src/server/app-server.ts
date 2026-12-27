@@ -11,6 +11,7 @@ import type {
   EventAttachment,
   EventRecurrence,
   EventTargetScope,
+  GeminiApiKeySource,
   GroupRecord,
   IgnoreMatchType,
   QuickCookieInput,
@@ -82,6 +83,7 @@ export interface AppServerDeps {
   allowCredentialLogin?: boolean;
   canUseLocalBrowserLogin?: boolean;
   sessionStore?: AdminSessionStore;
+  envGeminiApiKey?: string;
 }
 
 const WS_OPEN_STATE = 1;
@@ -535,6 +537,19 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
   const sessionStore = deps.sessionStore ?? new AdminSessionStore();
   const allowCredentialLogin = Boolean(deps.allowCredentialLogin);
   const canUseLocalBrowserLogin = Boolean(deps.canUseLocalBrowserLogin);
+
+  function getGeminiKeyStatus(): {
+    hasGeminiApiKey: boolean;
+    geminiApiKeySource: GeminiApiKeySource;
+  } {
+    if (deps.db.hasGeminiApiKey()) {
+      return { hasGeminiApiKey: true, geminiApiKeySource: 'db' };
+    }
+    if ((deps.envGeminiApiKey ?? '').trim().length > 0) {
+      return { hasGeminiApiKey: true, geminiApiKeySource: 'env' };
+    }
+    return { hasGeminiApiKey: false, geminiApiKeySource: 'none' };
+  }
 
   function broadcast(event: WsServerEvent): void {
     const payload = JSON.stringify(event);
@@ -1133,23 +1148,27 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
       isMonitored?: boolean;
       antiUnsendEnabled?: boolean;
       botCommandsEnabled?: boolean;
+      autoTranslateEnabled?: boolean;
     };
   }>('/api/groups/:threadId', async (request, reply) => {
     const body = request.body ?? {};
     const hasMonitored = typeof body.isMonitored === 'boolean';
     const hasAntiUnsend = typeof body.antiUnsendEnabled === 'boolean';
     const hasBotCommands = typeof body.botCommandsEnabled === 'boolean';
+    const hasAutoTranslate = typeof body.autoTranslateEnabled === 'boolean';
 
-    if (!hasMonitored && !hasAntiUnsend && !hasBotCommands) {
+    if (!hasMonitored && !hasAntiUnsend && !hasBotCommands && !hasAutoTranslate) {
       return reply.code(400).send({
-        error: 'Cần cung cấp ít nhất một trường boolean hợp lệ (isMonitored, antiUnsendEnabled, botCommandsEnabled)'
+        error:
+          'Cần cung cấp ít nhất một trường boolean hợp lệ (isMonitored, antiUnsendEnabled, botCommandsEnabled, autoTranslateEnabled)'
       });
     }
 
     const updated = await deps.db.updateGroupSettings(request.params.threadId, {
       ...(hasMonitored ? { isMonitored: body.isMonitored } : {}),
       ...(hasAntiUnsend ? { antiUnsendEnabled: body.antiUnsendEnabled } : {}),
-      ...(hasBotCommands ? { botCommandsEnabled: body.botCommandsEnabled } : {})
+      ...(hasBotCommands ? { botCommandsEnabled: body.botCommandsEnabled } : {}),
+      ...(hasAutoTranslate ? { autoTranslateEnabled: body.autoTranslateEnabled } : {})
     });
     if (!updated) {
       return reply.code(404).send({ error: 'Không tìm thấy nhóm cần cập nhật' });
@@ -1693,11 +1712,18 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         adminPassword: ''
       },
       hasAdminPassword: Boolean(raw.adminPassword.trim()),
-      hasAppState: deps.sessionManager.hasConfiguredAppState()
+      hasAppState: deps.sessionManager.hasConfiguredAppState(),
+      ...getGeminiKeyStatus()
     };
   });
 
-  fastify.put<{ Body?: Partial<AppSettings> & { clearAdminPassword?: boolean } }>(
+  fastify.put<{
+    Body?: Partial<AppSettings> & {
+      clearAdminPassword?: boolean;
+      geminiApiKey?: string;
+      clearGeminiApiKey?: boolean;
+    };
+  }>(
     '/api/settings',
     async (request, reply) => {
       const body = request.body ?? {};
@@ -1750,6 +1776,35 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
           Math.max(1000, Math.round(body.eventInterGroupDelayMs))
         );
       }
+      if (typeof body.translateModel === 'string') {
+        const trimmed = body.translateModel.trim();
+        if (!trimmed) {
+          return reply.code(400).send({ error: 'Tên model dịch không được để trống' });
+        }
+        patch.translateModel = trimmed;
+      }
+      if (
+        typeof body.translateContextCount === 'number' &&
+        Number.isFinite(body.translateContextCount)
+      ) {
+        patch.translateContextCount = Math.min(
+          20,
+          Math.max(0, Math.round(body.translateContextCount))
+        );
+      }
+      if (typeof body.translateTemplate === 'string') {
+        const trimmed = body.translateTemplate.trim();
+        if (!trimmed) {
+          return reply.code(400).send({ error: 'Mẫu tin nhắn dịch không được để trống' });
+        }
+        patch.translateTemplate = trimmed;
+      }
+
+      if (body.clearGeminiApiKey === true) {
+        await deps.db.updateGeminiApiKey('');
+      } else if (typeof body.geminiApiKey === 'string' && body.geminiApiKey.trim().length > 0) {
+        await deps.db.updateGeminiApiKey(body.geminiApiKey.trim());
+      }
 
       const settings = await deps.db.updateSettings(patch);
 
@@ -1784,6 +1839,7 @@ export async function createAppServer(deps: AppServerDeps): Promise<{
         },
         hasAdminPassword,
         hasAppState: deps.sessionManager.hasConfiguredAppState(),
+        ...getGeminiKeyStatus(),
         requiresRestartForRemoteBind: !hadPassword && hasAdminPassword
       };
     }

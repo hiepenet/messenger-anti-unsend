@@ -77,6 +77,7 @@ export interface Ws3FcaRawEvent {
   messageID?: string;
   senderID?: string;
   body?: string;
+  mentions?: Record<string, string>;
   attachments?: Ws3FcaRawAttachment[];
   timestamp?: string | number;
   deletionTimestamp?: string | number;

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TabActionLock } from '../../src/core/tab-action-lock.js';
+import type { GeminiTranslator } from '../../src/messenger/gemini-translator.js';
 import {
   DEFAULT_MAX_CONCURRENT_DOWNLOADS,
   MAX_ATTACHMENT_BYTES,
@@ -549,6 +550,12 @@ describe('MqttBotEngine', () => {
     minSendDelayMs?: number;
     pendingDownloadWaitMs?: number;
     onIncomingChatMessage?: (msg: IncomingBotMessage) => Promise<void> | void;
+    translator?: {
+      translateChineseToVietnamese: ReturnType<
+        typeof vi.fn<GeminiTranslator['translateChineseToVietnamese']>
+      >;
+    };
+    envGeminiApiKey?: string;
   }) {
     const controlled = opts?.controlled ?? createControlledClient();
     const transport: MessengerTransport = {
@@ -596,6 +603,8 @@ describe('MqttBotEngine', () => {
       cacheCleaner,
       onEvent: (ev) => emittedEvents.push(ev),
       onIncomingChatMessage: opts?.onIncomingChatMessage,
+      translator: opts?.translator,
+      envGeminiApiKey: opts?.envGeminiApiKey,
       logger,
       minSendDelayMs: opts?.minSendDelayMs ?? 0,
       pendingDownloadWaitMs: opts?.pendingDownloadWaitMs ?? 4000
@@ -2154,6 +2163,337 @@ describe('MqttBotEngine', () => {
         mediaCount: 1,
         errorMessage: null
       });
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('does not call translator when autoTranslateEnabled is false (default)', async () => {
+    const translator = {
+      translateChineseToVietnamese: vi.fn(async () => 'Tối nay ăn gì?')
+    };
+    await db.updateGeminiApiKey('AIza-test-db-key');
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh' }
+    });
+    const ctx = await setupEngine({ controlled, translator });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.zh.off',
+        senderId: '20001',
+        body: '今天晚上吃什么？',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+
+      await vi.waitFor(async () => expect(await db.getCachedMessage('mid.zh.off')).not.toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(translator.translateChineseToVietnamese).not.toHaveBeenCalled();
+      expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('translates Chinese message with recent context (excluding current) and replies using template safely', async () => {
+    const translator = {
+      translateChineseToVietnamese: vi.fn<GeminiTranslator['translateChineseToVietnamese']>(
+        async () => 'Tối nay ăn gì? Giá $& $$'
+      )
+    };
+    await db.updateGeminiApiKey('AIza-test-db-key');
+    await db.updateSettings({
+      translateModel: 'gemini-3.5-flash-lite',
+      translateContextCount: 5,
+      translateTemplate: '[Dịch - {{sender}}]: {{translation}}'
+    });
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh', '20002': 'Trần Lan' }
+    });
+    const ctx = await setupEngine({ controlled, translator });
+    await db.updateGroupSettings('group-1', { autoTranslateEnabled: true });
+
+    try {
+      await db.saveCachedMessage(
+        {
+          localMsgId: 'mid.ctx.1',
+          threadId: 'group-1',
+          senderName: 'Trần Lan',
+          senderKey: '20002',
+          isSelf: false,
+          textContent: 'Đói quá mọi người ơi',
+          hasOversizedMedia: false,
+          unsendHandled: false,
+          createdAt: Date.now() - 2000
+        },
+        []
+      );
+
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.zh.1',
+        senderId: '20001',
+        body: '今天晚上吃什么？',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+
+      await vi.waitFor(() => expect(controlled.sendMessageMock).toHaveBeenCalledTimes(1));
+
+      expect(translator.translateChineseToVietnamese).toHaveBeenCalledTimes(1);
+      const req = translator.translateChineseToVietnamese.mock.calls[0][0];
+      expect(req).toMatchObject({
+        apiKey: 'AIza-test-db-key',
+        model: 'gemini-3.5-flash-lite',
+        senderName: 'Nguyễn Minh',
+        text: '今天晚上吃什么？'
+      });
+      expect(req.context).toHaveLength(1);
+      expect(req.context[0]).toMatchObject({
+        senderName: 'Trần Lan',
+        textContent: 'Đói quá mọi người ơi'
+      });
+
+      expect(controlled.sendMessageMock).toHaveBeenCalledWith('group-1', {
+        body: '[Dịch - Nguyễn Minh]: Tối nay ăn gì? Giá $& $$',
+        replyToMessageId: 'mid.zh.1'
+      });
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('does not call translator for Chinese @mentions (with or without mentions metadata)', async () => {
+    const translator = {
+      translateChineseToVietnamese: vi.fn(async () => 'should not run')
+    };
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh', '20002': '阮俊平' }
+    });
+    const ctx = await setupEngine({
+      controlled,
+      translator,
+      envGeminiApiKey: 'AIza-test-env-key'
+    });
+    await db.updateGroupSettings('group-1', { autoTranslateEnabled: true });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.mention.meta',
+        senderId: '20001',
+        body: '@阮俊平 xuống đê',
+        mentions: { '20002': '@阮俊平' },
+        attachments: [],
+        timestampMs: Date.now()
+      });
+
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.mention.plain',
+        senderId: '20001',
+        body: '@阮俊平 xuống đê',
+        attachments: [],
+        timestampMs: Date.now() + 10
+      });
+
+      await vi.waitFor(async () => {
+        expect(await db.getCachedMessage('mid.mention.meta')).not.toBeNull();
+        expect(await db.getCachedMessage('mid.mention.plain')).not.toBeNull();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(translator.translateChineseToVietnamese).not.toHaveBeenCalled();
+      expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('does not call translator for @bot /event commands', async () => {
+    const translator = {
+      translateChineseToVietnamese: vi.fn(async () => 'should not run')
+    };
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh' }
+    });
+    const ctx = await setupEngine({
+      controlled,
+      translator,
+      envGeminiApiKey: 'AIza-test-env-key'
+    });
+    await db.updateGroupSettings('group-1', { autoTranslateEnabled: true });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.cmd.zh',
+        senderId: '20001',
+        body: '@bot /event list 今天',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+
+      await vi.waitFor(async () => expect(await db.getCachedMessage('mid.cmd.zh')).not.toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(translator.translateChineseToVietnamese).not.toHaveBeenCalled();
+      expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('does not call translator when Gemini API key is missing in both DB and env', async () => {
+    const translator = {
+      translateChineseToVietnamese: vi.fn(async () => 'should not run')
+    };
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh' }
+    });
+    const ctx = await setupEngine({ controlled, translator });
+    await db.updateGroupSettings('group-1', { autoTranslateEnabled: true });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.nokey.zh',
+        senderId: '20001',
+        body: '今天天气很好',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+
+      await vi.waitFor(async () => expect(await db.getCachedMessage('mid.nokey.zh')).not.toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(translator.translateChineseToVietnamese).not.toHaveBeenCalled();
+      expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('aborts sending translation reply if engine stops while Gemini request is pending', async () => {
+    let resolveTranslate!: (val: string | null) => void;
+    const translator = {
+      translateChineseToVietnamese: vi.fn(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveTranslate = resolve;
+          })
+      )
+    };
+    await db.updateGeminiApiKey('AIza-test-db-key');
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh' }
+    });
+    const ctx = await setupEngine({ controlled, translator });
+    await db.updateGroupSettings('group-1', { autoTranslateEnabled: true });
+
+    controlled.emitEvent({
+      type: 'message',
+      threadId: 'group-1',
+      messageId: 'mid.stop.zh',
+      senderId: '20001',
+      body: '你好世界',
+      attachments: [],
+      timestampMs: Date.now()
+    });
+
+    await vi.waitFor(() => expect(translator.translateChineseToVietnamese).toHaveBeenCalledTimes(1));
+
+    const stopPromise = ctx.engine.stop();
+    resolveTranslate('Xin chào thế giới');
+    await stopPromise;
+
+    expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+  });
+
+  it('aborts sending translation reply if autoTranslateEnabled is disabled while Gemini request is pending', async () => {
+    let resolveTranslate!: (val: string | null) => void;
+    const translator = {
+      translateChineseToVietnamese: vi.fn(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveTranslate = resolve;
+          })
+      )
+    };
+    await db.updateGeminiApiKey('AIza-test-db-key');
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh' }
+    });
+    const ctx = await setupEngine({ controlled, translator });
+    await db.updateGroupSettings('group-1', { autoTranslateEnabled: true });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.disable.zh',
+        senderId: '20001',
+        body: '明天见',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+
+      await vi.waitFor(() => expect(translator.translateChineseToVietnamese).toHaveBeenCalledTimes(1));
+
+      await db.updateGroupSettings('group-1', { autoTranslateEnabled: false });
+      resolveTranslate('Hẹn gặp ngày mai');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(controlled.sendMessageMock).not.toHaveBeenCalled();
+    } finally {
+      await ctx.engine.stop();
+    }
+  });
+
+  it('logs warning and does not fall back to non-reply send when reply send fails', async () => {
+    const translator = {
+      translateChineseToVietnamese: vi.fn(async () => 'Xin chào')
+    };
+    const secretKey = 'AIza-super-secret-key';
+    await db.updateGeminiApiKey(secretKey);
+    const controlled = createControlledClient({
+      userNames: { '20001': 'Nguyễn Minh' },
+      onSendMessage: async () => {
+        throw new Error(`Reply rejected for ${secretKey}`);
+      }
+    });
+    const ctx = await setupEngine({ controlled, translator });
+    await db.updateGroupSettings('group-1', { autoTranslateEnabled: true });
+
+    try {
+      controlled.emitEvent({
+        type: 'message',
+        threadId: 'group-1',
+        messageId: 'mid.reply.err',
+        senderId: '20001',
+        body: '你好',
+        attachments: [],
+        timestampMs: Date.now()
+      });
+
+      await vi.waitFor(() => expect(controlled.sendMessageMock).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(ctx.logger.warn).toHaveBeenCalled());
+
+      expect(controlled.sendMessageMock).toHaveBeenCalledTimes(1);
+      expect(controlled.sendMessageMock.mock.calls[0][1].replyToMessageId).toBe('mid.reply.err');
+
+      const warnCalls = JSON.stringify((ctx.logger.warn as ReturnType<typeof vi.fn>).mock.calls);
+      expect(warnCalls).toContain('Failed to send Chinese translation reply');
+      expect(warnCalls).not.toContain(secretKey);
     } finally {
       await ctx.engine.stop();
     }

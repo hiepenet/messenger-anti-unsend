@@ -1332,6 +1332,145 @@ describe('Ws3FcaTransport', () => {
       })
     ).rejects.toThrow(/Thread blocked or removed/);
   });
+
+  it('preserves non-empty mentions on incoming messages and omits mentions when empty or missing', async () => {
+    let capturedListenCb: ((err: unknown, event: unknown) => void) | null = null;
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: async () => ({ messageID: 'm1' }),
+      listenMqtt: async (cb) => {
+        capturedListenCb = cb;
+        return { stop: () => {} };
+      }
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+
+    const received: MqttIncomingEvent[] = [];
+    client.listen(
+      (ev) => received.push(ev),
+      () => {}
+    );
+    await vi.waitFor(() => expect(capturedListenCb).not.toBeNull());
+
+    capturedListenCb!(null, {
+      type: 'message',
+      threadID: '888111',
+      messageID: 'm.mentions.1',
+      senderID: '222',
+      body: '@阮俊平 hi',
+      timestamp: 1730000002000,
+      attachments: [],
+      mentions: { u1: '@阮俊平', u2: '   ', u3: '' }
+    });
+    capturedListenCb!(null, {
+      type: 'message',
+      threadID: '888111',
+      messageID: 'm.mentions.2',
+      senderID: '222',
+      body: 'empty mentions',
+      timestamp: 1730000002001,
+      attachments: [],
+      mentions: {}
+    });
+    capturedListenCb!(null, {
+      type: 'message',
+      threadID: '888111',
+      messageID: 'm.mentions.3',
+      senderID: '222',
+      body: 'missing mentions',
+      timestamp: 1730000002002,
+      attachments: []
+    });
+
+    await vi.waitFor(() => expect(received).toHaveLength(3));
+    expect(received[0]).toEqual({
+      type: 'message',
+      threadId: '888111',
+      messageId: 'm.mentions.1',
+      senderId: '222',
+      body: '@阮俊平 hi',
+      timestampMs: 1730000002000,
+      attachments: [],
+      mentions: { u1: '@阮俊平' }
+    });
+    expect('mentions' in received[1]).toBe(false);
+    expect('mentions' in received[2]).toBe(false);
+  });
+
+  it('passes trimmed replyToMessageId as 3rd argument to sendMessage and sets replied_to_message_id on Mercury send', async () => {
+    const sendMessageSpy = vi.fn(async () => ({ messageID: 'mid.reply.1' }));
+    const fakeApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: sendMessageSpy,
+      listenMqtt: async () => ({ stop: () => {} })
+    };
+
+    const transport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, fakeApi)
+    });
+    const client = await transport.connect(makeValidC3CCookies());
+
+    const res = await client.sendMessage('888111', {
+      body: 'Xin chào',
+      replyToMessageId: 'mid.orig.1'
+    });
+    expect(res).toEqual({ messageId: 'mid.reply.1' });
+    expect(sendMessageSpy).toHaveBeenCalledWith(
+      { body: 'Xin chào' },
+      '888111',
+      'mid.orig.1'
+    );
+
+    // Mercury attachment send path
+    const photoPath = path.join(tempDir, 'reply-pic.jpg');
+    fs.writeFileSync(photoPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    const postCalls: Array<{ url: string; form: Record<string, unknown> }> = [];
+
+    const mercuryApi: Ws3FcaApi = {
+      getCurrentUserID: () => '10001',
+      getAppState: () => [],
+      getUserInfo: async () => [],
+      getThreadList: async () => [],
+      sendMessage: vi.fn(async () => ({ messageID: 'mid.never' })),
+      listenMqtt: async () => ({ stop: () => {} }),
+      ctx: { userID: '10001', clientID: 'c1', jar: {}, globalOptions: {} },
+      defaultFuncs: {
+        postFormData: vi.fn(async () => ({
+          statusCode: 200,
+          body: 'for (;;);' + JSON.stringify({ payload: { metadata: [{ image_id: '777' }] } })
+        })),
+        post: vi.fn(async (url: string, _jar: unknown, form: Record<string, unknown>) => {
+          postCalls.push({ url, form });
+          return {
+            statusCode: 200,
+            body: 'for (;;);' + JSON.stringify({ payload: { actions: [{ message_id: 'mid.mercury.reply' }] } })
+          };
+        })
+      }
+    };
+    const mercuryTransport = new Ws3FcaTransport({
+      login: (_creds, _opts, cb) => cb(null, mercuryApi)
+    });
+    const mercuryClient = await mercuryTransport.connect(makeValidC3CCookies());
+
+    await mercuryClient.sendMessage('888111', {
+      body: 'Reply with image',
+      attachmentPaths: [photoPath],
+      replyToMessageId: '  mid.orig.2  '
+    });
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0].form.replied_to_message_id).toBe('mid.orig.2');
+  });
 });
 
 describe('SessionManager (MQTT)', () => {

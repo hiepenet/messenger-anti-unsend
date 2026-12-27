@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import type {
   AppSettings,
   EventDeliveryLog,
+  GeminiApiKeySource,
   GroupRecord,
   IgnoredUserRule,
   RecentSender,
@@ -105,6 +106,8 @@ export const App: React.FC = () => {
   const [logs, setLogs] = useState<UnsendLogEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [hasAdminPassword, setHasAdminPassword] = useState(false);
+  const [hasGeminiApiKey, setHasGeminiApiKey] = useState(false);
+  const [geminiApiKeySource, setGeminiApiKeySource] = useState<GeminiApiKeySource>('none');
   const [wsConnected, setWsConnected] = useState(false);
 
   // Remote VPS Password Modal State
@@ -142,6 +145,8 @@ export const App: React.FC = () => {
       setLogs(lg.logs);
       setSettings(st.settings);
       setHasAdminPassword(Boolean(st.hasAdminPassword));
+      setHasGeminiApiKey(Boolean(st.hasGeminiApiKey));
+      setGeminiApiKeySource(st.geminiApiKeySource ?? 'none');
       setAuthModalOpen(false);
     } catch (err) {
       handleApiError(err);
@@ -499,6 +504,8 @@ export const App: React.FC = () => {
             logs={logs}
             settings={settings}
             hasAdminPassword={hasAdminPassword}
+            hasGeminiApiKey={hasGeminiApiKey}
+            geminiApiKeySource={geminiApiKeySource}
             onRefreshLogs={async () => {
               const res = await fetchUnsendLogs();
               setLogs(res.logs);
@@ -507,6 +514,8 @@ export const App: React.FC = () => {
               const res = await saveSettings(patch);
               setSettings(res.settings);
               setHasAdminPassword(Boolean(res.hasAdminPassword));
+              setHasGeminiApiKey(Boolean(res.hasGeminiApiKey));
+              setGeminiApiKeySource(res.geminiApiKeySource ?? 'none');
               await loadAllData();
               return res;
             }}

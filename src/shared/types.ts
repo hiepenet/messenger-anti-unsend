@@ -10,6 +10,7 @@ export type EventRecurrence = 'once' | 'daily' | 'weekly' | 'monthly';
 export type EventStatus = 'scheduled' | 'running' | 'completed' | 'paused' | 'failed';
 export type EventDeliveryKind = 'main' | 'reminder' | 'manual';
 export type EventDeliveryStatus = 'SENT' | 'FAILED' | 'SKIPPED_MISSED';
+export type GeminiApiKeySource = 'db' | 'env' | 'none';
 
 export interface AppSettings {
   listeningEnabled: boolean;
@@ -24,6 +25,9 @@ export interface AppSettings {
   eventCommandsEnabled: boolean;
   eventTemplate: string;
   eventInterGroupDelayMs: number;
+  translateModel: string;
+  translateContextCount: number;
+  translateTemplate: string;
 }
 
 export interface AppLogger {
@@ -41,6 +45,7 @@ export interface GroupRecord {
   isGroup?: boolean;
   antiUnsendEnabled?: boolean;
   botCommandsEnabled?: boolean;
+  autoTranslateEnabled?: boolean;
   updatedAt: number;
 }
 

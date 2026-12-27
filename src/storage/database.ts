@@ -65,6 +65,7 @@ export interface CreateScheduledEventInput {
 export type UpdateScheduledEventPatch = Partial<Omit<ScheduledEvent, 'id' | 'createdAt' | 'updatedAt'>>;
 
 const FB_APPSTATE_KEY = '__fbAppStateJson';
+const GEMINI_API_KEY_SETTINGS_KEY = '__geminiApiKey';
 const DELETE_BATCH_SIZE = 200;
 const ENCRYPTION_KEY_BYTE_LENGTH = 32;
 const MISSING_KEY_DECRYPT_ERROR = 'Dữ liệu phiên đã được mã hoá nhưng thiếu khoá giải mã.';
@@ -81,7 +82,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   port: 3789,
   eventCommandsEnabled: true,
   eventTemplate: '📢 [THÔNG BÁO SỰ KIỆN]\n👤 Người tạo: {{creator}}\n🕒 Thời gian: {{time}}\n📌 {{content}}',
-  eventInterGroupDelayMs: 2500
+  eventInterGroupDelayMs: 2500,
+  translateModel: 'gemini-3.5-flash-lite',
+  translateContextCount: 10,
+  translateTemplate: '{{translation}}'
 };
 
 interface ResolvedDatabaseTarget {
@@ -220,6 +224,7 @@ export class AppDatabase {
 
   private settingsCache: AppSettings = { ...DEFAULT_SETTINGS };
   private fbAppStateJsonCache = '';
+  private geminiApiKeyCache = '';
   private browserProfileCache: BrowserProfile | null = null;
   private appStateDecryptError: string | null = null;
   private groupsCache = new Map<string, GroupRecord>();
@@ -289,6 +294,7 @@ export class AppDatabase {
         is_group INTEGER NOT NULL DEFAULT 1,
         anti_unsend_enabled INTEGER NOT NULL DEFAULT 1,
         bot_commands_enabled INTEGER NOT NULL DEFAULT 1,
+        auto_translate_enabled INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
 
@@ -402,7 +408,8 @@ export class AppDatabase {
     await this.ensureColumns('groups', [
       { name: 'is_group', sql: 'ALTER TABLE groups ADD COLUMN is_group INTEGER NOT NULL DEFAULT 1' },
       { name: 'anti_unsend_enabled', sql: 'ALTER TABLE groups ADD COLUMN anti_unsend_enabled INTEGER NOT NULL DEFAULT 1' },
-      { name: 'bot_commands_enabled', sql: 'ALTER TABLE groups ADD COLUMN bot_commands_enabled INTEGER NOT NULL DEFAULT 1' }
+      { name: 'bot_commands_enabled', sql: 'ALTER TABLE groups ADD COLUMN bot_commands_enabled INTEGER NOT NULL DEFAULT 1' },
+      { name: 'auto_translate_enabled', sql: 'ALTER TABLE groups ADD COLUMN auto_translate_enabled INTEGER NOT NULL DEFAULT 0' }
     ]);
     await this.ensureColumns('cached_messages', [
       { name: 'special_icon', sql: 'ALTER TABLE cached_messages ADD COLUMN special_icon TEXT NULL' },
@@ -435,11 +442,14 @@ export class AppDatabase {
     const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS };
     const record = mergedSettings as unknown as Record<string, unknown>;
     let rawAppState = '';
+    let rawGeminiApiKey = '';
     for (const row of settingsRs.rows) {
       const key = String(row.key);
       const val = String(row.value);
       if (key === FB_APPSTATE_KEY) {
         rawAppState = val;
+      } else if (key === GEMINI_API_KEY_SETTINGS_KEY) {
+        rawGeminiApiKey = val;
       } else if (Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) {
         try {
           record[key] = JSON.parse(val);
@@ -498,12 +508,34 @@ export class AppDatabase {
       });
     }
 
+    let nextGeminiApiKey = '';
+    if (rawGeminiApiKey.trim().length > 0) {
+      if (this.encryptionKey) {
+        try {
+          const { plaintext, wasLegacyPlaintext } = decryptSecret(rawGeminiApiKey, this.encryptionKey);
+          nextGeminiApiKey = plaintext.trim();
+          if (wasLegacyPlaintext && nextGeminiApiKey) {
+            migrationStmts.push({
+              sql: `INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+              args: [GEMINI_API_KEY_SETTINGS_KEY, encryptSecret(nextGeminiApiKey, this.encryptionKey)]
+            });
+          }
+        } catch {
+          nextGeminiApiKey = '';
+        }
+      } else if (!isEncryptedEnvelope(rawGeminiApiKey)) {
+        nextGeminiApiKey = rawGeminiApiKey.trim();
+      }
+    }
+
     if (migrationStmts.length > 0) {
       await this.client.batch(migrationStmts, 'write');
     }
 
     this.settingsCache = mergedSettings;
     this.fbAppStateJsonCache = nextFbAppStateJson;
+    this.geminiApiKeyCache = nextGeminiApiKey;
     this.browserProfileCache = nextBrowserProfile;
     this.appStateDecryptError = nextDecryptError;
 
@@ -554,6 +586,31 @@ export class AppDatabase {
 
   getFbAppStateJson(): string {
     return this.fbAppStateJsonCache;
+  }
+
+  getGeminiApiKey(): string {
+    return this.geminiApiKeyCache;
+  }
+
+  hasGeminiApiKey(): boolean {
+    return this.geminiApiKeyCache.trim().length > 0;
+  }
+
+  async updateGeminiApiKey(apiKey: string): Promise<void> {
+    const trimmed = apiKey.trim();
+    const valueToStore =
+      trimmed.length === 0
+        ? ''
+        : this.encryptionKey
+          ? encryptSecret(trimmed, this.encryptionKey)
+          : trimmed;
+
+    await this.client.execute({
+      sql: `INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      args: [GEMINI_API_KEY_SETTINGS_KEY, valueToStore]
+    });
+    this.geminiApiKeyCache = trimmed;
   }
 
   getBrowserProfile(): BrowserProfile | null {
@@ -747,6 +804,7 @@ export class AppDatabase {
           isGroup: g.isGroup === false ? false : true,
           antiUnsendEnabled: true,
           botCommandsEnabled: true,
+          autoTranslateEnabled: false,
           updatedAt: now
         });
       }
@@ -765,6 +823,7 @@ export class AppDatabase {
       isMonitored?: boolean;
       antiUnsendEnabled?: boolean;
       botCommandsEnabled?: boolean;
+      autoTranslateEnabled?: boolean;
     }
   ): Promise<GroupRecord | null> {
     const existing = this.groupsCache.get(threadId);
@@ -782,17 +841,22 @@ export class AppDatabase {
         typeof patch.botCommandsEnabled === 'boolean'
           ? patch.botCommandsEnabled
           : (existing.botCommandsEnabled ?? true),
+      autoTranslateEnabled:
+        typeof patch.autoTranslateEnabled === 'boolean'
+          ? patch.autoTranslateEnabled
+          : (existing.autoTranslateEnabled ?? false),
       updatedAt: now
     };
 
     await this.client.execute({
       sql: `UPDATE groups
-            SET is_monitored = ?, anti_unsend_enabled = ?, bot_commands_enabled = ?, updated_at = ?
+            SET is_monitored = ?, anti_unsend_enabled = ?, bot_commands_enabled = ?, auto_translate_enabled = ?, updated_at = ?
             WHERE thread_id = ?`,
       args: [
         next.isMonitored ? 1 : 0,
         next.antiUnsendEnabled ? 1 : 0,
         next.botCommandsEnabled ? 1 : 0,
+        next.autoTranslateEnabled ? 1 : 0,
         now,
         threadId
       ]
@@ -830,6 +894,8 @@ export class AppDatabase {
         row.anti_unsend_enabled === undefined ? true : Number(row.anti_unsend_enabled) === 1,
       botCommandsEnabled:
         row.bot_commands_enabled === undefined ? true : Number(row.bot_commands_enabled) === 1,
+      autoTranslateEnabled:
+        row.auto_translate_enabled === undefined ? false : Number(row.auto_translate_enabled) === 1,
       updatedAt: Number(row.updated_at)
     };
   }
@@ -1043,6 +1109,56 @@ export class AppDatabase {
         originalName: String(a.original_name)
       }))
     };
+  }
+
+  async getRecentThreadMessages(
+    threadId: string,
+    limit: number,
+    excludeLocalMsgId?: string
+  ): Promise<Array<{ senderName: string; textContent: string; createdAt: number }>> {
+    const safeLimit = Math.max(0, Math.floor(limit));
+    if (safeLimit === 0) {
+      return [];
+    }
+
+    const sql = excludeLocalMsgId
+      ? `SELECT sender_name, text_content, created_at
+         FROM cached_messages
+         WHERE thread_id = ?
+           AND local_msg_id != ?
+           AND TRIM(text_content) != ''
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`
+      : `SELECT sender_name, text_content, created_at
+         FROM cached_messages
+         WHERE thread_id = ?
+           AND TRIM(text_content) != ''
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`;
+    const args: InValue[] = excludeLocalMsgId
+      ? [threadId, excludeLocalMsgId, safeLimit]
+      : [threadId, safeLimit];
+
+    const rs = await this.client.execute({ sql, args });
+    return rs.rows
+      .map((row) => ({
+        senderName: String(row.sender_name),
+        textContent: String(row.text_content),
+        createdAt: Number(row.created_at)
+      }))
+      .reverse();
+  }
+
+  async listDistinctSenderNamesForThread(threadId: string): Promise<string[]> {
+    const rs = await this.client.execute({
+      sql: `SELECT DISTINCT sender_name
+            FROM cached_messages
+            WHERE thread_id = ?
+              AND TRIM(sender_name) != ''
+            ORDER BY sender_name ASC`,
+      args: [threadId]
+    });
+    return rs.rows.map((row) => String(row.sender_name).trim()).filter(Boolean);
   }
 
   async getBestSenderNameForKey(threadId: string, senderKey: string): Promise<string | null> {

@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Thiết kế: Tự động dịch tiếng Trung sang tiếng Việt bằng Gemini API</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      --doc-bg: var(--background, #f8fafc);
+      --doc-surface: var(--card, #ffffff);
+      --doc-subtle: var(--sidebar, #f1f5f9);
+      --doc-border: var(--border, #e2e8f0);
+      --doc-card-border: var(--card-border, #e2e8f0);
+      --doc-text: var(--foreground, #0f172a);
+      --doc-muted: var(--muted-foreground, #475569);
+      --doc-accent: var(--primary, #2563eb);
+      --doc-accent-fg: var(--primary-foreground, #ffffff);
+      --doc-link: var(--link, #2563eb);
+      --doc-success: var(--success, #16a34a);
+      --doc-warning: var(--warning, #d97706);
+      --doc-error: var(--error, #dc2626);
+      --doc-code-bg: var(--content, #f1f5f9);
+      --doc-code-fg: var(--code-foreground, #0f172a);
+      --doc-radius: 10px;
+      --doc-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --doc-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+      margin: 0;
+      padding: 0;
+      background: var(--doc-bg);
+      color: var(--doc-text);
+      font-family: var(--doc-font);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      body {
+        --doc-bg: var(--background, #0b1120);
+        --doc-surface: var(--card, #111827);
+        --doc-subtle: var(--sidebar, #1e293b);
+        --doc-border: var(--border, #334155);
+        --doc-card-border: var(--card-border, #334155);
+        --doc-text: var(--foreground, #f1f5f9);
+        --doc-muted: var(--muted-foreground, #94a3b8);
+        --doc-accent: var(--primary, #60a5fa);
+        --doc-accent-fg: var(--primary-foreground, #0b1120);
+        --doc-link: var(--link, #60a5fa);
+        --doc-success: var(--success, #4ade80);
+        --doc-warning: var(--warning, #fbbf24);
+        --doc-error: var(--error, #f87171);
+        --doc-code-bg: var(--content, #1e293b);
+        --doc-code-fg: var(--code-foreground, #e2e8f0);
+      }
+    }
+
+    a { color: var(--doc-link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .shell {
+      max-width: 1140px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 24px;
+    }
+
+    @media (min-width: 1024px) {
+      .shell {
+        grid-template-columns: 230px minmax(0, 1fr);
+        padding: 32px 28px 72px;
+        gap: 32px;
+        align-items: start;
+      }
+    }
+
+    .toc-desktop { display: none; }
+
+    @media (min-width: 1024px) {
+      .toc-desktop {
+        display: block;
+        position: sticky;
+        top: 24px;
+        background: var(--doc-surface);
+        border: 1px solid var(--doc-card-border);
+        border-radius: var(--doc-radius);
+        padding: 16px;
+        max-height: calc(100vh - 48px);
+        overflow-y: auto;
+      }
+      .toc-mobile { display: none; }
+    }
+
+    .toc-mobile {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 12px 16px;
+    }
+
+    .toc-mobile summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--doc-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .toc-title {
+      margin: 0 0 10px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--doc-muted);
+    }
+
+    .toc-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .toc-list a {
+      display: block;
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--doc-muted);
+      line-height: 1.4;
+    }
+
+    .toc-list a:hover {
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+      text-decoration: none;
+    }
+
+    .content { min-width: 0; display: flex; flex-direction: column; gap: 24px; }
+
+    .doc-header {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 24px;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+    }
+
+    .badge--accent {
+      background: color-mix(in srgb, var(--doc-accent) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-accent) 35%, transparent);
+      color: var(--doc-accent);
+    }
+
+    .badge--warn {
+      background: color-mix(in srgb, var(--doc-warning) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-warning) 35%, transparent);
+      color: var(--doc-warning);
+    }
+
+    h1 {
+      margin: 0 0 10px;
+      font-size: 26px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--doc-muted);
+      font-size: 15px;
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--doc-border);
+    }
+
+    .meta-item dt {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      margin-bottom: 2px;
+    }
+
+    .meta-item dd { margin: 0; font-size: 14px; font-weight: 500; }
+
+    .section {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 22px 24px;
+      scroll-margin-top: 20px;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 19px;
+      line-height: 1.3;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--doc-border);
+    }
+
+    h3 { margin: 18px 0 8px; font-size: 16px; line-height: 1.35; }
+    p { margin: 0 0 12px; }
+    p:last-child { margin-bottom: 0; }
+    ul, ol { margin: 0 0 12px; padding-left: 22px; }
+    li { margin-bottom: 6px; }
+    li:last-child { margin-bottom: 0; }
+
+    .callout {
+      border-left: 4px solid var(--doc-accent);
+      background: color-mix(in srgb, var(--doc-accent) 8%, var(--doc-surface));
+      border-radius: 0 8px 8px 0;
+      padding: 12px 16px;
+      margin: 14px 0;
+      font-size: 14px;
+    }
+
+    .callout--warn {
+      border-left-color: var(--doc-warning);
+      background: color-mix(in srgb, var(--doc-warning) 10%, var(--doc-surface));
+    }
+
+    .callout-title {
+      font-weight: 700;
+      margin-bottom: 4px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin: 14px 0;
+    }
+
+    .mini-card {
+      background: var(--doc-subtle);
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+
+    .mini-card--picked {
+      border-color: var(--doc-accent);
+      background: color-mix(in srgb, var(--doc-accent) 6%, var(--doc-surface));
+    }
+
+    .mini-card h3 { margin: 0 0 8px; font-size: 15px; }
+
+    .table-wrap { overflow-x: auto; margin: 14px 0; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--doc-border);
+      vertical-align: top;
+    }
+
+    th {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      background: var(--doc-subtle);
+    }
+
+    code {
+      font-family: var(--doc-mono);
+      font-size: 0.88em;
+      background: var(--doc-code-bg);
+      color: var(--doc-code-fg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      word-break: break-word;
+    }
+
+    .code-block {
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      overflow: hidden;
+      margin: 12px 0;
+      background: var(--doc-code-bg);
+    }
+
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      font-family: var(--doc-mono);
+      font-size: 12px;
+      color: var(--doc-muted);
+    }
+
+    .copy-btn {
+      background: transparent;
+      border: 1px solid var(--doc-border);
+      color: var(--doc-text);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      font-family: var(--doc-font);
+    }
+
+    .copy-btn:hover { background: var(--doc-surface); }
+
+    pre {
+      margin: 0;
+      padding: 12px 14px;
+      overflow-x: auto;
+      font-family: var(--doc-mono);
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--doc-code-fg);
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      font-size: inherit;
+      word-break: normal;
+    }
+
+    .diagram-box {
+      overflow-x: auto;
+      padding: 16px;
+      margin: 14px 0;
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      background: var(--doc-subtle);
+      text-align: center;
+    }
+
+    .diagram-box svg { max-width: 100%; height: auto; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="toc-desktop" aria-label="Mục lục">
+      <div class="toc-title">Mục lục</div>
+      <ul class="toc-list">
+        <li><a href="#intent">1. Mục tiêu &amp; Lý do</a></li>
+        <li><a href="#scope">2. Phạm vi &amp; Ràng buộc</a></li>
+        <li><a href="#approaches">3. Các phương án đã xét</a></li>
+        <li><a href="#architecture">4. Kiến trúc &amp; Luồng xử lý</a></li>
+        <li><a href="#components">5. Thiết kế chi tiết</a></li>
+        <li><a href="#security-errors">6. Bảo mật, Lỗi &amp; Edge Cases</a></li>
+        <li><a href="#builder-calls">7. Các điểm mặc định &amp; UI</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <details class="toc-mobile">
+        <summary>Mục lục</summary>
+        <ul class="toc-list">
+          <li><a href="#intent">1. Mục tiêu &amp; Lý do</a></li>
+          <li><a href="#scope">2. Phạm vi &amp; Ràng buộc</a></li>
+          <li><a href="#approaches">3. Các phương án đã xét</a></li>
+          <li><a href="#architecture">4. Kiến trúc &amp; Luồng xử lý</a></li>
+          <li><a href="#components">5. Thiết kế chi tiết</a></li>
+          <li><a href="#security-errors">6. Bảo mật, Lỗi &amp; Edge Cases</a></li>
+          <li><a href="#builder-calls">7. Các điểm mặc định &amp; UI</a></li>
+        </ul>
+      </details>
+
+      <header class="doc-header">
+        <div class="meta-row">
+          <span class="badge badge--accent">Design Doc</span>
+          <span class="badge badge--warn">Chờ duyệt</span>
+          <span class="badge">2026-12-28</span>
+        </div>
+        <h1>Tự động dịch tiếng Trung sang tiếng Việt bằng Gemini API</h1>
+        <p class="subtitle">
+          Tự phát hiện tin nhắn tiếng Trung trong nhóm Messenger (bỏ qua <code>@mention</code> tên chữ Hán như <code>@阮俊平</code>),
+          dịch sát nghĩa theo ngữ cảnh đoạn chat qua Gemini Interactions API, và <strong>reply trực tiếp</strong> vào tin gốc.
+        </p>
+        <dl class="meta-grid">
+          <div class="meta-item"><dt>Dự án</dt><dd>messenger-anti-unsend</dd></div>
+          <div class="meta-item"><dt>Model mặc định</dt><dd><code>gemini-3.5-flash-lite</code></dd></div>
+          <div class="meta-item"><dt>Giao tiếp AI</dt><dd>REST <code>fetch</code> (Node 22 native)</dd></div>
+          <div class="meta-item"><dt>Kích hoạt</dt><dd>Từng nhóm (<code>autoTranslateEnabled</code>)</dd></div>
+        </dl>
+      </header>
+
+      <section id="intent" class="section">
+        <h2>1. Mục tiêu &amp; Lý do</h2>
+        <p>
+          Trong nhóm chat có thành viên nhắn tiếng Trung hoặc sử dụng từ ngữ/tên chữ Hán, các thành viên Việt Nam cần hiểu ngay nội dung
+          <strong>đúng ngữ cảnh hội thoại</strong> (đại từ xưng hô, tiếng lóng, câu rút gọn).
+        </p>
+        <ul>
+          <li>Tự động phát hiện tin nhắn tiếng Trung theo thời gian thực ngay khi nhận qua MQTT.</li>
+          <li>Lấy lịch sử tin gần nhất của cùng nhóm từ bảng <code>cached_messages</code> để Gemini dịch đúng ngữ cảnh.</li>
+          <li><strong>Reply trực tiếp</strong> vào đúng tin nhắn tiếng Trung gốc (<code>replied_to_message_id</code>) để không bị trôi mạch chat khi nhóm nhắn nhanh.</li>
+          <li>Không dịch nhầm các tin tiếng Việt chỉ tag tên người Trung như <code>@阮俊平 xuống đê</code>.</li>
+        </ul>
+      </section>
+
+      <section id="scope" class="section">
+        <h2>2. Phạm vi &amp; Ràng buộc</h2>
+        <div class="card-grid">
+          <div class="mini-card">
+            <h3>Trong phạm vi (Goals)</h3>
+            <ul>
+              <li>Chỉ dịch <strong>tiếng Trung (Hán tự giản thể/phồn thể) → tiếng Việt</strong>.</li>
+              <li>Dịch tức thì từng tin (<strong>không gom/debounce</strong>).</li>
+              <li>Reply trực tiếp vào tin gốc bằng tham số <code>replyToMessage</code> của <code>ws3-fca</code>.</li>
+              <li>Loại bỏ <code>@mention</code> trước khi nhận diện chữ Hán.</li>
+              <li>Lưu <code>GEMINI_API_KEY</code> mã hóa AES-256-GCM trong DB (hoặc fallback từ biến môi trường <code>GEMINI_API_KEY</code>).</li>
+              <li>Toggle <code>autoTranslateEnabled</code> theo từng nhóm trong tab <strong>Nhóm</strong> (mặc định <strong>tắt</strong>).</li>
+              <li>Cấu hình API key, model, số tin ngữ cảnh, và mẫu tin nhắn trong tab <strong>Cài đặt</strong>.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h3>Ngoài phạm vi (Non-Goals &amp; Anti-Goals)</h3>
+            <ul>
+              <li>Không dịch tiếng Anh (tránh dịch nhầm các từ mượn ngắn như <code>ok</code>, <code>solo</code>, <code>big C</code>).</li>
+              <li>Không gom/chờ nhiều tin liên tiếp.</li>
+              <li>Không dịch ảnh, sticker, voice, hay tin do chính bot gửi.</li>
+              <li>Không dịch lệnh bot (ví dụ <code>@bot /event ...</code>).</li>
+              <li>Không làm chậm hoặc chặn luồng anti-unsend khi Gemini API chậm hoặc lỗi.</li>
+              <li>Không lưu nội dung chat lên máy chủ Gemini (bắt buộc truyền <code>store: false</code>).</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="approaches" class="section">
+        <h2>3. Các phương án đã xét</h2>
+        <div class="card-grid">
+          <div class="mini-card mini-card--picked">
+            <h3>Hướng 1: REST <code>fetch</code> + không gom tin (Đã chọn)</h3>
+            <p>Gọi trực tiếp <code>POST /v1beta/interactions</code> bằng <code>fetch</code> sẵn có của Node 22, chạy trên hàng đợi bất đồng bộ riêng.</p>
+            <ul>
+              <li>Không thêm dependency vào <code>package.json</code>.</li>
+              <li>Độ trễ thấp nhất (dịch ngay từng tin).</li>
+              <li>Dễ mock <code>fetchFn</code> trong Vitest để test đầy đủ edge case.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h3>Hướng 2: SDK <code>@google/genai</code></h3>
+            <p>Cài thư viện chính thức của Google.</p>
+            <ul>
+              <li>Type đầy đủ nhưng nặng dependency cho đúng 1 REST call dịch văn bản.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h3>Hướng 3: Debounce gom 2–3s</h3>
+            <p>Chờ gom nhiều tin liên tiếp của 1 người trước khi dịch.</p>
+            <ul>
+              <li>Loại bỏ vì tăng độ trễ và không hợp với yêu cầu <strong>reply trực tiếp từng tin tiếng Trung</strong>.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture" class="section">
+        <h2>4. Kiến trúc &amp; Luồng xử lý</h2>
+        <div class="diagram-box">
+          <svg viewBox="0 0 860 190" width="860" height="190" role="img" aria-label="Luồng tự động dịch tiếng Trung">
+            <defs>
+              <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                <path d="M0,0 L8,4 L0,8 Z" fill="var(--doc-muted)" />
+              </marker>
+            </defs>
+            <rect x="10" y="55" width="130" height="72" rx="8" fill="var(--doc-surface)" stroke="var(--doc-border)" stroke-width="1.5" />
+            <text x="75" y="84" text-anchor="middle" fill="var(--doc-text)" font-size="13" font-weight="600">ws3-transport</text>
+            <text x="75" y="106" text-anchor="middle" fill="var(--doc-muted)" font-size="12">body + mentions</text>
+
+            <rect x="180" y="55" width="145" height="72" rx="8" fill="var(--doc-surface)" stroke="var(--doc-border)" stroke-width="1.5" />
+            <text x="252" y="84" text-anchor="middle" fill="var(--doc-text)" font-size="13" font-weight="600">chinese-detector</text>
+            <text x="252" y="106" text-anchor="middle" fill="var(--doc-muted)" font-size="12">Bỏ @mention/URL</text>
+
+            <rect x="365" y="55" width="145" height="72" rx="8" fill="var(--doc-surface)" stroke="var(--doc-border)" stroke-width="1.5" />
+            <text x="437" y="84" text-anchor="middle" fill="var(--doc-text)" font-size="13" font-weight="600">AppDatabase</text>
+            <text x="437" y="106" text-anchor="middle" fill="var(--doc-muted)" font-size="12">Lấy N tin ngữ cảnh</text>
+
+            <rect x="550" y="55" width="145" height="72" rx="8" fill="var(--doc-surface)" stroke="var(--doc-accent)" stroke-width="2" />
+            <text x="622" y="84" text-anchor="middle" fill="var(--doc-accent)" font-size="13" font-weight="700">Gemini API</text>
+            <text x="622" y="106" text-anchor="middle" fill="var(--doc-muted)" font-size="12">/v1beta/interactions</text>
+
+            <rect x="735" y="55" width="115" height="72" rx="8" fill="var(--doc-surface)" stroke="var(--doc-success)" stroke-width="1.5" />
+            <text x="792" y="84" text-anchor="middle" fill="var(--doc-success)" font-size="13" font-weight="600">Reply nhóm</text>
+            <text x="792" y="106" text-anchor="middle" fill="var(--doc-muted)" font-size="12">replyToMessageId</text>
+
+            <line x1="140" y1="91" x2="178" y2="91" stroke="var(--doc-muted)" stroke-width="1.5" marker-end="url(#arrow)" />
+            <line x1="325" y1="91" x2="363" y2="91" stroke="var(--doc-muted)" stroke-width="1.5" marker-end="url(#arrow)" />
+            <line x1="510" y1="91" x2="548" y2="91" stroke="var(--doc-muted)" stroke-width="1.5" marker-end="url(#arrow)" />
+            <line x1="695" y1="91" x2="733" y2="91" stroke="var(--doc-muted)" stroke-width="1.5" marker-end="url(#arrow)" />
+
+            <text x="437" y="160" text-anchor="middle" fill="var(--doc-muted)" font-size="12">
+              Chạy trên translationQueues theo threadId — tách biệt hoàn toàn khỏi anti-unsend &amp; commandQueues
+            </text>
+          </svg>
+        </div>
+        <p>
+          Thứ tự xử lý trong <code>MqttBotEngine.handleIncomingMessage()</code>:
+        </p>
+        <ol>
+          <li>Lưu tin nhắn vào <code>cached_messages</code> như hiện tại (nên tin nhắn gốc đã có sẵn ID &amp; text).</li>
+          <li>Kiểm tra điều kiện: <code>status === 'MONITORING'</code>, <code>settings.listeningEnabled</code>, <code>group.autoTranslateEnabled === true</code>, có <code>GEMINI_API_KEY</code> (DB hoặc env), không phải tin bot tự gửi, không phải lệnh <code>@bot /event</code>.</li>
+          <li>Gọi <code>shouldTranslateChinese(event.body, { mentions, knownSenderNames })</code>. Nếu <code>false</code> thì bỏ qua ngay (0 API call).</li>
+          <li>Đẩy task vào <code>translationQueues</code> theo <code>threadId</code> (serialize thứ tự reply từng nhóm, không chặn <code>threadIngestQueues</code> hay <code>commandQueues</code>).</li>
+          <li>Truy vấn <code>db.getRecentThreadMessages(threadId, contextCount, excludeMessageId)</code> theo thứ tự cũ → mới.</li>
+          <li>Gọi <code>GeminiTranslator.translateChineseToVietnamese()</code> với timeout 15 giây.</li>
+          <li>Gửi lại qua <code>actionLock.runExclusive(threadId, ...)</code> kèm <code>replyToMessageId: event.messageId</code>.</li>
+        </ol>
+      </section>
+
+      <section id="components" class="section">
+        <h2>5. Thiết kế chi tiết từng thành phần</h2>
+
+        <h3>5.1. Truyền <code>mentions</code> &amp; hỗ trợ <code>replyToMessageId</code></h3>
+        <ul>
+          <li><code>src/types/ws3-fca.d.ts</code>: thêm <code>mentions?: Record&lt;string, string&gt;;</code> vào <code>Ws3FcaRawEvent</code>.</li>
+          <li><code>src/messenger/mqtt-types.ts</code>:
+            <ul>
+              <li>Thêm tùy chọn <code>mentions?: Record&lt;string, string&gt;;</code> vào sự kiện <code>message</code> của <code>MqttIncomingEvent</code>.</li>
+              <li>Thêm tùy chọn <code>replyToMessageId?: string;</code> vào tham số <code>payload</code> của <code>MessengerApiClient.sendMessage()</code>.</li>
+            </ul>
+          </li>
+          <li><code>src/messenger/ws3-transport.ts</code>:
+            <ul>
+              <li>Trong <code>mapIncomingEvent()</code>: giữ lại các giá trị chuỗi không rỗng của <code>raw.mentions</code> (nếu có).</li>
+              <li>Trong <code>Ws3FcaClientAdapter.sendMessage()</code>: truyền <code>payload.replyToMessageId</code> làm đối số thứ 3 cho <code>this.api.sendMessage(messageObj, threadId, payload.replyToMessageId)</code>.</li>
+            </ul>
+          </li>
+        </ul>
+
+        <h3>5.2. Module phát hiện tiếng Trung: <code>src/core/chinese-detector.ts</code></h3>
+        <p>Tách riêng thành hàm thuần (pure function) để unit test kỹ mọi trường hợp:</p>
+        <div class="code-block">
+          <div class="code-bar"><span>TypeScript</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>export interface ChineseDetectOptions {
+  mentions?: Record&lt;string, string&gt;;
+  knownSenderNames?: string[];
+}
+
+export function stripMentionsAndNoise(text: string, opts?: ChineseDetectOptions): string;
+export function shouldTranslateChinese(text: string, opts?: ChineseDetectOptions): boolean;</code></pre>
+        </div>
+        <ul>
+          <li><strong>Bước 1 — Bỏ noise:</strong> xóa URL (<code>https?://\S+</code>), khoảng trắng thừa, emoji.</li>
+          <li><strong>Bước 2 — Bỏ mention theo 3 lớp:</strong>
+            <ol>
+              <li>Xóa chính xác mọi giá trị chuỗi trong <code>opts.mentions</code> (ví dụ <code>@阮俊平</code> do Facebook gắn thẻ thật).</li>
+              <li>Xóa mọi <code>@&lt;displayName&gt;</code> khớp danh sách tên thành viên chữ Hán trong nhóm (<code>db.listDistinctSenderNamesForThread</code>) — bắt cả trường hợp người dùng gõ tay <code>@阮俊平</code> không kích hoạt mention object.</li>
+              <li>Xóa fallback <code>@[\p{Script=Han}]+</code> nếu người dùng gõ <code>@TênTrungQuốc</code> mà bot chưa từng cache người đó.</li>
+            </ol>
+          </li>
+          <li><strong>Bước 3 — Kiểm tra Hán tự:</strong> đếm ký tự khớp <code>/\p{Script=Han}/gu</code>:
+            <ul>
+              <li><code>0</code> ký tự Hán → <code>false</code>.</li>
+              <li><code>&gt;= 1</code> ký tự Hán và không bị coi là mention → <code>true</code> (vì trong tiếng Việt không dùng chữ Hán tự nhiên, kể cả 1 chữ như <code>好</code>, <code>嗯</code>, <code>去</code>, <code>懂</code>, <code>对</code> đều có nghĩa trong chat Trung!).</li>
+              <li><em>Chống false positive trên tên riêng gõ rời không có <code>@</code>:</em> nếu phần còn lại trùng khít 100% với một <code>knownSenderName</code> chữ Hán (ví dụ nhắn mỗi <code>阮俊平</code> để gọi tên bạn) → trả <code>false</code>.</li>
+            </ul>
+          </li>
+        </ul>
+
+        <h3>5.3. Module gọi Gemini API: <code>src/messenger/gemini-translator.ts</code></h3>
+        <p>Sử dụng endpoint chính thức Gemini Interactions API (<code>POST https://generativelanguage.googleapis.com/v1beta/interactions</code>):</p>
+        <div class="code-block">
+          <div class="code-bar"><span>JSON request payload</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>{
+  "model": "gemini-3.5-flash-lite",
+  "store": false,
+  "system_instruction": "Bạn là phiên dịch viên Trung-Việt cho nhóm chat bạn bè. Dựa vào ngữ cảnh đoạn chat để chọn đại từ xưng hô và sắc thái tự nhiên. CHỈ trả về bản dịch tiếng Việt của tin nhắn mục tiêu, không giải thích, không thêm dấu ngoặc kép. Nếu tin nhắn mục tiêu không phải tiếng Trung hoặc chỉ là tên riêng/ký hiệu, trả về chính xác chuỗi: __SKIP__",
+  "input": "Ngữ cảnh gần đây (cũ -> mới):\n[Nguyễn Thành Nam]: ...\n[阮俊平]: ...\n\nTin nhắn cần dịch:\n[阮俊平]: ...",
+  "generation_config": {
+    "max_output_tokens": 500
+  }
+}</code></pre>
+        </div>
+        <ul>
+          <li>Header bắt buộc: <code>x-goog-api-key: &lt;apiKey&gt;</code>, <code>Content-Type: application/json</code>, <code>Api-Revision: 2026-05-20</code>.</li>
+          <li><strong>Không gửi</strong> <code>temperature</code>, <code>top_p</code>, <code>top_k</code> (đã deprecated trên Gemini 3.5+/3.6+/4).</li>
+          <li>Đọc kết quả từ <code>response.steps</code> tìm <code>step.type === 'model_output'</code> → ghép các phần tử <code>content</code> có <code>type === 'text'</code>.</li>
+          <li>Nếu model trả <code>__SKIP__</code> hoặc chuỗi rỗng → không gửi tin reply.</li>
+          <li>Timeout mặc định <code>15_000ms</code> qua <code>AbortController</code>; inject <code>fetchFn</code> để unit test offline.</li>
+        </ul>
+
+        <h3>5.4. Database &amp; Settings</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Vị trí</th><th>Trường mới</th><th>Mặc định</th><th>Ghi chú</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Bảng <code>groups</code></td>
+                <td><code>auto_translate_enabled INTEGER</code></td>
+                <td><code>0</code> (tắt)</td>
+                <td>Migrate qua <code>ensureColumns('groups', ...)</code></td>
+              </tr>
+              <tr>
+                <td>Bảng <code>settings</code></td>
+                <td><code>__geminiApiKey</code></td>
+                <td><code>""</code></td>
+                <td>Mã hóa AES-256-GCM bằng <code>secret-crypto.ts</code>; không trả plaintext ra <code>GET /api/settings</code> (chỉ trả <code>hasGeminiApiKey: boolean</code>). Fallback đọc env <code>GEMINI_API_KEY</code>.</td>
+              </tr>
+              <tr>
+                <td>Bảng <code>settings</code></td>
+                <td><code>translateModel</code></td>
+                <td><code>"gemini-3.5-flash-lite"</code></td>
+                <td>Cho phép đổi sang <code>gemini-3.6-flash</code> nếu cần chất lượng cao hơn.</td>
+              </tr>
+              <tr>
+                <td>Bảng <code>settings</code></td>
+                <td><code>translateContextCount</code></td>
+                <td><code>10</code></td>
+                <td>Giới hạn clamp <code>0..20</code> tin gần nhất trong nhóm.</td>
+              </tr>
+              <tr>
+                <td>Bảng <code>settings</code></td>
+                <td><code>translateTemplate</code></td>
+                <td><code>"{{translation}}"</code></td>
+                <td>Vì đã <strong>reply trực tiếp</strong> vào tin gốc nên mẫu gọn là đủ; người dùng vẫn có thể đổi thành <code>"🇻🇳 {{translation}}"</code> hoặc <code>"[Dịch - {{sender}}]: {{translation}}"</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Method mới trên <code>AppDatabase</code>:</p>
+        <ul>
+          <li><code>getRecentThreadMessages(threadId: string, limit: number, excludeMsgId?: string)</code>: trả mảng tin gần nhất có <code>TRIM(text_content) != ''</code> theo thứ tự cũ → mới.</li>
+          <li><code>listDistinctSenderNamesForThread(threadId: string)</code>: trả danh sách tên người gửi đã cache trong nhóm (để strip <code>@TênTrung</code> gõ tay).</li>
+          <li><code>getGeminiApiKey()</code> / <code>updateGeminiApiKey(key: string)</code> / <code>hasGeminiApiKey()</code>.</li>
+        </ul>
+
+        <h3>5.5. API Server &amp; Dashboard UI</h3>
+        <ul>
+          <li><code>PATCH /api/groups/:threadId</code>: nhận thêm boolean <code>autoTranslateEnabled</code>.</li>
+          <li><code>GET /api/settings</code>: trả thêm <code>hasGeminiApiKey</code> (boolean) và <code>geminiApiKeySource</code> (<code>'db' | 'env' | 'none'</code>).</li>
+          <li><code>PUT /api/settings</code>: nhận thêm <code>geminiApiKey?: string</code>, <code>clearGeminiApiKey?: boolean</code>, <code>translateModel</code>, <code>translateContextCount</code>, <code>translateTemplate</code>.</li>
+          <li><code>GroupsView.tsx</code>: thêm toggle <strong>Dịch Trung→Việt</strong> cạnh 2 toggle hiện có (Chống thu hồi, Lệnh bot).</li>
+          <li><code>LogsSettingsView.tsx</code>: thêm thẻ cấu hình <strong>Tự động dịch tiếng Trung (Gemini API)</strong> gồm ô nhập API key (kiểu password, nút xóa key), ô model, số tin ngữ cảnh, và mẫu tin nhắn kèm xem trước.</li>
+        </ul>
+      </section>
+
+      <section id="security-errors" class="section">
+        <h2>6. Bảo mật, Lỗi &amp; Edge Cases</h2>
+        <div class="callout callout--warn">
+          <div class="callout-title">Chống vòng lặp &amp; rò rỉ dữ liệu</div>
+          <ul>
+            <li>Bot tuyệt đối không dịch tin do chính mình gửi (<code>isBotOrSelfSender</code>) và luôn truyền <code>store: false</code> tới Gemini API.</li>
+            <li><code>__geminiApiKey</code> mã hóa AES-256-GCM trong DB, không log API key, không trả plaintext qua REST hay WebSocket.</li>
+          </ul>
+        </div>
+        <ul>
+          <li><strong>Tin vừa tiếng Trung vừa tiếng Việt:</strong> vẫn gửi sang Gemini kèm chỉ dẫn: <em>"giữ nguyên ý các phần tiếng Việt nếu đã rõ, chỉ dịch phần tiếng Trung cho mạch câu tự nhiên"</em>.</li>
+          <li><strong>Người gửi nhắn <code>@阮俊平 xuống đê</code>:</strong> lớp strip mention bỏ <code>@阮俊平</code> → còn <code>xuống đê</code> → 0 chữ Hán → bỏ qua.</li>
+          <li><strong>Người gửi nhắn <code>@阮俊平 你什么时候来?</code>:</strong> bỏ <code>@阮俊平</code> → còn <code>你什么时候来?</code> → có chữ Hán → dịch và reply trực tiếp vào tin đó.</li>
+          <li><strong>Gemini lỗi 429 / timeout / mất mạng / key sai:</strong> log <code>WARN</code> kèm mã lỗi (không log key), bỏ qua tin đó, không làm crash bot và không ảnh hưởng hàng đợi anti-unsend.</li>
+          <li><strong>Bot dừng / đổi session trong lúc chờ Gemini:</strong> kiểm tra lại <code>this.started &amp;&amp; epoch === this.runEpoch</code> và trạng thái <code>MONITORING</code> trước khi gọi <code>sendMessage</code>.</li>
+          <li><strong>Tin nhắn quá dài:</strong> cắt bớt context mỗi tin ở <code>400</code> ký tự và tin cần dịch ở <code>2000</code> ký tự để tránh vượt quota token bất thường.</li>
+          <li><strong>Tin chỉ là <code>@阮俊平</code> hoặc chỉ gõ tên <code>阮俊平</code>:</strong> bỏ qua không dịch.</li>
+        </ul>
+      </section>
+
+      <section id="builder-calls" class="section">
+        <h2>7. Các điểm mặc định (chỉnh được nếu muốn)</h2>
+        <ul>
+          <li><code>translateTemplate</code> mặc định: <code>"{{translation}}"</code> (vì đã reply trực tiếp vào câu tiếng Trung gốc nên không cần lặp lại tên người gửi). Có thể thêm prefix <code>🇻🇳</code> nếu bạn thích nổi bật hơn.</li>
+          <li><code>translateContextCount</code> mặc định: <code>10</code> tin nhắn gần nhất trong cùng nhóm.</li>
+          <li><code>translateModel</code> mặc định: <code>gemini-3.5-flash-lite</code> (nhanh, rẻ, phù hợp dịch hội thoại real-time).</li>
+          <li><code>autoTranslateEnabled</code> mặc định: <strong>tắt</strong> cho mọi nhóm mới/cũ; người dùng tự bật ở nhóm cần dịch trong tab <strong>Nhóm</strong>.</li>
+          <li>Hỗ trợ <strong>fallback</strong> nếu <code>replyToMessageId</code> không được truyền/client lỗi tham số reply? <em>Không tự gửi thường gây mất ngữ cảnh</em> — ghi log <code>WARN</code> để phát hiện ngay nếu <code>ws3-fca</code> lỗi reply (vì <code>sendMessage.js</code> bản <code>3.5.2</code> đã kiểm tra trực tiếp hỗ trợ <code>replied_to_message_id</code>).</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.closest('.code-block')?.querySelector('code')?.textContent ?? '';
+        try {
+          await navigator.clipboard.writeText(code);
+          const orig = btn.textContent;
+          btn.textContent = 'Đã copy';
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        } catch {
+          btn.textContent = 'Chọn thủ công';
+        }
+      });
+    });
+  </script>
+</body>
+</html>

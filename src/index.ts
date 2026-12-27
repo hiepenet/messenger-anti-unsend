@@ -7,6 +7,7 @@ import { EventSchedulerService } from './core/event-scheduler.js';
 import { RotatingFileLogger } from './core/logger.js';
 import { TabActionLock } from './core/tab-action-lock.js';
 import { WindowsShell } from './desktop/windows-shell.js';
+import { GeminiTranslator } from './messenger/gemini-translator.js';
 import { GroupDiscoveryService } from './messenger/group-discovery.js';
 import { MediaDownloader } from './messenger/media-downloader.js';
 import { MqttBotEngine } from './messenger/mqtt-bot-engine.js';
@@ -128,6 +129,7 @@ export async function startApplication(
     const transport = options.transport ?? new Ws3FcaTransport({ logger });
     const downloader = new MediaDownloader({ mediaCacheDir, logger });
     const groupDiscovery = new GroupDiscoveryService(db, logger);
+    const translator = new GeminiTranslator({ logger });
 
     sessionManager = new SessionManager({
       db,
@@ -146,6 +148,8 @@ export async function startApplication(
       downloader,
       actionLock,
       cacheCleaner,
+      translator,
+      envGeminiApiKey: env.GEMINI_API_KEY,
       logger,
       minSendDelayMs: options.minSendDelayMs,
       onEvent: (event) => {
@@ -187,6 +191,7 @@ export async function startApplication(
       watcherPool: botEngine,
       eventScheduler: scheduler,
       eventAttachmentsDir,
+      envGeminiApiKey: env.GEMINI_API_KEY,
       allowCredentialLogin,
       canUseLocalBrowserLogin,
       staticDir: fs.existsSync(path.join(staticUiDir, 'index.html')) ? staticUiDir : undefined,

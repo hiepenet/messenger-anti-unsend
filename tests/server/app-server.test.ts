@@ -2494,4 +2494,149 @@ describe('createAppServer REST + WebSocket integration', () => {
     });
     expect(afterLogout.statusCode).toBe(401);
   });
+
+  it('toggles autoTranslateEnabled via PATCH /api/groups/:threadId', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    await db.upsertGroups([
+      {
+        threadId: 'g-translate-1',
+        threadUrl: 'https://www.messenger.com/t/g-translate-1',
+        name: 'Nhóm Dịch',
+        avatarUrl: null
+      }
+    ]);
+
+    const enableRes = await server.fastify.inject({
+      method: 'PATCH',
+      url: '/api/groups/g-translate-1',
+      payload: { autoTranslateEnabled: true }
+    });
+    expect(enableRes.statusCode).toBe(200);
+    expect(enableRes.json().group.autoTranslateEnabled).toBe(true);
+    expect(watcherPool.syncTabs).not.toHaveBeenCalled();
+
+    const disableRes = await server.fastify.inject({
+      method: 'PATCH',
+      url: '/api/groups/g-translate-1',
+      payload: { autoTranslateEnabled: false }
+    });
+    expect(disableRes.statusCode).toBe(200);
+    expect(disableRes.json().group.autoTranslateEnabled).toBe(false);
+  });
+
+  it('manages Gemini API key status without leaking plaintext and falls back to env on clear', async () => {
+    const dbKey = 'AIzaSyTestDbSecretKey123456';
+    const envKey = 'AIzaSyTestEnvSecretKey987654';
+
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool,
+      envGeminiApiKey: envKey
+    });
+
+    const initialGet = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
+    expect(initialGet.statusCode).toBe(200);
+    expect(initialGet.json().hasGeminiApiKey).toBe(true);
+    expect(initialGet.json().geminiApiKeySource).toBe('env');
+    expect(JSON.stringify(initialGet.json())).not.toContain(envKey);
+
+    const putKeyRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { geminiApiKey: `  ${dbKey}  ` }
+    });
+    expect(putKeyRes.statusCode).toBe(200);
+    expect(putKeyRes.json().hasGeminiApiKey).toBe(true);
+    expect(putKeyRes.json().geminiApiKeySource).toBe('db');
+    expect(JSON.stringify(putKeyRes.json())).not.toContain(dbKey);
+    expect(db.getGeminiApiKey()).toBe(dbKey);
+
+    const getWithDbKey = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
+    expect(getWithDbKey.statusCode).toBe(200);
+    expect(getWithDbKey.json().hasGeminiApiKey).toBe(true);
+    expect(getWithDbKey.json().geminiApiKeySource).toBe('db');
+    expect(JSON.stringify(getWithDbKey.json())).not.toContain(dbKey);
+
+    const clearToEnvRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { clearGeminiApiKey: true }
+    });
+    expect(clearToEnvRes.statusCode).toBe(200);
+    expect(clearToEnvRes.json().hasGeminiApiKey).toBe(true);
+    expect(clearToEnvRes.json().geminiApiKeySource).toBe('env');
+    expect(db.hasGeminiApiKey()).toBe(false);
+
+    await server.close();
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    const getNoneRes = await server.fastify.inject({ method: 'GET', url: '/api/settings' });
+    expect(getNoneRes.statusCode).toBe(200);
+    expect(getNoneRes.json().hasGeminiApiKey).toBe(false);
+    expect(getNoneRes.json().geminiApiKeySource).toBe('none');
+  });
+
+  it('validates and clamps translation settings in PUT /api/settings', async () => {
+    server = await createAppServer({
+      db,
+      cacheCleaner,
+      sessionManager,
+      groupDiscovery,
+      watcherPool
+    });
+
+    const badTemplateRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { translateTemplate: '   ' }
+    });
+    expect(badTemplateRes.statusCode).toBe(400);
+    expect(badTemplateRes.json().error).toBe('Mẫu tin nhắn dịch không được để trống');
+
+    const badModelRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { translateModel: '   ' }
+    });
+    expect(badModelRes.statusCode).toBe(400);
+    expect(badModelRes.json().error).toBe('Tên model dịch không được để trống');
+
+    const clampLowRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: {
+        translateContextCount: -5,
+        translateModel: '  gemini-2.5-flash  ',
+        translateTemplate: '  [Dịch] {{translation}}  '
+      }
+    });
+    expect(clampLowRes.statusCode).toBe(200);
+    expect(clampLowRes.json().settings.translateContextCount).toBe(0);
+    expect(clampLowRes.json().settings.translateModel).toBe('gemini-2.5-flash');
+    expect(clampLowRes.json().settings.translateTemplate).toBe('[Dịch] {{translation}}');
+
+    const clampHighRes = await server.fastify.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: { translateContextCount: 99 }
+    });
+    expect(clampHighRes.statusCode).toBe(200);
+    expect(clampHighRes.json().settings.translateContextCount).toBe(20);
+  });
 });

@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kế hoạch triển khai: Tự động dịch tiếng Trung sang tiếng Việt (Gemini API)</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      --doc-bg: var(--background, #f8fafc);
+      --doc-surface: var(--card, #ffffff);
+      --doc-subtle: var(--sidebar, #f1f5f9);
+      --doc-border: var(--border, #e2e8f0);
+      --doc-card-border: var(--card-border, #e2e8f0);
+      --doc-text: var(--foreground, #0f172a);
+      --doc-muted: var(--muted-foreground, #475569);
+      --doc-accent: var(--primary, #2563eb);
+      --doc-accent-fg: var(--primary-foreground, #ffffff);
+      --doc-link: var(--link, #2563eb);
+      --doc-success: var(--success, #16a34a);
+      --doc-warning: var(--warning, #d97706);
+      --doc-error: var(--error, #dc2626);
+      --doc-code-bg: var(--content, #f1f5f9);
+      --doc-code-fg: var(--code-foreground, #0f172a);
+      --doc-radius: 10px;
+      --doc-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --doc-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+      margin: 0;
+      padding: 0;
+      background: var(--doc-bg);
+      color: var(--doc-text);
+      font-family: var(--doc-font);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      body {
+        --doc-bg: var(--background, #0b1120);
+        --doc-surface: var(--card, #111827);
+        --doc-subtle: var(--sidebar, #1e293b);
+        --doc-border: var(--border, #334155);
+        --doc-card-border: var(--card-border, #334155);
+        --doc-text: var(--foreground, #f1f5f9);
+        --doc-muted: var(--muted-foreground, #94a3b8);
+        --doc-accent: var(--primary, #60a5fa);
+        --doc-accent-fg: var(--primary-foreground, #0b1120);
+        --doc-link: var(--link, #60a5fa);
+        --doc-success: var(--success, #4ade80);
+        --doc-warning: var(--warning, #fbbf24);
+        --doc-error: var(--error, #f87171);
+        --doc-code-bg: var(--content, #1e293b);
+        --doc-code-fg: var(--code-foreground, #e2e8f0);
+      }
+    }
+
+    a { color: var(--doc-link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .shell {
+      max-width: 1140px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 24px;
+    }
+
+    @media (min-width: 1024px) {
+      .shell {
+        grid-template-columns: 235px minmax(0, 1fr);
+        padding: 32px 28px 72px;
+        gap: 32px;
+        align-items: start;
+      }
+    }
+
+    .toc-desktop { display: none; }
+    @media (min-width: 1024px) {
+      .toc-desktop {
+        display: block;
+        position: sticky;
+        top: 24px;
+        background: var(--doc-surface);
+        border: 1px solid var(--doc-card-border);
+        border-radius: var(--doc-radius);
+        padding: 16px;
+        max-height: calc(100vh - 48px);
+        overflow-y: auto;
+      }
+      .toc-mobile { display: none; }
+    }
+
+    .toc-mobile {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 12px 16px;
+    }
+    .toc-mobile summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--doc-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .toc-title {
+      margin: 0 0 10px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--doc-muted);
+    }
+    .toc-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .toc-list a {
+      display: block;
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--doc-muted);
+      line-height: 1.4;
+    }
+    .toc-list a:hover {
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+      text-decoration: none;
+    }
+
+    .content { min-width: 0; display: flex; flex-direction: column; gap: 24px; }
+
+    .doc-header, .section {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-card-border);
+      border-radius: var(--doc-radius);
+      padding: 22px 24px;
+      scroll-margin-top: 20px;
+    }
+
+    .meta-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      color: var(--doc-text);
+    }
+    .badge--accent {
+      background: color-mix(in srgb, var(--doc-accent) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-accent) 35%, transparent);
+      color: var(--doc-accent);
+    }
+    .badge--success {
+      background: color-mix(in srgb, var(--doc-success) 14%, transparent);
+      border-color: color-mix(in srgb, var(--doc-success) 35%, transparent);
+      color: var(--doc-success);
+    }
+
+    h1 { margin: 0 0 10px; font-size: 25px; line-height: 1.25; letter-spacing: -0.02em; }
+    h2 { margin: 0 0 14px; font-size: 19px; line-height: 1.3; padding-bottom: 8px; border-bottom: 1px solid var(--doc-border); }
+    h3 { margin: 0 0 8px; font-size: 16px; line-height: 1.35; }
+    .subtitle { margin: 0; color: var(--doc-muted); font-size: 15px; }
+    p { margin: 0 0 12px; }
+    p:last-child { margin-bottom: 0; }
+    ul, ol { margin: 0 0 12px; padding-left: 22px; }
+    li { margin-bottom: 6px; }
+    li:last-child { margin-bottom: 0; }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--doc-border);
+    }
+    .meta-item dt {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      margin-bottom: 2px;
+    }
+    .meta-item dd { margin: 0; font-size: 14px; font-weight: 500; }
+
+    .progress-wrap { display: flex; align-items: center; gap: 12px; margin-top: 16px; }
+    .progress-track { flex: 1; height: 8px; border-radius: 999px; background: var(--doc-subtle); overflow: hidden; }
+    .progress-fill { height: 100%; width: 0%; background: var(--doc-accent); transition: width 0.2s ease; }
+    .progress-label { font-size: 12px; font-weight: 600; color: var(--doc-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    .table-wrap { overflow-x: auto; margin: 12px 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--doc-border); vertical-align: top; }
+    th {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--doc-muted);
+      background: var(--doc-subtle);
+    }
+
+    code {
+      font-family: var(--doc-mono);
+      font-size: 0.88em;
+      background: var(--doc-code-bg);
+      color: var(--doc-code-fg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      word-break: break-word;
+    }
+
+    .code-block {
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      overflow: hidden;
+      margin: 8px 0 0;
+      background: var(--doc-code-bg);
+    }
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 11px;
+      border-bottom: 1px solid var(--doc-border);
+      background: var(--doc-subtle);
+      font-family: var(--doc-mono);
+      font-size: 12px;
+      color: var(--doc-muted);
+    }
+    .copy-btn {
+      background: transparent;
+      border: 1px solid var(--doc-border);
+      color: var(--doc-text);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      font-family: var(--doc-font);
+    }
+    .copy-btn:hover { background: var(--doc-surface); }
+    pre {
+      margin: 0;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-family: var(--doc-mono);
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--doc-code-fg);
+    }
+    pre code { background: transparent; padding: 0; font-size: inherit; word-break: normal; }
+
+    .callout {
+      border-left: 4px solid var(--doc-accent);
+      background: color-mix(in srgb, var(--doc-accent) 8%, var(--doc-surface));
+      border-radius: 0 8px 8px 0;
+      padding: 12px 16px;
+      margin: 12px 0;
+      font-size: 14px;
+    }
+
+    .task-card {
+      border: 1px solid var(--doc-border);
+      border-radius: 8px;
+      padding: 16px 18px;
+      margin: 16px 0;
+      background: var(--doc-bg);
+      scroll-margin-top: 20px;
+    }
+    .task-card:last-child { margin-bottom: 0; }
+    .task-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .file-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--doc-mono);
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--doc-border);
+      background: var(--doc-surface);
+    }
+    .pill--create { border-color: color-mix(in srgb, var(--doc-success) 45%, transparent); color: var(--doc-success); }
+    .pill--modify { border-color: color-mix(in srgb, var(--doc-warning) 45%, transparent); color: var(--doc-warning); }
+    .pill--test   { border-color: color-mix(in srgb, var(--doc-accent) 45%, transparent); color: var(--doc-accent); }
+
+    .iface-box {
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 13.5px;
+      margin: 8px 0 12px;
+    }
+    .iface-box p { margin: 0 0 4px; }
+    .iface-box p:last-child { margin-bottom: 0; }
+
+    .checklist { list-style: none; padding: 0; margin: 8px 0 0; display: flex; flex-direction: column; gap: 8px; }
+    .step-item {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      padding: 9px 11px;
+      border-radius: 6px;
+      background: var(--doc-surface);
+      border: 1px solid var(--doc-border);
+      cursor: pointer;
+    }
+    .step-item input[type="checkbox"] { margin-top: 4px; accent-color: var(--doc-accent); flex-shrink: 0; }
+    .step-item.is-done > .step-body { opacity: 0.65; }
+    .step-body { min-width: 0; flex: 1; font-size: 14px; }
+
+    @media print {
+      body { background: #ffffff; color: #000000; font-size: 11.5pt; }
+      .shell { display: block; padding: 0; max-width: none; }
+      .toc-desktop, .toc-mobile, .copy-btn { display: none !important; }
+      .doc-header, .section, .task-card { border: 1px solid #cbd5e1; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="toc-desktop" aria-label="Mục lục">
+      <div class="toc-title">Mục lục</div>
+      <ul class="toc-list">
+        <li><a href="#constraints">Ràng buộc &amp; Review Focus</a></li>
+        <li><a href="#file-map">Sơ đồ file</a></li>
+        <li><a href="#task-1">Task 1: Types &amp; Transport</a></li>
+        <li><a href="#task-2">Task 2: Chinese Detector</a></li>
+        <li><a href="#task-3">Task 3: Database &amp; Key</a></li>
+        <li><a href="#task-4">Task 4: Gemini Translator</a></li>
+        <li><a href="#task-5">Task 5: Bot Engine &amp; Index</a></li>
+        <li><a href="#task-6">Task 6: REST API</a></li>
+        <li><a href="#task-7">Task 7: UI &amp; Xác minh</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <details class="toc-mobile">
+        <summary>Mục lục</summary>
+        <ul class="toc-list">
+          <li><a href="#constraints">Ràng buộc &amp; Review Focus</a></li>
+          <li><a href="#file-map">Sơ đồ file</a></li>
+          <li><a href="#task-1">Task 1: Types &amp; Transport</a></li>
+          <li><a href="#task-2">Task 2: Chinese Detector</a></li>
+          <li><a href="#task-3">Task 3: Database &amp; Key</a></li>
+          <li><a href="#task-4">Task 4: Gemini Translator</a></li>
+          <li><a href="#task-5">Task 5: Bot Engine &amp; Index</a></li>
+          <li><a href="#task-6">Task 6: REST API</a></li>
+          <li><a href="#task-7">Task 7: UI &amp; Xác minh</a></li>
+        </ul>
+      </details>
+
+      <header class="doc-header">
+        <div class="meta-row">
+          <span class="badge badge--accent">Implementation Plan</span>
+          <span class="badge badge--success">TDD</span>
+          <span class="badge">2026-12-28</span>
+        </div>
+        <h1>Tự động dịch tiếng Trung → tiếng Việt (Gemini Interactions API)</h1>
+        <p class="subtitle">
+          Thực thi theo từng task (dùng <code>subagent-driven-development</code> hoặc <code>executing-plans</code>).
+          Mỗi task đi theo vòng RED → GREEN → kiểm tra → commit.
+        </p>
+        <dl class="meta-grid">
+          <div class="meta-item"><dt>Spec gốc</dt><dd><code>docs/superpowers/specs/2026-12-28-chinese-auto-translate-design.html</code></dd></div>
+          <div class="meta-item"><dt>Kiến trúc</dt><dd>REST <code>fetch</code> (Node 22), hàng đợi riêng <code>translationQueues</code></dd></div>
+          <div class="meta-item"><dt>Model mặc định</dt><dd><code>gemini-3.5-flash-lite</code> (<code>store: false</code>)</dd></div>
+          <div class="meta-item"><dt>Test runner</dt><dd><code>vitest run</code> &amp; <code>npm run build</code></dd></div>
+        </dl>
+        <div class="progress-wrap">
+          <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+          <span class="progress-label" id="progress-label">0 / 0</span>
+        </div>
+      </header>
+
+      <section id="constraints" class="section">
+        <h2>Ràng buộc toàn cục &amp; Review Focus</h2>
+        <div class="callout">
+          <strong>Global Constraints:</strong>
+          <ul>
+            <li>Không thêm dependency npm mới (chỉ dùng <code>fetch</code> gốc của Node 22).</li>
+            <li>Chỉ dịch <strong>tiếng Trung → tiếng Việt</strong>, không gom tin (no debounce), <strong>reply trực tiếp</strong> vào tin gốc (<code>replyToMessageId</code>).</li>
+            <li>Gemini endpoint: <code>POST https://generativelanguage.googleapis.com/v1beta/interactions</code>, headers <code>x-goog-api-key</code>, <code>Content-Type: application/json</code>, <code>Api-Revision: 2026-05-20</code>, body luôn có <code>store: false</code>, <strong>không</strong> truyền <code>temperature</code> / <code>top_p</code> / <code>top_k</code>.</li>
+            <li><code>__geminiApiKey</code> mã hóa AES-256-GCM trong DB (dùng lại <code>secret-crypto.ts</code>); tuyệt đối không log key và không trả plaintext qua REST/WS.</li>
+            <li><code>autoTranslateEnabled</code> mặc định <code>false</code> (<code>0</code>) cho mọi nhóm; <code>translateContextCount</code> clamp <code>0..20</code> (mặc định <code>10</code>); <code>translateTemplate</code> mặc định <code>"{{translation}}"</code>.</li>
+          </ul>
+        </div>
+        <h3>Review Focus (5 edge cases được pin bằng test)</h3>
+        <ol>
+          <li>Tin tiếng Việt có tag <code>@阮俊平</code> (từ <code>raw.mentions</code> HOẶC gõ tay không có mention object) → trả <code>false</code>, 0 call Gemini.</li>
+          <li>Tin chỉ gõ đúng tên thành viên chữ Hán (<code>阮俊平</code>) không có <code>@</code> → trả <code>false</code>.</li>
+          <li>Gemini lỗi 429 / timeout <code>15_000ms</code> / key sai → log <code>WARN</code> không chứa API key, bỏ qua tin đó, không chặn anti-unsend.</li>
+          <li>Bot dừng (<code>stop()</code>), đổi session, hoặc tắt <code>autoTranslateEnabled</code> trong lúc chờ Gemini → không gọi <code>sendMessage</code> stale.</li>
+          <li><code>ws3-fca</code> reply: đối số thứ 3 của <code>this.api.sendMessage(msg, threadId, replyToMessageId)</code> được truyền đúng; lỗi gửi reply chỉ log <code>WARN</code>, không fallback gửi rời mất ngữ cảnh.</li>
+        </ol>
+      </section>
+
+      <section id="file-map" class="section">
+        <h2>Sơ đồ file thay đổi</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>File</th><th>Loại</th><th>Trách nhiệm</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>src/shared/types.ts</code></td><td>Modify</td><td>Thêm <code>autoTranslateEnabled?</code> vào <code>GroupRecord</code>; <code>translateModel</code>, <code>translateContextCount</code>, <code>translateTemplate</code> vào <code>AppSettings</code>; type <code>GeminiApiKeySource</code>.</td></tr>
+              <tr><td><code>src/types/ws3-fca.d.ts</code></td><td>Modify</td><td>Thêm <code>mentions?: Record&lt;string, string&gt;</code> vào <code>Ws3FcaRawEvent</code>.</td></tr>
+              <tr><td><code>src/messenger/mqtt-types.ts</code></td><td>Modify</td><td>Thêm <code>mentions?</code> vào event <code>message</code> và <code>replyToMessageId?</code> vào <code>sendMessage()</code>.</td></tr>
+              <tr><td><code>src/messenger/ws3-transport.ts</code></td><td>Modify</td><td>Forward <code>mentions</code> trong <code>mapIncomingEvent()</code>; truyền đối số thứ 3 <code>replyToMessageId</code> khi gửi.</td></tr>
+              <tr><td><code>src/core/chinese-detector.ts</code></td><td>Create</td><td>Hàm thuần <code>stripMentionsAndNoise()</code> và <code>shouldTranslateChinese()</code> (3 lớp bỏ mention + kiểm tra Hán tự).</td></tr>
+              <tr><td><code>src/storage/database.ts</code></td><td>Modify</td><td>Cột <code>groups.auto_translate_enabled</code>, <code>__geminiApiKey</code> mã hóa, 3 setting mới, <code>getRecentThreadMessages()</code>, <code>listDistinctSenderNamesForThread()</code>.</td></tr>
+              <tr><td><code>src/messenger/gemini-translator.ts</code></td><td>Create</td><td>Client gọi Gemini Interactions API (<code>store: false</code>, timeout 15s, truncate, parse <code>steps</code>, <code>__SKIP__</code>).</td></tr>
+              <tr><td><code>src/messenger/mqtt-bot-engine.ts</code></td><td>Modify</td><td>Hàng đợi <code>translationQueues</code> theo <code>threadId</code>, lấy context, dịch &amp; gửi reply qua <code>actionLock</code>.</td></tr>
+              <tr><td><code>src/index.ts</code></td><td>Modify</td><td>Khởi tạo <code>GeminiTranslator</code> và truyền vào <code>MqttBotEngine</code> (hỗ trợ env <code>GEMINI_API_KEY</code>).</td></tr>
+              <tr><td><code>src/server/app-server.ts</code></td><td>Modify</td><td><code>PATCH /api/groups/:threadId</code> và <code>GET/PUT /api/settings</code> cho auto-translate + Gemini key.</td></tr>
+              <tr><td><code>src/ui/api.ts</code>, <code>App.tsx</code>, <code>GroupsView.tsx</code>, <code>LogsSettingsView.tsx</code></td><td>Modify</td><td>Toggle <strong>Dịch Trung→Việt</strong> theo nhóm + thẻ cấu hình Gemini trong Cài đặt.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tasks" class="section">
+        <h2>Các Task triển khai</h2>
+
+        <!-- Task 1 -->
+        <article id="task-1" class="task-card">
+          <div class="task-head">
+            <h3>Task 1: Shared types &amp; <code>ws3-transport</code> (<code>mentions</code> + <code>replyToMessageId</code>)</h3>
+            <span class="badge">Nhẹ</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">src/shared/types.ts</span>
+            <span class="pill pill--modify">src/types/ws3-fca.d.ts</span>
+            <span class="pill pill--modify">src/messenger/mqtt-types.ts</span>
+            <span class="pill pill--modify">src/messenger/ws3-transport.ts</span>
+            <span class="pill pill--test">tests/messenger/mqtt-session-and-discovery.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Produces:</strong></p>
+            <ul>
+              <li><code>GeminiApiKeySource = 'db' | 'env' | 'none'</code></li>
+              <li><code>AppSettings</code> thêm <code>translateModel: string</code>, <code>translateContextCount: number</code>, <code>translateTemplate: string</code></li>
+              <li><code>GroupRecord</code> thêm <code>autoTranslateEnabled?: boolean</code></li>
+              <li><code>MqttIncomingEvent</code> (<code>type: 'message'</code>) thêm <code>mentions?: Record&lt;string, string&gt;</code></li>
+              <li><code>MessengerApiClient.sendMessage(threadId, payload)</code> với <code>payload.replyToMessageId?: string</code></li>
+            </ul>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1:</strong> Thêm test trong <code>tests/messenger/mqtt-session-and-discovery.test.ts</code> xác nhận: (a) <code>mapIncomingEvent</code> giữ lại <code>mentions</code> không rỗng (vd <code>{ 'u1': '@阮俊平' }</code>), và (b) <code>client.sendMessage('888111', { body: 'Xin chào', replyToMessageId: 'mid.orig.1' })</code> gọi <code>fakeApi.sendMessage(msg, '888111', 'mid.orig.1')</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2:</strong> Chạy <code>npx vitest run tests/messenger/mqtt-session-and-discovery.test.ts</code> → Expect FAIL.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3:</strong> Cập nhật types và <code>src/messenger/ws3-transport.ts</code>:
+              <ul>
+                <li>Chỉ gắn field <code>mentions</code> vào event khi có ít nhất 1 entry chuỗi không rỗng (giữ tương thích <code>toEqual</code> của các test cũ).</li>
+                <li>Trong <code>Ws3FcaClientAdapter.sendMessage()</code>, truyền <code>payload.replyToMessageId</code> làm đối số thứ 3 khi gọi <code>this.api.sendMessage</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4:</strong> Chạy lại <code>npx vitest run tests/messenger/mqtt-session-and-discovery.test.ts</code> → Expect PASS.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5:</strong> Commit: <code>feat(transport): pass mentions and replyToMessageId through ws3-transport</code>.</div></li>
+          </ul>
+        </article>
+
+        <!-- Task 2 -->
+        <article id="task-2" class="task-card">
+          <div class="task-head">
+            <h3>Task 2: Module phát hiện tiếng Trung (<code>src/core/chinese-detector.ts</code>)</h3>
+            <span class="badge">Nhẹ</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--create">src/core/chinese-detector.ts</span>
+            <span class="pill pill--test">tests/core/chinese-detector.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Produces:</strong></p>
+            <div class="code-block">
+              <div class="code-bar"><span>TypeScript</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>export interface ChineseDetectOptions {
+  mentions?: Record&lt;string, string&gt;;
+  knownSenderNames?: string[];
+}
+export function stripMentionsAndNoise(text: string, opts?: ChineseDetectOptions): string;
+export function shouldTranslateChinese(text: string, opts?: ChineseDetectOptions): boolean;</code></pre>
+            </div>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1:</strong> Tạo <code>tests/core/chinese-detector.test.ts</code> kiểm tra đủ các case:
+              <ul>
+                <li>Tiếng Việt thuần (<code>"Ra 14 ngồi lúc đi"</code>) và tiếng Anh thuần (<code>"ok bro gg"</code>) → <code>false</code>.</li>
+                <li>URL chứa ký tự mã hóa/emoji/số → <code>false</code>.</li>
+                <li><code>"@阮俊平 xuống đê"</code> có <code>mentions: { '1': '@阮俊平' }</code> → <code>false</code>.</li>
+                <li><code>"@阮俊平 xuống đê"</code> không có <code>mentions</code> nhưng có <code>knownSenderNames: ['阮俊平']</code> → <code>false</code>.</li>
+                <li><code>"@李明 đi chưa"</code> không có <code>mentions</code> lẫn <code>knownSenderNames</code> (fallback <code>@[\p{Script=Han}]+</code>) → <code>false</code>.</li>
+                <li>Tin chỉ gõ đúng tên thành viên <code>"阮俊平"</code> khi nằm trong <code>knownSenderNames</code> → <code>false</code>.</li>
+                <li><code>"@阮俊平 你什么时候来?"</code> → <code>true</code>.</li>
+                <li>Tin ngắn chữ Hán (<code>"好"</code>, <code>"懂了"</code>) và tin pha Trung–Việt (<code>"mấy giờ 你来?"</code>) → <code>true</code>.</li>
+                <li><code>"@mọi người 今天几点?"</code> → <code>true</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2:</strong> Chạy <code>npx vitest run tests/core/chinese-detector.test.ts</code> → Expect FAIL.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3:</strong> Viết <code>src/core/chinese-detector.ts</code>: xóa URL (<code>https?://\S+</code>), xóa giá trị trong <code>mentions</code> (sort dài trước ngắn), xóa <code>@&lt;name&gt;</code> từ <code>knownSenderNames</code> (case-insensitive, escape regex), xóa fallback <code>/@\p{Script=Han}+/gu</code>; nếu phần trim khớp chính xác 1 tên chứa Hán tự trong <code>knownSenderNames</code> thì trả <code>false</code>; cuối cùng trả <code>/\p{Script=Han}/u.test(cleaned)</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4:</strong> Chạy <code>npx vitest run tests/core/chinese-detector.test.ts</code> → Expect PASS.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5:</strong> Commit: <code>feat(translate): add Chinese detector with 3-layer mention stripping</code>.</div></li>
+          </ul>
+        </article>
+
+        <!-- Task 3 -->
+        <article id="task-3" class="task-card">
+          <div class="task-head">
+            <h3>Task 3: Database schema, encrypted Gemini key &amp; context queries</h3>
+            <span class="badge">Vừa</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">src/storage/database.ts</span>
+            <span class="pill pill--test">tests/storage/database.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> <code>AppSettings</code>, <code>GroupRecord</code> (Task 1), <code>encryptSecret</code> / <code>decryptSecret</code> có sẵn trong <code>src/security/secret-crypto.ts</code>.</p>
+            <p><strong>Produces:</strong></p>
+            <ul>
+              <li><code>GEMINI_API_KEY_SETTINGS_KEY = '__geminiApiKey'</code> (internal, không expose qua <code>getSettings()</code>)</li>
+              <li><code>DEFAULT_SETTINGS</code>: <code>translateModel: 'gemini-3.5-flash-lite'</code>, <code>translateContextCount: 10</code>, <code>translateTemplate: '{{translation}}'</code></li>
+              <li><code>groups.auto_translate_enabled INTEGER NOT NULL DEFAULT 0</code> (migrate qua <code>ensureColumns</code>)</li>
+              <li><code>updateGroupSettings(threadId, patch: { isMonitored?; antiUnsendEnabled?; botCommandsEnabled?; autoTranslateEnabled? })</code></li>
+              <li><code>getGeminiApiKey(): string</code>, <code>hasGeminiApiKey(): boolean</code>, <code>updateGeminiApiKey(apiKey: string): Promise&lt;void&gt;</code></li>
+              <li><code>getRecentThreadMessages(threadId: string, limit: number, excludeLocalMsgId?: string): Promise&lt;Array&lt;{ senderName: string; textContent: string; createdAt: number }&gt;&gt;</code> (cũ → mới, chỉ lấy <code>TRIM(text_content) != ''</code>)</li>
+              <li><code>listDistinctSenderNamesForThread(threadId: string): Promise&lt;string[]&gt;</code></li>
+            </ul>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1:</strong> Thêm test vào <code>tests/storage/database.test.ts</code> xác nhận:
+              <ul>
+                <li><code>autoTranslateEnabled</code> mặc định <code>false</code>, bật/tắt persist đúng qua <code>updateGroupSettings</code> và <code>listGroups</code>.</li>
+                <li><code>updateGeminiApiKey('AIzaTestSecret123')</code> lưu bản mã hóa AES-256-GCM trong bảng <code>settings</code> (raw DB row không chứa plaintext <code>AIzaTestSecret123</code>), <code>getGeminiApiKey()</code> giải mã đúng, <code>updateGeminiApiKey('')</code> xóa key.</li>
+                <li><code>getRecentThreadMessages('t1', 3, 'm4')</code> trả tối đa 3 tin không rỗng gần nhất trước <code>m4</code> theo thứ tự cũ → mới.</li>
+                <li><code>listDistinctSenderNamesForThread('t1')</code> trả tên không trùng và chỉ trong nhóm <code>t1</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2:</strong> Chạy <code>npx vitest run tests/storage/database.test.ts</code> → Expect FAIL.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3:</strong> Triển khai schema, migration, cache <code>geminiApiKeyCache</code>, và 5 method mới trong <code>src/storage/database.ts</code> (tái dùng pattern mã hóa của <code>__fbAppStateJson</code>).</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4:</strong> Chạy <code>npx vitest run tests/storage/database.test.ts</code> → Expect PASS.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5:</strong> Commit: <code>feat(db): persist autoTranslateEnabled, encrypted Gemini key, and thread context queries</code>.</div></li>
+          </ul>
+        </article>
+
+        <!-- Task 4 -->
+        <article id="task-4" class="task-card">
+          <div class="task-head">
+            <h3>Task 4: Gemini Interactions API client (<code>src/messenger/gemini-translator.ts</code>)</h3>
+            <span class="badge">Vừa</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--create">src/messenger/gemini-translator.ts</span>
+            <span class="pill pill--test">tests/messenger/gemini-translator.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Produces:</strong></p>
+            <div class="code-block">
+              <div class="code-bar"><span>TypeScript</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export interface TranslationContextMessage { senderName: string; textContent: string; }
+export interface TranslateRequest {
+  apiKey: string;
+  model?: string;
+  senderName: string;
+  text: string;
+  context: TranslationContextMessage[];
+}
+export class GeminiTranslator {
+  constructor(options?: { fetchFn?: typeof fetch; timeoutMs?: number; logger?: AppLogger });
+  translateChineseToVietnamese(req: TranslateRequest): Promise&lt;string | null&gt;;
+}</code></pre>
+            </div>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1:</strong> Tạo <code>tests/messenger/gemini-translator.test.ts</code> (dùng mock <code>fetchFn</code>) xác nhận:
+              <ul>
+                <li>Gọi đúng URL <code>https://generativelanguage.googleapis.com/v1beta/interactions</code>, method <code>POST</code>, headers <code>x-goog-api-key</code> và <code>Api-Revision: 2026-05-20</code>.</li>
+                <li>Body có <code>store: false</code>, <code>model</code>, <code>system_instruction</code>, <code>generation_config: { max_output_tokens: 500 }</code> và <strong>không</strong> có <code>temperature</code>, <code>top_p</code>, <code>top_k</code>.</li>
+                <li>Input chứa ngữ cảnh theo thứ tự cũ → mới và tin nhắn cần dịch.</li>
+                <li>Parse đúng text từ <code>steps</code> có <code>type: 'model_output'</code> → <code>content[{ type: 'text', text }]</code>.</li>
+                <li>Trả <code>null</code> khi model trả <code>__SKIP__</code> hoặc rỗng.</li>
+                <li>Cắt ngắn context mỗi tin ở <code>400</code> ký tự và tin mục tiêu ở <code>2000</code> ký tự.</li>
+                <li>HTTP <code>429</code> / timeout → trả <code>null</code>, log <code>WARN</code> và tuyệt đối không chứa giá trị <code>apiKey</code> trong log.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2:</strong> Chạy <code>npx vitest run tests/messenger/gemini-translator.test.ts</code> → Expect FAIL.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3:</strong> Viết <code>src/messenger/gemini-translator.ts</code> (timeout mặc định <code>15_000ms</code> qua <code>AbortController</code>; bỏ dấu ngoặc kép thừa bọc quanh kết quả nếu có; không throw ra ngoài).</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4:</strong> Chạy <code>npx vitest run tests/messenger/gemini-translator.test.ts</code> → Expect PASS.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5:</strong> Commit: <code>feat(translate): add Gemini Interactions REST translator client</code>.</div></li>
+          </ul>
+        </article>
+
+        <!-- Task 5 -->
+        <article id="task-5" class="task-card">
+          <div class="task-head">
+            <h3>Task 5: Tích hợp <code>translationQueues</code> vào <code>MqttBotEngine</code> &amp; <code>src/index.ts</code></h3>
+            <span class="badge">Vừa</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">src/messenger/mqtt-bot-engine.ts</span>
+            <span class="pill pill--modify">src/index.ts</span>
+            <span class="pill pill--test">tests/messenger/mqtt-bot-engine.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> <code>shouldTranslateChinese</code> (Task 2), <code>db.getRecentThreadMessages</code> / <code>listDistinctSenderNamesForThread</code> / <code>getGeminiApiKey</code> (Task 3), <code>GeminiTranslator</code> (Task 4), <code>event.mentions</code> &amp; <code>sendMessage(..., { replyToMessageId })</code> (Task 1).</p>
+            <p><strong>Produces:</strong> <code>MqttBotEngineDeps</code> nhận thêm <code>translator?: Pick&lt;GeminiTranslator, 'translateChineseToVietnamese'&gt;</code> và <code>envGeminiApiKey?: string</code>; hàm <code>resolveGeminiApiKey()</code> ưu tiên DB rồi mới fallback env.</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1:</strong> Thêm test vào <code>tests/messenger/mqtt-bot-engine.test.ts</code> xác nhận:
+              <ul>
+                <li><code>autoTranslateEnabled = false</code> (mặc định) → không gọi translator.</li>
+                <li><code>autoTranslateEnabled = true</code> + tin <code>"今天晚上吃什么？"</code> → gọi translator kèm tin ngữ cảnh gần nhất trước đó, gửi reply qua <code>sendMessage</code> với <code>replyToMessageId: event.messageId</code> và template <code>translateTemplate</code>.</li>
+                <li>Tin <code>"@阮俊平 xuống đê"</code> → không gọi translator.</li>
+                <li>Tin lệnh <code>"@bot /event list"</code> → không gọi translator.</li>
+                <li>Thiếu API key → không gọi translator, không crash.</li>
+                <li>Bot <code>stop()</code> hoặc tắt <code>autoTranslateEnabled</code> trong lúc chờ translator → không gọi <code>sendMessage</code>.</li>
+                <li>Lỗi gửi reply → chỉ log <code>WARN</code>, không fallback gửi rời không có <code>replyToMessageId</code>.</li>
+              </ul>
+            </div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2:</strong> Chạy <code>npx vitest run tests/messenger/mqtt-bot-engine.test.ts</code> → Expect FAIL.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3:</strong> Cập nhật <code>src/messenger/mqtt-bot-engine.ts</code>: thêm <code>private readonly translationQueues = new Map&lt;string, Promise&lt;void&gt;&gt;()</code>, drain trong <code>stop()</code>, chạy <code>handleIncomingTranslation()</code> tách biệt khỏi anti-unsend &amp; <code>commandQueues</code>. Bỏ qua tin bắt đầu bằng <code>@bot </code> hoặc <code>/event</code>. Wire <code>new GeminiTranslator({ logger })</code> và <code>envGeminiApiKey: env.GEMINI_API_KEY</code> trong <code>src/index.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4:</strong> Chạy <code>npx vitest run tests/messenger/mqtt-bot-engine.test.ts</code> → Expect PASS.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5:</strong> Commit: <code>feat(engine): wire context-aware Chinese auto-translate reply queue</code>.</div></li>
+          </ul>
+        </article>
+
+        <!-- Task 6 -->
+        <article id="task-6" class="task-card">
+          <div class="task-head">
+            <h3>Task 6: REST API (<code>/api/groups/:threadId</code> &amp; <code>/api/settings</code>)</h3>
+            <span class="badge">Nhẹ</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">src/server/app-server.ts</span>
+            <span class="pill pill--test">tests/server/app-server.test.ts</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> <code>db.updateGroupSettings</code>, <code>db.updateGeminiApiKey</code>, <code>db.hasGeminiApiKey</code> (Task 3), <code>GeminiApiKeySource</code> (Task 1).</p>
+            <p><strong>Produces:</strong></p>
+            <ul>
+              <li><code>PATCH /api/groups/:threadId</code> nhận thêm <code>autoTranslateEnabled?: boolean</code>.</li>
+              <li><code>GET /api/settings</code> &amp; <code>PUT /api/settings</code> trả thêm <code>hasGeminiApiKey: boolean</code>, <code>geminiApiKeySource: GeminiApiKeySource</code> (<code>'db' | 'env' | 'none'</code>).</li>
+              <li><code>PUT /api/settings</code> nhận thêm <code>geminiApiKey?: string</code>, <code>clearGeminiApiKey?: boolean</code>, <code>translateModel?: string</code>, <code>translateContextCount?: number</code> (clamp <code>0..20</code>), <code>translateTemplate?: string</code> (reject rỗng 400).</li>
+            </ul>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1:</strong> Thêm test trong <code>tests/server/app-server.test.ts</code> kiểm tra: bật <code>autoTranslateEnabled</code> qua <code>PATCH /api/groups/:threadId</code>; lưu <code>geminiApiKey</code> qua <code>PUT /api/settings</code> không lộ plaintext ở response hay <code>GET /api/settings</code>; <code>clearGeminiApiKey: true</code> xóa key; clamp <code>translateContextCount</code> về <code>0..20</code>; reject <code>translateTemplate: "  "</code> trả <code>400</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2:</strong> Chạy <code>npx vitest run tests/server/app-server.test.ts</code> → Expect FAIL.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3:</strong> Cập nhật <code>AppServerDeps</code> (thêm <code>envGeminiApiKey?: string</code>), <code>PATCH /api/groups/:threadId</code>, <code>GET /api/settings</code>, <code>PUT /api/settings</code> trong <code>src/server/app-server.ts</code> và truyền <code>envGeminiApiKey: env.GEMINI_API_KEY</code> ở <code>src/index.ts</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4:</strong> Chạy <code>npx vitest run tests/server/app-server.test.ts</code> → Expect PASS.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5:</strong> Commit: <code>feat(api): expose autoTranslateEnabled and encrypted Gemini settings</code>.</div></li>
+          </ul>
+        </article>
+
+        <!-- Task 7 -->
+        <article id="task-7" class="task-card">
+          <div class="task-head">
+            <h3>Task 7: Dashboard UI &amp; Xác minh toàn bộ</h3>
+            <span class="badge">Nhẹ</span>
+          </div>
+          <div class="file-pills">
+            <span class="pill pill--modify">src/ui/api.ts</span>
+            <span class="pill pill--modify">src/ui/App.tsx</span>
+            <span class="pill pill--modify">src/ui/views/GroupsView.tsx</span>
+            <span class="pill pill--modify">src/ui/views/LogsSettingsView.tsx</span>
+          </div>
+          <div class="iface-box">
+            <p><strong>Consumes:</strong> REST endpoints (Task 6).</p>
+          </div>
+          <ul class="checklist">
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 1:</strong> Cập nhật <code>src/ui/api.ts</code>: thêm <code>autoTranslateEnabled?: boolean</code> vào <code>updateGroupSettings</code>; thêm <code>hasGeminiApiKey</code>, <code>geminiApiKeySource</code>, <code>geminiApiKey?</code>, <code>clearGeminiApiKey?</code> vào <code>fetchSettings</code> / <code>saveSettings</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 2:</strong> Cập nhật <code>src/ui/App.tsx</code> để giữ state <code>hasGeminiApiKey</code> / <code>geminiApiKeySource</code> và truyền xuống <code>LogsSettingsView</code>.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 3:</strong> Cập nhật <code>src/ui/views/GroupsView.tsx</code>: thêm nút pill <strong>Dịch Trung→Việt</strong> cạnh 2 nút hiện có (Chống thu hồi, Lệnh bot), mặc định <code>false</code> (<code>group.autoTranslateEnabled === true</code>).</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 4:</strong> Cập nhật <code>src/ui/views/LogsSettingsView.tsx</code>: thêm section <strong>Tự động dịch tiếng Trung (Gemini API)</strong> gồm badge trạng thái nguồn key (<code>Đã lưu trong DB</code> / <code>Từ biến môi trường</code> / <code>Chưa cấu hình</code>), ô nhập key kiểu <code>password</code> + nút xóa key, ô model (<code>gemini-3.5-flash-lite</code>), số tin ngữ cảnh (<code>0..20</code>), mẫu tin nhắn (<code>{{translation}}</code>, <code>{{sender}}</code>) kèm preview.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 5:</strong> Chạy full verification: <code>npm test &amp;&amp; npm run build</code> → Expect toàn bộ test suite PASS và build UI + server exit 0.</div></li>
+            <li class="step-item"><input type="checkbox" /><div class="step-body"><strong>Step 6:</strong> Commit: <code>feat(ui): add per-group Chinese translate toggle and Gemini settings</code>.</div></li>
+          </ul>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.closest('.code-block')?.querySelector('code')?.textContent ?? '';
+        try {
+          await navigator.clipboard.writeText(code);
+          const orig = btn.textContent;
+          btn.textContent = 'Đã copy';
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        } catch {
+          btn.textContent = 'Chọn thủ công';
+        }
+      });
+    });
+
+    const boxes = Array.from(document.querySelectorAll('.step-item input[type="checkbox"]'));
+    const fill = document.getElementById('progress-fill');
+    const label = document.getElementById('progress-label');
+    function syncProgress() {
+      let done = 0;
+      boxes.forEach((box) => {
+        box.closest('.step-item')?.classList.toggle('is-done', box.checked);
+        if (box.checked) done += 1;
+      });
+      if (fill && label && boxes.length > 0) {
+        const pct = Math.round((done / boxes.length) * 100);
+        fill.style.width = pct + '%';
+        label.textContent = `${done} / ${boxes.length} (${pct}%)`;
+      }
+    }
+    boxes.forEach((b) => b.addEventListener('change', syncProgress));
+    syncProgress();
+  </script>
+</body>
+</html>

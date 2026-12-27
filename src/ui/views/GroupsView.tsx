@@ -11,7 +11,11 @@ interface GroupsViewProps {
   onToggleGroup: (threadId: string, isMonitored: boolean) => Promise<void>;
   onUpdateGroupFeatures?: (
     threadId: string,
-    patch: { antiUnsendEnabled?: boolean; botCommandsEnabled?: boolean }
+    patch: {
+      antiUnsendEnabled?: boolean;
+      botCommandsEnabled?: boolean;
+      autoTranslateEnabled?: boolean;
+    }
   ) => Promise<void>;
 }
 
@@ -184,13 +188,16 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
 
   const handleToggleFeature = async (
     group: GroupRecord,
-    feature: 'antiUnsendEnabled' | 'botCommandsEnabled'
+    feature: 'antiUnsendEnabled' | 'botCommandsEnabled' | 'autoTranslateEnabled'
   ) => {
     if (!onUpdateGroupFeatures) return;
     setTogglingId(group.threadId);
     setNotice(null);
     try {
-      const current = group[feature] !== false;
+      const current =
+        feature === 'autoTranslateEnabled'
+          ? group.autoTranslateEnabled === true
+          : group[feature] !== false;
       await onUpdateGroupFeatures(group.threadId, { [feature]: !current });
     } catch (err) {
       setNotice({
@@ -427,6 +434,19 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                             }`}
                           >
                             {group.botCommandsEnabled !== false ? '✓ Lệnh Bot' : '✕ Lệnh Bot'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy || !onUpdateGroupFeatures}
+                            onClick={() => handleToggleFeature(group, 'autoTranslateEnabled')}
+                            title="Bật/tắt tự động dịch tin nhắn tiếng Trung sang tiếng Việt bằng Gemini API và trả lời trực tiếp"
+                            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                              group.autoTranslateEnabled === true
+                                ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-600/20 hover:bg-emerald-100'
+                                : 'bg-slate-100 text-slate-500 ring-1 ring-slate-300 hover:bg-slate-200'
+                            }`}
+                          >
+                            {group.autoTranslateEnabled === true ? '✓ Dịch Trung→Việt' : '✕ Dịch Trung→Việt'}
                           </button>
                         </div>
                       </td>

@@ -634,6 +634,19 @@ function mapIncomingEvent(
       }
     }
 
+    const mentions: Record<string, string> = {};
+    if (raw.mentions && typeof raw.mentions === 'object' && !Array.isArray(raw.mentions)) {
+      for (const [id, label] of Object.entries(raw.mentions)) {
+        const cleanId = id.trim();
+        if (cleanId && typeof label === 'string') {
+          const cleanLabel = label.trim();
+          if (cleanLabel) {
+            mentions[cleanId] = cleanLabel;
+          }
+        }
+      }
+    }
+
     return {
       event: {
         type: 'message',
@@ -641,6 +654,7 @@ function mapIncomingEvent(
         messageId,
         senderId,
         body: typeof raw.body === 'string' ? raw.body : '',
+        ...(Object.keys(mentions).length > 0 ? { mentions } : {}),
         attachments,
         timestampMs: parseTimestampMs(raw.timestamp)
       },
@@ -1145,9 +1159,15 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
 
   async sendMessage(
     threadId: string,
-    payload: { body?: string; sticker?: string; attachmentPaths?: string[] }
+    payload: {
+      body?: string;
+      sticker?: string;
+      attachmentPaths?: string[];
+      replyToMessageId?: string;
+    }
   ): Promise<{ messageId?: string }> {
     const attachmentPaths = payload.attachmentPaths ?? [];
+    const replyToMessageId = payload.replyToMessageId?.trim() || undefined;
     for (const filePath of attachmentPaths) {
       try {
         await fs.promises.access(filePath, fs.constants.R_OK);
@@ -1170,7 +1190,8 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
         payload.body,
         attachmentPaths,
         this.api.ctx,
-        this.api.defaultFuncs
+        this.api.defaultFuncs,
+        replyToMessageId
       );
     }
 
@@ -1201,7 +1222,11 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
         messageObj.body = payload.body ?? '';
       }
 
-      const res = await Promise.resolve(this.api.sendMessage(messageObj, threadId));
+      const res = await Promise.resolve(
+        replyToMessageId
+          ? this.api.sendMessage(messageObj, threadId, replyToMessageId)
+          : this.api.sendMessage(messageObj, threadId)
+      );
       const messageId =
         res && typeof res === 'object' ? pickNonEmptyString(res.messageID, res.messageId) : null;
       return messageId ? { messageId } : {};
@@ -1216,7 +1241,8 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
     body: string | undefined,
     attachmentPaths: string[],
     ctx: Ws3FcaContext,
-    defaultFuncs: Ws3FcaDefaultFuncs
+    defaultFuncs: Ws3FcaDefaultFuncs,
+    replyToMessageId?: string
   ): Promise<{ messageId?: string }> {
     const uploaded: Array<{ field: UploadAttachmentField; id: string }> = [];
 
@@ -1284,6 +1310,9 @@ class Ws3FcaClientAdapter implements MessengerApiClient {
 
     if (body !== undefined && body !== '') {
       form.body = body;
+    }
+    if (replyToMessageId) {
+      form.replied_to_message_id = replyToMessageId;
     }
 
     const groupedIds: Record<UploadAttachmentField, string[]> = {

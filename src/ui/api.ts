@@ -4,6 +4,7 @@ import type {
   EventDeliveryLog,
   EventRecurrence,
   EventTargetScope,
+  GeminiApiKeySource,
   GroupRecord,
   IgnoredUserRule,
   IgnoreMatchType,
@@ -303,6 +304,7 @@ export function updateGroupSettings(
     isMonitored?: boolean;
     antiUnsendEnabled?: boolean;
     botCommandsEnabled?: boolean;
+    autoTranslateEnabled?: boolean;
   }
 ): Promise<{ group: GroupRecord; tabStatuses: Record<string, TabStatus> }> {
   return apiRequest(`/api/groups/${encodeURIComponent(threadId)}`, {
@@ -350,6 +352,8 @@ export function fetchSettings(): Promise<{
   settings: AppSettings;
   hasAdminPassword: boolean;
   hasAppState?: boolean;
+  hasGeminiApiKey?: boolean;
+  geminiApiKeySource?: GeminiApiKeySource;
 }> {
   return apiRequest('/api/settings');
 }
@@ -409,11 +413,17 @@ export function deleteEvent(id: number): Promise<{ ok: boolean; removedId: numbe
 }
 
 export function saveSettings(
-  patch: Partial<AppSettings> & { clearAdminPassword?: boolean }
+  patch: Partial<AppSettings> & {
+    clearAdminPassword?: boolean;
+    geminiApiKey?: string;
+    clearGeminiApiKey?: boolean;
+  }
 ): Promise<{
   settings: AppSettings;
   hasAdminPassword: boolean;
   hasAppState?: boolean;
+  hasGeminiApiKey?: boolean;
+  geminiApiKeySource?: GeminiApiKeySource;
   requiresRestartForRemoteBind?: boolean;
 }> {
   return apiRequest('/api/settings', {
